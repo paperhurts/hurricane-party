@@ -7,7 +7,6 @@ describe("what Check files says when it is done", () => {
       "Checked 394 files. Everything is as it was.",
     );
     expect(doneLine({ looked: 1, passed: 1, failed: 0, missing: 0 })).toBe("Checked 1 file. Everything is as it was.");
-    expect(doneLine({ looked: 0, passed: 0, failed: 0, missing: 0 })).toBe("Checked 0 files. Everything is as it was.");
   });
 
   it("names what failed", () => {
@@ -28,7 +27,19 @@ describe("what Check files says when it is done", () => {
     );
   });
 
+  // A pass leaves the files an earlier check marked alone, so it can come
+  // back clean with two of them still listed just above this line.
+  it("does not give the all-clear over failures that are still standing", () => {
+    expect(doneLine({ looked: 392, passed: 392, failed: 0, missing: 0 }, 2)).toBe(
+      "Checked 392 files: nothing has changed.",
+    );
+    expect(doneLine({ looked: 392, passed: 391, failed: 1, missing: 0 }, 3)).toBe("Checked 392 files: 1 failed.");
+  });
+
+  // Every row marked already, or on a drive that is out, or gone.
   it("says so when there was nothing there to check", () => {
+    expect(doneLine({ looked: 0, passed: 0, failed: 0, missing: 0 })).toBe("Checked no files.");
+    expect(doneLine({ looked: 0, passed: 0, failed: 0, missing: 0 }, 2)).toBe("Checked no files.");
     expect(doneLine({ looked: 3, passed: 0, failed: 0, missing: 3 })).toBe(
       "Checked no files: 3 could not be found.",
     );
