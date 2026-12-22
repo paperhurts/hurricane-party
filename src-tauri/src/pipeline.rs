@@ -762,17 +762,7 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
     let out = dir.join("cookies.reading.txt");
     let _ = std::fs::remove_file(&out);
 
-    let args: Vec<String> = vec![
-        "--cookies-from-browser".into(),
-        source.spec.clone(),
-        "--cookies".into(),
-        out.to_string_lossy().into_owned(),
-        "--simulate".into(),
-        "--skip-download".into(),
-        "--no-warnings".into(),
-        "--".into(),
-        "https://cookies.invalid/".into(),
-    ];
+    let args = cookie_read_args(&source.spec, &out);
     let (mut rx, _child) = app
         .shell()
         .sidecar("yt-dlp")
@@ -817,6 +807,23 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
             .filter(|l| *l != source.label)
             .collect(),
     })
+}
+
+/// The cookie read's arguments, split out so their shape can be tested
+/// without an app. `IGNORE_CONFIG` leads them, as it leads every other call.
+fn cookie_read_args(spec: &str, out: &Path) -> Vec<String> {
+    vec![
+        IGNORE_CONFIG.into(),
+        "--cookies-from-browser".into(),
+        spec.into(),
+        "--cookies".into(),
+        out.to_string_lossy().into_owned(),
+        "--simulate".into(),
+        "--skip-download".into(),
+        "--no-warnings".into(),
+        "--".into(),
+        "https://cookies.invalid/".into(),
+    ]
 }
 
 /// Put a fresh read where yt-dlp will use it, unless that loses a sign-in
@@ -915,6 +922,23 @@ pub fn cookies_file(app: &AppHandle) -> Option<PathBuf> {
     (p.is_absolute() && p.is_file()).then_some(p)
 }
 
+/// yt-dlp runs on what the app passes it and on nothing else (D206): this is
+/// the first argument of every call, the cookie read included.
+///
+/// Without it yt-dlp also reads a `yt-dlp.conf` in the folder the app was
+/// started from, one beside its own exe, and the person's own under their
+/// profile. So what a person keeps there for their own yt-dlp was applied to
+/// every download here: `--embed-thumbnail`, say, which `download_media`
+/// leaves out because it fails an audio job after its download. And a file
+/// planted beside the app could carry the `--exec` that `validate_url` and
+/// the `--` terminator keep out of argv.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-21) with a config
+/// holding `--verbose` in each of the three places and the probe's own
+/// arguments: each is loaded (`Home config`, `Portable config`, `User
+/// config` in the debug output) without this, and none with it.
+const IGNORE_CONFIG: &str = "--ignore-config";
+
 /// Args every yt-dlp invocation needs, plus the person's cookies when they
 /// have set some (D112).
 fn ytdlp_base(app: &AppHandle) -> Vec<String> {
@@ -943,12 +967,19 @@ fn ytdlp_args_for(app: &AppHandle, playlists: bool) -> Vec<String> {
 /// video it was queued for, so its file keeps the `[id]` a resume depends on
 /// (D49), and a pasted `watch?v=…&list=…` never turns into forty downloads
 /// nobody asked for.
+///
+/// `IGNORE_CONFIG` comes first, on every call.
 fn ytdlp_args(cookies: Option<&Path>, playlists: bool, deno: Option<&Path>) -> Vec<String> {
     let runtime = match deno {
         Some(p) => format!("deno:{}", p.to_string_lossy()),
         None => "deno".into(),
     };
-    let mut args: Vec<String> = vec!["--js-runtimes".into(), runtime, "--no-warnings".into()];
+    let mut args: Vec<String> = vec![
+        IGNORE_CONFIG.into(),
+        "--js-runtimes".into(),
+        runtime,
+        "--no-warnings".into(),
+    ];
     if !playlists {
         args.push("--no-playlist".into());
     }
@@ -2762,6 +2793,27 @@ mod tests {
     #[test]
     fn terminator_is_added_per_call_site_not_in_base() {
         assert!(!ytdlp_args(None, false, None).contains(&"--".to_string()));
+    }
+
+    /// D206: yt-dlp runs on what the app passes it and nothing else. Every
+    /// call's arguments begin with the flag that says so: a probe, a list
+    /// probe and a download, with cookies and without, and the cookie read,
+    /// which builds its own.
+    #[test]
+    fn every_yt_dlp_call_ignores_a_config_of_the_persons_own() {
+        let first = |args: &[String]| args.first().cloned();
+        let flag = Some("--ignore-config".to_string());
+        for playlists in [false, true] {
+            for cookies in [None, Some(Path::new(r"C:\keys\cookies.txt"))] {
+                assert_eq!(first(&ytdlp_args(cookies, playlists, None)), flag);
+            }
+        }
+        let read = cookie_read_args("firefox", Path::new(r"C:\data\cookies.reading.txt"));
+        assert_eq!(first(&read), flag);
+        // The rest of the read is what it was: the store it was asked for,
+        // and the address that reaches nobody, last, after the terminator.
+        assert_eq!(read[1..3], ["--cookies-from-browser", "firefox"]);
+        assert_eq!(read[read.len() - 2..], ["--", "https://cookies.invalid/"]);
     }
 
     /// The progress template is pipe-delimited and parsed positionally — never
