@@ -5,6 +5,7 @@ import {
   firstLevel,
   handedBack,
   hasBegun,
+  isPlaying,
   levelOf,
   looked,
   playAsks,
@@ -403,25 +404,50 @@ describe("the video window's level is the window's", () => {
 describe("a video window with no level of its own starts at the track's (D214)", () => {
   it("plays its first video where Main's volume is, unmuted", () => {
     const built = { volume: 1, muted: false };
-    wearLevel(built, firstLevel(null, 0.05));
+    wearLevel(built, firstLevel(null, false, 0.05));
     expect(built).toEqual({ volume: 0.05, muted: false });
-    expect(firstLevel(null, 0)).toEqual({ volume: 0, muted: false });
+    expect(firstLevel(null, false, 0)).toEqual({ volume: 0, muted: false });
   });
 
-  it("keeps its own from then on, whatever Main is at", () => {
+  it("keeps its own once a video has played in it, whatever Main is at", () => {
     const own = { volume: 0.3, muted: true };
-    expect(firstLevel(own, 0.05)).toBe(own);
-    expect(firstLevel(own, null)).toBe(own);
+    expect(firstLevel(own, true, 0.05)).toBe(own);
+    expect(firstLevel(own, true, null)).toBe(own);
   });
 
-  it("leaves the element as built when Main has not said", () => {
-    expect(firstLevel(null, null)).toBeNull();
-    expect(firstLevel(null, Number.NaN)).toBeNull();
+  it("takes the track's again while no video has played: what an element that never played wore is nobody's", () => {
+    // A first video that would not open, built while Main was at full; Main
+    // is at 5 % by the time the next video is clicked.
+    const neverHeard = { volume: 1, muted: false };
+    expect(firstLevel(neverHeard, false, 0.05)).toEqual({ volume: 0.05, muted: false });
+    // Unmuted, as a first video is.
+    expect(firstLevel({ volume: 0.4, muted: true }, false, 0.05)).toEqual({ volume: 0.05, muted: false });
+  });
+
+  it("leaves the element as it is when Main has not said", () => {
+    expect(firstLevel(null, false, null)).toBeNull();
+    expect(firstLevel(null, false, Number.NaN)).toBeNull();
+    const worn = { volume: 0.6, muted: false };
+    expect(firstLevel(worn, false, null)).toBe(worn);
   });
 
   it("holds the level to what an element takes", () => {
-    expect(firstLevel(null, 1.5)).toEqual({ volume: 1, muted: false });
-    expect(firstLevel(null, -1)).toEqual({ volume: 0, muted: false });
+    expect(firstLevel(null, false, 1.5)).toEqual({ volume: 1, muted: false });
+    expect(firstLevel(null, false, -1)).toEqual({ volume: 0, muted: false });
+  });
+
+  it("is the window's own from the first video that plays, read from the element", () => {
+    // Playing: not paused, and able to play what it holds.
+    expect(isPlaying({ paused: false, readyState: 4 })).toBe(true);
+    expect(isPlaying({ paused: false, readyState: 3 })).toBe(true);
+    // A file that will not open never reads so, whatever else it reads: an
+    // element built to play by itself stays paused, and one asked to play
+    // has opened nothing.
+    expect(isPlaying({ paused: true, readyState: 0 })).toBe(false);
+    expect(isPlaying({ paused: false, readyState: 0 })).toBe(false);
+    expect(isPlaying({ paused: false, readyState: 1 })).toBe(false);
+    // Nor one that opened and was paused before it played.
+    expect(isPlaying({ paused: true, readyState: 4 })).toBe(false);
   });
 });
 

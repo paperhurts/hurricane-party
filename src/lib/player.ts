@@ -245,16 +245,31 @@ export function wearLevel(el: Level, level: Level | null): void {
 }
 
 /**
- * The level a video window plays at (D214). Its own, once it has one. Until
- * then the track's, as Main last set it, and unmuted: Main's volume shows and
- * drives whatever is playing (D81), so the first video of a window starts
- * where that slider is, and not at the full volume an element is built with.
- * `track` is null when Main has not said yet, and the element is then left
- * as it was built.
+ * Whether an element is playing what it holds, read from the element itself
+ * at whatever event prompts the look: not paused, and able to play. A video
+ * window's level is its own from the first time this is so (`firstLevel`).
  */
-export function firstLevel(own: Level | null, track: number | null): Level | null {
-  if (own) return own;
-  if (track === null || !Number.isFinite(track)) return null;
+export function isPlaying(el: { paused: boolean; readyState: number }): boolean {
+  return !el.paused && canPlay(el.readyState);
+}
+
+/**
+ * The level a video window plays its next video at (D214). `worn` is what
+ * its element wears, or null before it has built one, and `own` is whether a
+ * video has played in the window yet (`isPlaying`).
+ *
+ * Once one has, the level is the window's own and it keeps it. Until then it
+ * is the track's, as Main last set it, and unmuted: Main's volume shows and
+ * drives whatever is playing (D81), so the first video to play in a window
+ * starts where that slider is, and not at the full volume an element is
+ * built with. An element that never played does not make the level the
+ * window's: a first video that would not open was built at the level Main
+ * had then, nobody heard it, and the next video takes Main's as it is now.
+ * `track` is null when Main has not said yet, and the element is then left
+ * as it is.
+ */
+export function firstLevel(worn: Level | null, own: boolean, track: number | null): Level | null {
+  if (own || track === null || !Number.isFinite(track)) return worn;
   return { volume: Math.min(1, Math.max(0, track)), muted: false };
 }
 

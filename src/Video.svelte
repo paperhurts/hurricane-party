@@ -4,6 +4,7 @@
   import { mediaSrc } from "./lib/media";
   import {
     firstLevel,
+    isPlaying,
     levelOf,
     playHeld,
     videoState,
@@ -44,15 +45,17 @@
   let video = $state<HTMLVideoElement | undefined>();
   // How loud the window is, and whether it is muted: the window's, not the
   // element's, so a <video> built after a message or a removed track starts
-  // where the last one was left and not at full volume. Null until the
-  // window's first video, for which `load` takes the track's level (D214).
+  // where the last one was left and not at full volume. `level` is what its
+  // element wears, null before the window has built one. It is the window's
+  // `own` from the first video that plays in it (`played`); until then
+  // `load` takes the track's level for each video it is about to show
+  // (D214).
   let level: Level | null = null;
+  let own = false;
   // The element, whenever the window gets one or loses it. A new one wears
-  // the window's level, and from its first element on the window has one of
-  // its own, so the track's is taken once and never over a level the person
-  // has heard. And the moment there is none, whatever took it (the track let
-  // go, a message in the picture's place), Rust is told the window has
-  // nothing to play, so the channel goes back to the track (D209).
+  // the window's level. And the moment there is none, whatever took it (the
+  // track let go, a message in the picture's place), Rust is told the window
+  // has nothing to play, so the channel goes back to the track (D209).
   $effect(() => {
     const v = video;
     untrack(() => {
@@ -91,6 +94,16 @@
     missing = false;
     error = why;
     report();
+  }
+
+  /**
+   * A look at the element when it says anything of playing. Once a video
+   * has played here the level is the window's own (`isPlaying`), so the
+   * track's is never taken over one the person has heard, and an element
+   * that never played, its file not opening, leaves the window without one.
+   */
+  function played() {
+    if (!own && video && isPlaying(video)) own = true;
   }
 
   /**
@@ -167,14 +180,17 @@
         return;
       }
       const url = await mediaSrc(found.path);
-      // The window's first video plays where Main's volume is (D214), so
-      // the level is asked for before there is an element to wear it. Rust
-      // mirrors what Main last set (D70), and a command asks only Rust, so
-      // no window is sent an event for this. With no answer the element is
-      // left as it is built, and that is the window's level from there.
-      if (!level) {
+      // The first video to play in the window plays where Main's volume is
+      // (D214), so until one has, the level is asked for before the video
+      // is shown: before there is an element to wear it, or onto the one
+      // that has yet to play. Rust mirrors what Main last set (D70), and a
+      // command asks only Rust, so no window is sent an event for this.
+      // With no answer the element is left as it is.
+      if (!own) {
         const mains = await invoke<number | null>("track_level").catch(() => null);
-        level = firstLevel(level, mains);
+        // A video may have played while Rust was asked: `own` is read again.
+        level = firstLevel(level, own, mains);
+        if (video) wearLevel(video, level);
       }
       track = found;
       src = url;
@@ -282,10 +298,15 @@
         // controls resuming the video pauses the track in Main, not only the
         // library's click that opened it.
         emitTo("main", "player:pause").catch(() => {});
+        played();
         report();
       }}
+      onplaying={played}
       onpause={report}
-      ontimeupdate={report}
+      ontimeupdate={() => {
+        played();
+        report();
+      }}
       onvolumechange={() => {
         if (video) level = levelOf(video);
         report();
