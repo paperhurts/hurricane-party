@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { playRefusal, playStep } from "./player";
+import { levelOf, playHeld, playRefusal, playStep, videoState, wearLevel } from "./player";
 
 describe("a play() that was overtaken is not a failure", () => {
   // What the engine rejects with, checked in Edge: the name is the rule, the
@@ -41,5 +41,68 @@ describe("what Play does with the track Main holds", () => {
 
   it("opens a track that failed to open again, rather than play an element with nothing in it", () => {
     expect(playStep(true, false, true)).toBe("reopen");
+  });
+});
+
+describe("the state the video window reports (D70, D209)", () => {
+  it("follows its element while it shows a video", () => {
+    expect(videoState({ paused: false }, true)).toBe("playing");
+    expect(videoState({ paused: true }, true)).toBe("paused");
+  });
+
+  it("is stopped with no element, whatever it thinks it is showing", () => {
+    expect(videoState(undefined, true)).toBe("stopped");
+    expect(videoState(null, true)).toBe("stopped");
+  });
+
+  it("is stopped the moment the track is let go or a message takes the picture, the element not yet gone", () => {
+    expect(videoState({ paused: false }, false)).toBe("stopped");
+    expect(videoState({ paused: true }, false)).toBe("stopped");
+  });
+});
+
+describe("asked for the track it already holds, a window plays it", () => {
+  it("asks the element to play", () => {
+    let plays = 0;
+    playHeld({
+      play: () => {
+        plays++;
+        return Promise.resolve();
+      },
+    });
+    expect(plays).toBe(1);
+  });
+
+  it("leaves a refusal to the element's own events", async () => {
+    // An unhandled rejection fails the run, so this is the test.
+    playHeld({ play: () => Promise.reject(new DOMException("no", "NotSupportedError")) });
+    await Promise.resolve();
+  });
+
+  it("does nothing with no element: the one being built plays by itself", () => {
+    expect(() => playHeld(undefined)).not.toThrow();
+    expect(() => playHeld(null)).not.toThrow();
+  });
+});
+
+describe("the video window's level is the window's", () => {
+  it("gives a new element the level the last one was left at", () => {
+    const last = { volume: 0.3, muted: true };
+    const built = { volume: 1, muted: false };
+    wearLevel(built, levelOf(last));
+    expect(built).toEqual({ volume: 0.3, muted: true });
+  });
+
+  it("is a copy, so it outlives the element it was read from", () => {
+    const last = { volume: 0.3, muted: false };
+    const level = levelOf(last);
+    last.volume = 1;
+    expect(level).toEqual({ volume: 0.3, muted: false });
+  });
+
+  it("leaves the first element as it was built", () => {
+    const built = { volume: 1, muted: false };
+    wearLevel(built, null);
+    expect(built).toEqual({ volume: 1, muted: false });
   });
 });

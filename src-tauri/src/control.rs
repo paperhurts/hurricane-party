@@ -27,6 +27,8 @@ use tauri::{AppHandle, Emitter, Manager};
 /// `<audio>` element and the video window for its `<video>`. One thing plays
 /// at a time (D69), so `status` answers from whichever kind last said
 /// "playing"; a "paused" from the other side does not take the channel back.
+/// The video window gives it back itself, by closing or by saying it has
+/// nothing to play (D81, D209).
 #[derive(Default)]
 pub struct ControlState(pub Arc<Mutex<Mirror>>);
 
@@ -53,6 +55,35 @@ impl Mirror {
         };
         s.kind = if self.active_video { "video" } else { "audio" }.into();
         s
+    }
+
+    /// Take in what a window says it is doing, and settle which of the two
+    /// is the transport.
+    ///
+    /// D69: whichever last started playing is the transport. A pause or a
+    /// stop from the other side reports itself but does not take it back.
+    ///
+    /// D209: the video window is the transport only while it has something
+    /// to play. `stopped` is its word for having nothing: its track let go,
+    /// or a message where the picture was (a video the person stopped is a
+    /// paused one, D69). On that word the channel goes back to the track, as
+    /// it does when the window closes (`video_gone`, D81). Kept, the window
+    /// stayed the transport with no element to act on a command, so Main's
+    /// Play, Stop, seek and volume, the tray's and the pipe's all went to it
+    /// and were dropped there.
+    fn absorb(&mut self, incoming: PlayerState) {
+        let video = incoming.kind == "video";
+        let state = incoming.state.clone();
+        if video {
+            self.video = incoming;
+        } else {
+            self.audio = incoming;
+        }
+        if state == "playing" {
+            self.active_video = video;
+        } else if video && state == "stopped" {
+            self.active_video = false;
+        }
     }
 }
 
@@ -451,20 +482,7 @@ pub fn update_palette(app: &AppHandle, viscolor: &[String]) -> Result<(), String
 /// unsolicited events are derived — by diffing against the previous mirror,
 /// so a client isn't spammed with a state_changed on every position tick.
 pub fn update_state(app: &AppHandle, incoming: PlayerState) {
-    let video = incoming.kind == "video";
-    apply(app, |m| {
-        if video {
-            m.video = incoming;
-        } else {
-            m.audio = incoming;
-        }
-        // D69: whichever last started playing is the transport. A pause or a
-        // stop from the other side reports itself but does not take it back.
-        let reported = if video { &m.video } else { &m.audio };
-        if reported.state == "playing" {
-            m.active_video = video;
-        }
-    });
+    apply(app, |m| m.absorb(incoming));
 }
 
 /// The video window closed. Its `<video>` is gone with it, so its mirror is
@@ -560,5 +578,66 @@ mod tests {
         let hello = cmd(r#"{"cmd":"hello","protocol_version":1}"#);
         assert!(gate(None, &hello, "hello").is_ok());
         assert!(gate(Some(&bars), &hello, "hello").is_ok());
+    }
+
+    fn says(kind: &str, state: &str, media_id: Option<i64>) -> PlayerState {
+        PlayerState {
+            state: state.into(),
+            kind: kind.into(),
+            media_id,
+            volume: 1.0,
+            ..Default::default()
+        }
+    }
+
+    /// D69: whichever last started playing is the transport, and a pause or
+    /// a stop from the other side does not take it back.
+    #[test]
+    fn whichever_last_started_playing_is_the_transport() {
+        let mut m = Mirror::default();
+        m.absorb(says("audio", "playing", Some(1)));
+        assert_eq!(m.current().kind, "audio");
+        m.absorb(says("video", "playing", Some(2)));
+        assert_eq!(m.current().kind, "video");
+        // The track pausing, as it does when a video starts, changes nothing.
+        m.absorb(says("audio", "paused", Some(1)));
+        assert_eq!(m.current().media_id, Some(2));
+        // Nor does the track being let go of.
+        m.absorb(says("audio", "stopped", None));
+        assert_eq!(m.current().kind, "video");
+        // A video paused, or stopped by the person, which is paused on its
+        // first frame, is still what Play would resume.
+        m.absorb(says("video", "paused", Some(2)));
+        assert!(m.active_video);
+        assert_eq!(m.current().state, "paused");
+    }
+
+    /// D209: a video window with nothing to play hands the channel back to
+    /// the track, as closing it does, so a command reaches something that
+    /// can act on it.
+    #[test]
+    fn a_video_window_with_nothing_to_play_hands_the_channel_back() {
+        // Its track removed from the library: it holds none.
+        let mut m = Mirror::default();
+        m.absorb(says("audio", "paused", Some(1)));
+        m.absorb(says("video", "playing", Some(2)));
+        m.absorb(says("video", "stopped", None));
+        assert!(!m.active_video);
+        let now = m.current();
+        assert_eq!(
+            (now.kind.as_str(), now.state.as_str(), now.media_id),
+            ("audio", "paused", Some(1))
+        );
+
+        // A file that would not open: it holds a track and cannot play it.
+        let mut m = Mirror::default();
+        m.absorb(says("video", "playing", Some(2)));
+        m.absorb(says("video", "stopped", Some(3)));
+        assert!(!m.active_video);
+        assert_eq!(m.current().kind, "audio");
+
+        // And it is the transport again as soon as it plays.
+        m.absorb(says("video", "playing", Some(3)));
+        assert!(m.active_video);
     }
 }

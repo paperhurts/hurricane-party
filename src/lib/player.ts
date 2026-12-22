@@ -1,8 +1,12 @@
-// What a player window does with the media element it holds. An element says
-// less than it seems to. On one that failed to open, `play()` is refused with
-// no event; and a `play()` that a newer load or a pause overtook rejects just
-// as a real refusal does. Main reads and drives its <audio> through these, so
-// the rules can be tested without one.
+// What a player window does with the media element it holds: Main with its
+// <audio>, the video window with its <video>. An element says less than it
+// seems to. On one that failed to open, `play()` is refused with no event; a
+// `play()` that a newer load or a pause overtook rejects just as a real
+// refusal does; and one built anew starts at full volume. The windows read
+// and drive their element through these, so the rules can be tested without
+// one.
+
+export type PlayState = "playing" | "paused" | "stopped";
 
 /** What Play means for the track Main holds. */
 export type PlayStep = "start" | "reopen" | "resume";
@@ -32,4 +36,47 @@ export function playRefusal(e: unknown, failed: boolean): string | null {
   const said = typeof e === "object" && e !== null ? (e as { name?: unknown; message?: unknown }) : null;
   if (said?.name === "AbortError") return null;
   return `Couldn't play: ${said?.message ?? String(e)}`;
+}
+
+/**
+ * The state the video window reports (D70). `stopped` is its word for having
+ * nothing it can play: no element, or one on its way out because the track
+ * was let go or a message has taken the picture's place. Rust hands the
+ * channel back to the track on that word (D209), so it is never said of a
+ * video that can play: one the person stopped is paused on its first frame
+ * (D69).
+ */
+export function videoState(el: { paused: boolean } | null | undefined, showing: boolean): PlayState {
+  if (!el || !showing) return "stopped";
+  return el.paused ? "paused" : "playing";
+}
+
+/**
+ * Asked for the track it already holds, a window plays it. That is nothing
+ * to one that is playing, so a re-click never rewinds (D68); a resume for one
+ * that is paused (D69); and from the top for one that has ended, which is how
+ * repeat one plays a video again (#115, D97). A refusal is the element's to
+ * report, in its own events.
+ */
+export function playHeld(el: { play(): Promise<void> } | null | undefined): void {
+  el?.play().catch(() => {});
+}
+
+/** How loud an element is, and whether it is muted. */
+export type Level = { volume: number; muted: boolean };
+
+/** The level an element is at. */
+export function levelOf(el: Level): Level {
+  return { volume: el.volume, muted: el.muted };
+}
+
+/**
+ * Give an element the level the last one was left at. The level is the
+ * window's, not the element's: a `<video>` built anew starts at full volume
+ * and unmuted, and without this every one the window builds would too.
+ */
+export function wearLevel(el: Level, level: Level | null): void {
+  if (!level) return;
+  el.volume = level.volume;
+  el.muted = level.muted;
 }
