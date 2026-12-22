@@ -42,8 +42,9 @@ pub fn allowed(raw: &str) -> Result<url::Url, String> {
 const MAX_HOPS: usize = 5;
 
 /// What a URL is asked before a request goes to it. In the app that is
-/// [`allowed`] and nothing else. It is a parameter only so that a test can
-/// open the same door on the loopback, where `allowed` lets nothing through.
+/// [`allowed`] and nothing else ([`ours`]). It is a parameter only so that a
+/// test can open the same door on the loopback, where `allowed` lets nothing
+/// through.
 type Rule = fn(&str) -> Result<url::Url, String>;
 
 /// Whether a redirect may be followed: `next` is where the server points,
@@ -105,10 +106,24 @@ fn door(may: Rule) -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(30))
 }
 
-/// The client [`get`] sends with: the door under the app's own rule, and
-/// https only, so nothing is asked in clear text whatever a rule let through.
+/// The app's own door: [`door`] under [`allowed`]. This is the one place the
+/// app gives the door its rule. [`strict`] builds on it for [`get`], and the
+/// test that points a redirect off the allowed hosts asks this same builder,
+/// so the rule it sees refuse the redirect is the one written here.
+fn ours() -> reqwest::ClientBuilder {
+    door(allowed)
+}
+
+/// The client [`get`] sends with: the app's own door, and https only, so
+/// nothing is asked in clear text whatever a rule let through.
+///
+/// No test follows a redirect through this builder itself: `https_only`
+/// refuses a server on the loopback, which has no certificate, before a
+/// redirect is judged. That it stands on [`ours`] is held by this line, and
+/// by the build as far as this: with another door written here in its place,
+/// `ours` is used by the tests alone, and an unused function is an error.
 fn strict() -> reqwest::ClientBuilder {
-    door(allowed).https_only(true)
+    ours().https_only(true)
 }
 
 /// One GET and its body, through `client`.
@@ -241,10 +256,11 @@ mod tests {
         .into_bytes()
     }
 
-    /// The door as `get` builds it, less `https_only`, and with no proxy
-    /// between it and the loopback.
+    /// The app's own door ([`ours`]), which is what `get` sends with less
+    /// `https_only`, and with no proxy between it and the loopback. The rule
+    /// in it is the app's: none is named here.
     fn client() -> reqwest::Client {
-        door(allowed).no_proxy().build().unwrap()
+        ours().no_proxy().build().unwrap()
     }
 
     /// The loopback's own rule, standing in for `allowed` where a redirect
@@ -275,6 +291,9 @@ mod tests {
 
     #[test]
     fn a_redirect_off_the_allowlist_fails_the_request_with_nothing_sent_there() {
+        // On the app's own door, so it is the app's rule that refuses here.
+        // One in `ours` that says yes to any https URL, or to any URL at
+        // all, fails this at once with a connection opened.
         within_seconds(async {
             for (scheme, why) in [
                 ("https", "is not a host this app talks to"),
