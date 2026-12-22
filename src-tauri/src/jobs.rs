@@ -300,9 +300,9 @@ pub fn set_identity(
 }
 
 /// Write down the file a job's own download wrote (D26's "resolved output
-/// path", D204), once yt-dlp has finished it. This one file, and the cover
-/// beside it, are what the job may clear away, in this run or in the one
-/// that comes back after a kill. `updated_at` is left alone: this is a note
+/// path", D204), as soon as it is known which one that is. This one file,
+/// and what yt-dlp left beside it under its name, are what the job may clear
+/// away, in this run or in the one that comes back after a kill. `updated_at` is left alone: this is a note
 /// on the row, not something that happened to the job.
 pub fn set_output(conn: &Connection, id: i64, path: &Path) -> Result<(), DbError> {
     conn.execute(
@@ -993,6 +993,18 @@ mod tests {
             Some(("switched", _))
         ));
         assert_eq!(own_output(&conn, 2), None);
+
+        // One whose video was whole before it was switched keeps knowing
+        // it: the audio path extracts from that file, and never removes a
+        // video (D80).
+        job(&conn, 3, "failed", true, Some("ghi"));
+        let video = Path::new("D:/Music/youtube/Clip [ghi].mp4");
+        set_output(&conn, 3, video).unwrap();
+        assert!(matches!(
+            switch_idle(&conn, 3).unwrap(),
+            Some(("switched", _))
+        ));
+        assert_eq!(own_output(&conn, 3).as_deref(), Some(video));
 
         // The runner's claim leaves the note where it is.
         assert!(

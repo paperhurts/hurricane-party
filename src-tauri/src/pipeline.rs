@@ -1466,7 +1466,7 @@ async fn download_media(
     job_id: Option<i64>,
     want_video: bool,
     root: &Path,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<PathBuf>)> {
     // Grouped by extractor, flat within it (D49).
     //
     // architecture.md's template also nested by `%(uploader)s`, which was
@@ -1538,13 +1538,29 @@ async fn download_media(
     // persisting each one is a SQLite write per tick for every concurrent job.
     // Throttle to ~4Hz; the final state is always written on completion below.
     let mut last_persist = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    // The file this download wrote, once it can be told which one that is
+    // (D204). Looked for as the transfer ends, not only when yt-dlp exits:
+    // the tags and the cover are still to come then, and a Pause or a kill
+    // in that second must find the row already saying whose the file is.
+    let mut wrote: Option<PathBuf> = None;
+    let note_output = |wrote: &mut Option<PathBuf>| {
+        if wrote.is_none() {
+            *wrote = sole_output(root, &probed.id, want_video);
+            if let (Some(id), Some(path)) = (job_id, wrote.as_deref()) {
+                with_db(app, |conn| crate::jobs::set_output(conn, id, path).ok());
+            }
+        }
+    };
 
     while let Some(ev) = rx.recv().await {
         match ev {
             CommandEvent::Stdout(b) => {
                 let chunk = String::from_utf8_lossy(&b);
                 for line in chunk.lines() {
-                    if let Some((done, total, speed, eta, _status)) = parse_progress(line) {
+                    if let Some((done, total, speed, eta, status)) = parse_progress(line) {
+                        if status == "finished" {
+                            note_output(&mut wrote);
+                        }
                         let persist =
                             last_persist.elapsed() >= std::time::Duration::from_millis(250);
                         if persist {
@@ -1579,24 +1595,84 @@ async fn download_media(
         });
     }
 
-    // Deterministic path is why the probe ran first: scan for <id>.* rather
-    // than parsing the filename back out of yt-dlp's chatter.
-    let out = downloaded_output(root, &probed.id, want_video).ok_or_else(|| {
-        PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id))
-    })?;
+    // A video is whole only once its streams are merged, which is after the
+    // last transfer ends, so look again now that yt-dlp is done.
+    note_output(&mut wrote);
 
-    // Written down the moment it is whole (D26, D204): this file is the
-    // job's own, and the run that comes back after a kill has to know which
-    // one that is to clear it away. Only where the template puts it, one
-    // folder below the root (D49). Should the write fail the job carries on:
-    // the worst of it is a source left beside the MP3 after a kill, where
-    // the wrong guess the other way deletes a person's file.
-    if let Some(id) = job_id {
-        if own_source(Some(&out), &out, root).is_some() {
-            with_db(app, |conn| crate::jobs::set_output(conn, id, &out).ok());
+    // Deterministic path is why the probe ran first: scan for <id>.* rather
+    // than parsing the filename back out of yt-dlp's chatter. The file that
+    // is known to be this download's is the one handed back; where it could
+    // not be told apart from another, the lookup's answer is, as before, and
+    // the job then clears nothing away.
+    let out = match &wrote {
+        Some(path) => path.clone(),
+        None => downloaded_output(root, &probed.id, want_video).ok_or_else(|| {
+            PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id))
+        })?,
+    };
+    Ok((out, wrote))
+}
+
+/// The file a download just wrote, when it can be told which one that is
+/// (D204): the only file under the root that carries the id and is the kind
+/// this download writes, lying one folder below the root, where the template
+/// puts it (D49).
+///
+/// The job found no such file before it started, so one alone is the one
+/// yt-dlp has just written. Two are not: a person's own copy that landed
+/// while the download ran, or another job's for the same video, carries the
+/// same name, and there is no telling them apart by it. The answer is then
+/// none, and the job clears nothing away, which leaves a file behind where
+/// the other guess deletes one.
+fn sole_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
+    let keep: fn(&Path) -> bool = if want_video {
+        is_video_container
+    } else {
+        |_| true
+    };
+    let mut all = all_by_id_where(root, id, keep);
+    if all.len() != 1 {
+        return None;
+    }
+    let only = all.pop()?;
+    (only.parent().and_then(Path::parent) == Some(root)).then_some(only)
+}
+
+/// Every file under `root` that carries `[id]` and that `keep` counts, by
+/// the lookup's own rules: a media file, never a transcode's scratch, never
+/// a `.part`, six folders deep at most.
+fn all_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
+    fn walk(
+        dir: &Path,
+        marker: &str,
+        keep: fn(&Path) -> bool,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, marker, keep, depth + 1, out);
+            } else if is_media_ext(&p)
+                && !is_scratch(&p)
+                && keep(&p)
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.ends_with(marker))
+            {
+                out.push(p);
+            }
         }
     }
-    Ok(out)
+    let mut out = Vec::new();
+    walk(root, &format!("[{id}]"), keep, 0, &mut out);
+    out
 }
 
 /// The file a download just produced, by the kind it was asked for. The
@@ -1707,7 +1783,8 @@ fn find_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<Pa
 /// (D204).
 ///
 /// `mine` is what the job's row records (`jobs::own_output`), or what this
-/// run has just fetched. `found` is what the lookup by `[id]` turned up, and
+/// run's download knew for its own (`sole_output`). `found` is what the
+/// lookup by `[id]` turned up, and
 /// that lookup takes any media file under the root carrying the id. With a
 /// chosen download folder (D136) such a file can be a person's own: a video
 /// or a song fetched by hand with yt-dlp is named the same way. So the job
@@ -1736,26 +1813,42 @@ fn own_source(mine: Option<&Path>, found: &Path, root: &Path) -> Option<PathBuf>
 /// at all. Cleanup that only runs on one branch leaves a 64 MB `.webm` next to
 /// every interrupted job, and a stray cover next to every video.
 ///
-/// A video container is never removed. A finished video next to an MP3 is
-/// not scratch, it is the other kind's result, and the audio path derives its
-/// MP3 *from* it (D3) — so stripping `.mp4` here deleted the user's video the
-/// moment they asked for the audio as well (#22, D80).
+/// The source goes only when it is one of the audio path's intermediates,
+/// the same seven kinds as before. A video container is never removed: a
+/// finished video next to an MP3 is not scratch, it is the other kind's
+/// result, and the audio path derives its MP3 *from* it (D3) — so stripping
+/// `.mp4` here deleted the user's video the moment they asked for the audio
+/// as well (#22, D80). A FLAC stays too, as it always has. So nothing is
+/// removed now that was not removed before; a great deal less is.
 fn tidy_own(keep: &Path, source: Option<&Path>) {
     let Some(source) = source else {
         return;
     };
-    if source != keep && !is_video_container(source) {
+    let scratch = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|e| INTERMEDIATES.contains(&e.as_str()));
+    if scratch && source != keep {
         let _ = std::fs::remove_file(source);
     }
-    // What yt-dlp writes for `--write-thumbnail --convert-thumbnails jpg`,
-    // before and after the conversion, and `extract_mp3`'s own scratch.
-    for ext in ["jpg", "jpeg", "png", "webp", "part.mp3"] {
+    for ext in SIDECARS {
         let stray = source.with_extension(ext);
         if stray != keep {
             let _ = std::fs::remove_file(stray);
         }
     }
 }
+
+/// What the audio path's own download can be, and so may be cleared away
+/// once the MP3 is made from it.
+const INTERMEDIATES: [&str; 7] = ["webm", "m4a", "opus", "ogg", "oga", "aac", "wav"];
+
+/// What a download leaves beside its file under the same name: the cover
+/// yt-dlp writes for `--write-thumbnail --convert-thumbnails jpg`, before
+/// and after the conversion; an `.info.json`, which the app never asks for
+/// but a person's own yt-dlp config can; and `extract_mp3`'s scratch.
+const SIDECARS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "info.json", "part.mp3"];
 
 /// Audio/video containers only. Excludes the `.jpg` thumbnail, `.info.json`,
 /// subtitle sidecars, and `.part` files.
@@ -1995,8 +2088,9 @@ pub async fn import_job(
                 (found, source)
             }
             None => {
-                let fetched = download_media(app, url, &probed, job_id, true, &root).await?;
-                let source = own_source(Some(&fetched), &fetched, &root);
+                let (fetched, wrote) =
+                    download_media(app, url, &probed, job_id, true, &root).await?;
+                let source = own_source(wrote.as_deref(), &fetched, &root);
                 (fetched, source)
             }
         };
@@ -2054,9 +2148,9 @@ pub async fn import_job(
         }
         // Either a `.part` (which `--continue` picks up mid-file) or nothing.
         None => {
-            let fetched = download_media(app, url, &probed, job_id, false, &root).await?;
+            let (fetched, wrote) = download_media(app, url, &probed, job_id, false, &root).await?;
             let mp3 = extract_mp3(app, url, &fetched, &probed, job_id).await?;
-            (mp3, own_source(Some(&fetched), &fetched, &root))
+            (mp3, own_source(wrote.as_deref(), &fetched, &root))
         }
     };
 
@@ -2291,38 +2385,112 @@ mod tests {
 
     /// The resume D26 is for: the job fetched its source, was killed, and
     /// comes back. It finds its own file, by the name its row kept, and
-    /// clears it and its cover away as it always did, at whichever point it
-    /// was killed. What else shares the name in that folder stays: the job
-    /// wrote one file, and deletes one.
+    /// clears it away as it always did, with the cover and the `.info.json`
+    /// yt-dlp left beside it, at whichever point it was killed. Another
+    /// media file of the same name in that folder stays: the job wrote one,
+    /// and deletes one.
     #[test]
     fn a_job_clears_away_the_file_its_own_download_wrote_and_no_other() {
         let (root, ours, _) = a_chosen_folder("resume");
         let wrote = ours.join("Song [zzz999].webm");
-        let cover = ours.join("Song [zzz999].jpg");
-        let also = [
-            ours.join("Song [zzz999].opus"),
+        let beside = [
+            ours.join("Song [zzz999].jpg"),
             ours.join("Song [zzz999].info.json"),
         ];
+        let cover = &beside[0];
+        let other = ours.join("Song [zzz999].opus");
 
         // Killed between the download and the conversion: the source is found.
-        for f in [&wrote, &cover, &also[0], &also[1]] {
+        for f in [&wrote, &beside[0], &beside[1], &other] {
             std::fs::write(f, b"x").unwrap();
         }
         let mp3 = make_audio_from(&wrote, Some(&wrote), &root);
         assert!(mp3.exists());
         assert!(!wrote.exists(), "its source goes");
-        assert!(!cover.exists(), "and the cover yt-dlp wrote beside it");
-        for f in &also {
-            assert!(f.exists(), "{} was not the file it wrote", f.display());
+        for f in &beside {
+            assert!(!f.exists(), "and {} with it", f.display());
         }
+        assert!(other.exists(), "the .opus was not the file it wrote");
 
         // Killed after the conversion, before clearing up: the MP3 is found,
         // and the source is still known by the name beside it.
         std::fs::write(&wrote, b"x").unwrap();
-        std::fs::write(&cover, b"x").unwrap();
+        std::fs::write(cover, b"x").unwrap();
         tidy_own(&mp3, own_source(Some(&wrote), &mp3, &root).as_deref());
         assert!(mp3.exists());
         assert!(!wrote.exists() && !cover.exists());
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The row records the file a download wrote only when it can be told
+    /// which one that is: the one file carrying the id, one folder below the
+    /// root. A second copy, wherever under the root it landed while the
+    /// download ran, makes two that no name tells apart. Then there is no
+    /// answer, nothing is recorded, and nothing is cleared away.
+    #[test]
+    fn a_download_knows_its_file_only_when_there_is_one() {
+        let root = std::env::temp_dir().join("hp-d204-sole");
+        let _ = std::fs::remove_dir_all(&root);
+        let ours = root.join("youtube");
+        let talks = root.join("Talks");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&talks).unwrap();
+        let put = |p: &Path| std::fs::write(p, b"x").unwrap();
+        let wrote = ours.join("Song [zzz999].webm");
+
+        // What a download leaves as it ends: the file, its cover, and no
+        // more. A `.part` and a picture are not files of the kind it writes.
+        put(&wrote);
+        put(&ours.join("Song [zzz999].jpg"));
+        put(&ours.join("Other [zzz999].webm.part"));
+        assert_eq!(sole_output(&root, "zzz999", false), Some(wrote.clone()));
+
+        // A second copy in another folder one below the root.
+        let theirs = talks.join("Song [zzz999].webm");
+        put(&theirs);
+        assert_eq!(sole_output(&root, "zzz999", false), None);
+        std::fs::remove_file(&theirs).unwrap();
+
+        // Or at the top of the root, in another container.
+        let theirs = root.join("Song [zzz999].opus");
+        put(&theirs);
+        assert_eq!(sole_output(&root, "zzz999", false), None);
+        std::fs::remove_file(&theirs).unwrap();
+        assert_eq!(sole_output(&root, "zzz999", false), Some(wrote.clone()));
+
+        // Alone, but not where the template writes.
+        std::fs::remove_file(&wrote).unwrap();
+        put(&root.join("Song [zzz999].webm"));
+        assert_eq!(sole_output(&root, "zzz999", false), None);
+
+        // A video download writes a video container. The MP3 an audio import
+        // left, and a `.webm`, are not that, and do not make it two (#22).
+        let video = ours.join("Clip [vvv111].mp4");
+        put(&video);
+        put(&ours.join("Clip [vvv111].mp3"));
+        put(&ours.join("Clip [vvv111].webm"));
+        assert_eq!(sole_output(&root, "vvv111", true), Some(video));
+        assert_eq!(sole_output(&root, "vvv111", false), None);
+        assert_eq!(sole_output(&root, "nope", true), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A FLAC that a job fetched was never among what the audio path cleared
+    /// away, and still is not: the MP3 is made, and the lossless file stays.
+    #[test]
+    fn a_flac_source_stays_as_it_always_has() {
+        let (root, ours, _) = a_chosen_folder("flac");
+        let wrote = ours.join("Song [zzz999].flac");
+        let cover = ours.join("Song [zzz999].jpg");
+        std::fs::write(&wrote, b"x").unwrap();
+        std::fs::write(&cover, b"x").unwrap();
+
+        let mp3 = make_audio_from(&wrote, Some(&wrote), &root);
+
+        assert!(mp3.exists());
+        assert!(wrote.exists(), "a FLAC is not one of the intermediates");
+        assert!(!cover.exists(), "its cover is");
         let _ = std::fs::remove_dir_all(&root);
     }
 
