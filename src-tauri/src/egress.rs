@@ -41,18 +41,24 @@ pub fn allowed(raw: &str) -> Result<url::Url, String> {
 /// does it in one; a chain longer than this is a loop.
 const MAX_HOPS: usize = 5;
 
+/// What a URL is asked before a request goes to it. In the app that is
+/// [`allowed`] and nothing else. It is a parameter only so that a test can
+/// open the same door on the loopback, where `allowed` lets nothing through.
+type Rule = fn(&str) -> Result<url::Url, String>;
+
 /// Whether a redirect may be followed: `next` is where the server points,
-/// `asked` how many URLs this request has asked already, the first included.
+/// `asked` how many URLs this request has asked already, the first included,
+/// and `may` the rule a URL is asked.
 ///
-/// The invariant, with [`allowed`] on the first URL: every URL a request is
-/// sent to is https on a host in [`ALLOWED`], or the request fails with
-/// nothing sent there. A redirect from one allowed host to itself or to the
-/// other still works.
-fn hop(next: &str, asked: usize) -> Result<(), String> {
+/// The invariant, with [`allowed`] as the rule and on the first URL: every
+/// URL a request is sent to is https on a host in [`ALLOWED`], or the request
+/// fails with nothing sent there. A redirect from one allowed host to itself
+/// or to the other still works.
+fn hop(may: Rule, next: &str, asked: usize) -> Result<(), String> {
     if asked > MAX_HOPS {
         return Err(format!("more than {MAX_HOPS} redirects"));
     }
-    allowed(next).map(|_| ())
+    may(next).map(|_| ())
 }
 
 /// The most one answer may hold, far more than a real one needs: the largest
@@ -79,22 +85,30 @@ fn take(body: &mut Vec<u8>, piece: &[u8]) -> Result<(), String> {
 }
 
 /// The client every request is sent with, short of `https_only`, which
-/// [`get`] adds: a test asks this one of a server on the loopback, which has
-/// no certificate. It follows a redirect only where [`hop`] lets it, and
-/// sends no `Referer`, which would tell the next hop the last one's query,
-/// a ZIP code's point among them (D171).
-fn door() -> reqwest::ClientBuilder {
+/// [`strict`] adds: a test asks this one of a server on the loopback, which
+/// has no certificate. It follows a redirect only where [`hop`] lets it under
+/// `may`, and sends no `Referer`, which would tell the next hop the last
+/// one's query, a ZIP code's point among them (D171).
+fn door(may: Rule) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .referer(false)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            match hop(attempt.url().as_str(), attempt.previous().len()) {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            // The first URL and every one followed since.
+            let asked = attempt.previous().len();
+            match hop(may, attempt.url().as_str(), asked) {
                 Ok(()) => attempt.follow(),
                 Err(why) => attempt.error(why),
             }
         }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
+}
+
+/// The client [`get`] sends with: the door under the app's own rule, and
+/// https only, so nothing is asked in clear text whatever a rule let through.
+fn strict() -> reqwest::ClientBuilder {
+    door(allowed).https_only(true)
 }
 
 /// One GET and its body, through `client`.
@@ -137,8 +151,7 @@ async fn fetch(client: &reqwest::Client, u: url::Url) -> Result<Vec<u8>, String>
 /// connection gives up after half a minute rather than hanging a refresh.
 pub async fn get(raw: &str) -> Result<Vec<u8>, String> {
     let u = allowed(raw)?;
-    let client = door()
-        .https_only(true)
+    let client = strict()
         .build()
         .map_err(|e| format!("no HTTP client: {e}"))?;
     fetch(&client, u).await
@@ -168,8 +181,9 @@ mod tests {
         // Inside the allowlist a redirect still works: to the same host, a
         // query tidied, or to the other one.
         let tidied = "https://api.weather.gov/alerts/active?point=30.2896,-81.641";
-        assert!(hop(tidied, 1).is_ok());
-        assert!(hop("https://mapservices.weather.noaa.gov/eventdriven/rest", 1).is_ok());
+        let other = "https://mapservices.weather.noaa.gov/eventdriven/rest";
+        assert!(hop(allowed, tidied, 1).is_ok());
+        assert!(hop(allowed, other, 1).is_ok());
         // Out of it, it is refused: another host, a lookalike, an address,
         // and the right host in clear text.
         for next in [
@@ -180,22 +194,36 @@ mod tests {
             "http://example.com/",
             "ftp://api.weather.gov/",
         ] {
-            assert!(hop(next, 1).is_err(), "{next}");
+            assert!(hop(allowed, next, 1).is_err(), "{next}");
         }
         // A chain ends, however allowed each hop is.
-        assert!(hop(tidied, MAX_HOPS).is_ok());
-        assert!(hop(tidied, MAX_HOPS + 1).is_err());
+        assert!(hop(allowed, tidied, MAX_HOPS).is_ok());
+        assert!(hop(allowed, tidied, MAX_HOPS + 1).is_err());
+    }
+
+    /// The head of the request a connection brings, up to its blank line.
+    async fn head(s: &mut tokio::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut piece = [0u8; 4096];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut piece).await {
+                Ok(n) if n > 0 => head.extend_from_slice(&piece[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
     }
 
     /// A server on the loopback: it answers the first request it gets with
-    /// `answer` and hangs up.
-    async fn serve(listener: TcpListener, answer: Vec<u8>) {
-        if let Ok((mut s, _)) = listener.accept().await {
-            let mut head = [0u8; 4096];
-            let _ = s.read(&mut head).await;
-            let _ = s.write_all(&answer).await;
-            let _ = s.shutdown().await;
-        }
+    /// `answer`, hangs up, and gives back the head of what it was asked.
+    async fn serve(listener: TcpListener, answer: Vec<u8>) -> String {
+        let Ok((mut s, _)) = listener.accept().await else {
+            return String::new();
+        };
+        let asked = head(&mut s).await;
+        let _ = s.write_all(&answer).await;
+        let _ = s.shutdown().await;
+        asked
     }
 
     async fn loopback() -> (TcpListener, String) {
@@ -204,10 +232,35 @@ mod tests {
         (l, at)
     }
 
+    /// An answer that points the request on to `there`.
+    fn pointing_to(there: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {there}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
     /// The door as `get` builds it, less `https_only`, and with no proxy
     /// between it and the loopback.
     fn client() -> reqwest::Client {
-        door().no_proxy().build().unwrap()
+        door(allowed).no_proxy().build().unwrap()
+    }
+
+    /// The loopback's own rule, standing in for `allowed` where a redirect
+    /// has to be let through: 127.0.0.1 in clear text, and nowhere else.
+    fn here(raw: &str) -> Result<url::Url, String> {
+        let u = url::Url::parse(raw).map_err(|e| format!("not a URL: {e}"))?;
+        match u.host_str() {
+            Some("127.0.0.1") => Ok(u),
+            _ => Err(format!("{raw} is not on the loopback")),
+        }
+    }
+
+    /// The same door under that rule: everything `get` sends with but the
+    /// rule itself and `https_only`.
+    fn client_here() -> reqwest::Client {
+        door(here).no_proxy().build().unwrap()
     }
 
     /// Runs a test's requests, and fails it rather than let it wait on a
@@ -230,14 +283,7 @@ mod tests {
                 let (first, start) = loopback().await;
                 let (elsewhere, there) = loopback().await;
                 let there = there.replacen("http", scheme, 1);
-                tauri::async_runtime::spawn(serve(
-                    first,
-                    format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {there}\r\nContent-Length: 0\r\n\
-                         Connection: close\r\n\r\n"
-                    )
-                    .into_bytes(),
-                ));
+                tauri::async_runtime::spawn(serve(first, pointing_to(&there)));
                 // Whichever comes first: the request's end, or a connection
                 // where the redirect pointed, which nothing may open.
                 let client = client();
@@ -251,6 +297,86 @@ mod tests {
                 let later = tokio::time::timeout(Duration::from_millis(200), elsewhere.accept());
                 assert!(later.await.is_err(), "nor is one on its way to {there}");
             }
+        });
+    }
+
+    #[test]
+    fn a_redirect_the_rule_allows_is_followed_and_not_told_where_it_came_from() {
+        // The rule's yes, at the client: the answer is the second server's,
+        // not the first one's 302 handed back. And the second is not told
+        // the first URL, whose query is what a `Referer` would give away.
+        within_seconds(async {
+            let (first, start) = loopback().await;
+            let (second, there) = loopback().await;
+            let start = format!("{start}alerts/active?point=30.2896,-81.641");
+            tauri::async_runtime::spawn(serve(first, pointing_to(&format!("{there}tidied"))));
+            let second = tauri::async_runtime::spawn(serve(
+                second,
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"features\":[]}".to_vec(),
+            ));
+            let body = fetch(&client_here(), url::Url::parse(&start).unwrap()).await;
+            assert_eq!(body.as_deref(), Ok(&b"{\"features\":[]}"[..]));
+            let asked = second.await.unwrap().to_ascii_lowercase();
+            assert!(asked.starts_with("get /tidied "), "{asked}");
+            assert!(asked.contains("user-agent: hurricane-party"), "{asked}");
+            assert!(!asked.contains("referer"), "{asked}");
+            assert!(!asked.contains("30.2896"), "{asked}");
+        });
+    }
+
+    #[test]
+    fn a_chain_of_redirects_the_rule_allows_fails_at_the_sixth() {
+        // The count, at the client: a server that points every request back
+        // at itself is asked the first URL and five more, and no seventh.
+        within_seconds(async {
+            let (listener, start) = loopback().await;
+            let asked = std::cell::Cell::new(0usize);
+            // It answers in full once the chain has run past its end, so a
+            // chain that is not cut fails here at once with an answer.
+            let server = async {
+                for n in 1..=MAX_HOPS + 3 {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    asked.set(n);
+                    let _ = head(&mut s).await;
+                    let answer = if n > MAX_HOPS + 1 {
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npast the end".to_vec()
+                    } else {
+                        pointing_to(&format!("{start}again/{n}"))
+                    };
+                    let _ = s.write_all(&answer).await;
+                    let _ = s.shutdown().await;
+                }
+            };
+            let client = client_here();
+            let got = tokio::select! {
+                got = fetch(&client, url::Url::parse(&start).unwrap()) => got,
+                () = server => panic!("the chain ran on for {} requests", asked.get()),
+            };
+            let e = got
+                .map(|body| body.len())
+                .expect_err("a sixth redirect is an error, not an answer");
+            assert!(e.contains("pointed the request elsewhere"), "{e}");
+            assert!(e.contains("more than 5 redirects"), "{e}");
+            assert_eq!(asked.get(), MAX_HOPS + 1, "the first URL and five more");
+        });
+    }
+
+    #[test]
+    fn the_client_get_sends_with_asks_nothing_in_clear_text() {
+        // `allowed` and `hop` already refuse clear text. This is the client
+        // refusing it too, before a connection is opened, were either to
+        // let one through.
+        within_seconds(async {
+            let (listener, at) = loopback().await;
+            let client = strict().no_proxy().build().unwrap();
+            let got = tokio::select! {
+                got = fetch(&client, url::Url::parse(&at).unwrap()) => got,
+                _ = listener.accept() => panic!("a connection was opened in clear text"),
+            };
+            got.map(|body| body.len())
+                .expect_err("clear text is an error, not an answer");
+            let later = tokio::time::timeout(Duration::from_millis(200), listener.accept());
+            assert!(later.await.is_err(), "nor is one on its way");
         });
     }
 
@@ -279,13 +405,15 @@ mod tests {
                 .expect_err("an answer that says it is past the cap is refused");
             assert!(e.contains("larger than this app reads"), "{e}");
             // One that gives no length and keeps sending is cut off at the
-            // cap.
+            // cap. Only its length is kept for the failure's words: a body
+            // read whole would be printed whole, sixteen million bytes of it.
             let (listener, at) = loopback().await;
             let mut answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
             answer.resize(answer.len() + MAX_BODY + 1, b'x');
             tauri::async_runtime::spawn(serve(listener, answer));
             let e = fetch(&client(), url::Url::parse(&at).unwrap())
                 .await
+                .map(|body| body.len())
                 .expect_err("an answer that runs past the cap is refused");
             assert!(e.contains("larger than this app reads"), "{e}");
             // An answer under it comes back whole, so the refusals above are
