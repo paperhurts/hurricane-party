@@ -204,7 +204,12 @@ fn with_db<T>(app: &AppHandle, f: impl FnOnce(&rusqlite::Connection) -> T) -> Op
 /// window move.
 fn emit(app: &AppHandle, job_id: Option<i64>, p: Progress) {
     if let Some(id) = job_id {
-        with_db(app, |conn| crate::jobs::set_progress(conn, id, &p).ok());
+        // A write the row refuses is said, not dropped (D206): every job's
+        // last report was refused from the day the queue shipped, and
+        // nothing showed it.
+        if let Some(Err(e)) = with_db(app, |conn| crate::jobs::set_progress(conn, id, &p)) {
+            eprintln!("job {id}: its {} progress was not written: {e}", p.stage);
+        }
     }
     let _ = app.emit("job-progress", p);
 }

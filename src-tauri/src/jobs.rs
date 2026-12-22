@@ -343,12 +343,21 @@ pub fn set_progress(conn: &Connection, id: i64, p: &Progress) -> Result<(), DbEr
         Some(t) if t > 0 => p.bytes_done as f64 / t as f64,
         _ => 0.0,
     };
+    // Every stage the pipeline reports is one the row can hold (D206). Its
+    // last report says "done" and carries the finished file's size, and
+    // "done" is not a stage of the row: the CHECK refused the whole write, so
+    // the size never landed. A finished job's stage is `verify`, the one
+    // `finish` gives it.
+    let stage = match p.stage {
+        "done" => "verify",
+        other => other,
+    };
     conn.execute(
         "UPDATE jobs SET stage = ?2, bytes_done = ?3, bytes_total = ?4,
                          progress = ?5, updated_at = ?6 WHERE id = ?1",
         params![
             id,
-            p.stage,
+            stage,
             p.bytes_done as i64,
             p.bytes_total.map(|v| v as i64),
             pct,
@@ -1839,5 +1848,63 @@ mod tests {
             .unwrap();
         assert_eq!((state.as_str(), error, not_before), ("queued", None, None));
         assert_eq!(retry_in(&conn, 99).unwrap(), 0);
+    }
+
+    /// D206: every stage the pipeline reports is one the row can hold, the
+    /// last included. That one carries the finished file's size, and it is
+    /// what a prep run counts as written (D140).
+    #[test]
+    fn a_finished_downloads_size_reaches_its_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        conn.execute("INSERT INTO batches (id, created_at) VALUES (1, 0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, url, status, stage, batch_id, created_at, updated_at)
+             VALUES (1, 'https://youtu.be/x', 'running', 'probe', 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let report = |stage: &'static str, bytes_done: u64, bytes_total: Option<u64>| {
+            set_progress(
+                &conn,
+                1,
+                &Progress {
+                    url: "https://youtu.be/x".into(),
+                    stage,
+                    bytes_done,
+                    bytes_total,
+                    speed_bps: None,
+                    eta_s: None,
+                    note: None,
+                },
+            )
+        };
+        let row = || -> (String, i64, Option<i64>, f64) {
+            conn.query_row(
+                "SELECT stage, bytes_done, bytes_total, progress FROM jobs WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        // An audio download, as the pipeline reports it.
+        report("probe", 0, None).unwrap();
+        report("download", 4_096, Some(8_192)).unwrap();
+        assert_eq!(row(), ("download".to_string(), 4_096, Some(8_192), 0.5));
+        report("extract", 0, None).unwrap();
+        assert_eq!(row(), ("extract".to_string(), 0, None, 0.0));
+        report("done", 7_000, Some(7_000)).expect("the last report is one the row can hold");
+        assert_eq!(row(), ("verify".to_string(), 7_000, Some(7_000), 1.0));
+
+        finish(&conn, 1).unwrap();
+        assert_eq!(status(&conn, 1).as_deref(), Some("done"));
+        assert_eq!(row(), ("verify".to_string(), 7_000, Some(7_000), 1.0));
+        // What the prep window reads of it: its real size, written and whole.
+        let run = crate::prep::latest(&conn).unwrap().unwrap();
+        assert_eq!(
+            (run.done, run.written, run.expected, run.unknown),
+            (1, 7_000, 7_000, 0)
+        );
     }
 }
