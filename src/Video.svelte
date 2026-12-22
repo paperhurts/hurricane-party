@@ -2,7 +2,16 @@
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "./lib/media";
-  import { levelOf, playHeld, videoState, wearLevel, type Level } from "./lib/player";
+  import {
+    firstLevel,
+    isPlaying,
+    levelOf,
+    playHeld,
+    videoState,
+    wearLevel,
+    windowTitle,
+    type Level,
+  } from "./lib/player";
   import { emitTo, listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { applyTheme, isWearable } from "./lib/theme";
@@ -36,15 +45,39 @@
   let video = $state<HTMLVideoElement | undefined>();
   // How loud the window is, and whether it is muted: the window's, not the
   // element's, so a <video> built after a message or a removed track starts
-  // where the last one was left and not at full volume.
+  // where the last one was left and not at full volume. `level` is what its
+  // element wears, null before the window has built one. It is the window's
+  // `own` from the first video that plays in it (`played`); until then
+  // `load` takes the track's level for each video it is asked for, the one
+  // it already holds included (`takeTracksLevel`, D214).
   let level: Level | null = null;
+  let own = false;
   // The element, whenever the window gets one or loses it. A new one wears
   // the window's level. And the moment there is none, whatever took it (the
   // track let go, a message in the picture's place), Rust is told the window
   // has nothing to play, so the channel goes back to the track (D209).
   $effect(() => {
     const v = video;
-    untrack(() => (v ? wearLevel(v, level) : report()));
+    untrack(() => {
+      if (!v) return report();
+      wearLevel(v, level);
+      level = levelOf(v);
+    });
+  });
+
+  // The title bar names the video the window holds, and reads as it did
+  // before it held any once it holds none (`windowTitle`): the page's own
+  // title, which is the one the window is opened with. From an effect on the
+  // track itself, so every way of letting go of it is covered; the old
+  // video's title used to stay over "That track is no longer in the
+  // library." Naming the window is cosmetic, so a failure is logged and
+  // nothing else: caught where it could set `error`, a missing
+  // `core:window:allow-set-title` once put a message where the video was.
+  $effect(() => {
+    const title = windowTitle(track, document.title);
+    Promise.resolve()
+      .then(() => getCurrentWindow().setTitle(title))
+      .catch((e) => console.warn("couldn't set the window title:", e));
   });
 
   /** Take the row out of the library (#78). The window stays (D69), and says so. */
@@ -61,6 +94,31 @@
     missing = false;
     error = why;
     report();
+  }
+
+  /**
+   * A look at the element when it says anything of playing. Once a video
+   * has played here the level is the window's own (`isPlaying`), so the
+   * track's is never taken over one the person has heard, and an element
+   * that never played, its file not opening, leaves the window without one.
+   */
+  function played() {
+    if (!own && video && isPlaying(video)) own = true;
+  }
+
+  /**
+   * The first video to play in the window plays where Main's volume is
+   * (D214), so while none has, the level is asked for each time the window
+   * is asked for a video: before there is an element to wear it, or onto
+   * the one that has yet to play. Rust mirrors what Main last set (D70),
+   * and a command asks only Rust, so no window is sent an event for this.
+   * With no answer the element is left as it is.
+   */
+  async function takeTracksLevel() {
+    const mains = await invoke<number | null>("track_level").catch(() => null);
+    // A video may have played while Rust was asked: `own` is read again.
+    level = firstLevel(level, own, mains);
+    if (video) wearLevel(video, level);
   }
 
   /**
@@ -120,6 +178,17 @@
     // failed switch since then may have left its message over the video, and
     // this click is the user asking for the track back.
     if (track?.id === id) {
+      // A video that has yet to play here is still the window's first, and
+      // plays where Main's volume is now (D214): one that would not open,
+      // asked for again once its file is back, used to play at the level
+      // Main had when it failed, and that became the window's own. Asked
+      // before the message goes, since that builds the element that wears
+      // it. The track may be let go of while Rust is asked, and then there
+      // is nothing here to play.
+      if (!own) {
+        await takeTracksLevel();
+        if (track?.id !== id) return;
+      }
       error = null;
       // And it is asked to play: nothing to a video that is playing, a resume
       // for one left paused (D69), from the top for one that has ended, which
@@ -137,6 +206,9 @@
         return;
       }
       const url = await mediaSrc(found.path);
+      // Until a video has played here the level is the track's, asked for
+      // before this one is shown (`takeTracksLevel`, D214).
+      if (!own) await takeTracksLevel();
       track = found;
       src = url;
       error = null;
@@ -152,16 +224,6 @@
     // (D68). Only after a successful load: a failed one leaves the URL on the
     // last track that worked.
     history.replaceState(null, "", `?id=${id}`);
-
-    // Naming the window is cosmetic, so it gets its own catch. It used to sit
-    // inside the try above, which meant a missing `core:window:allow-set-title`
-    // permission set `error` — and the template renders the error INSTEAD of
-    // the video. A decorative failure took the whole feature down.
-    try {
-      await getCurrentWindow().setTitle(track.title);
-    } catch (e) {
-      console.warn("couldn't set the window title:", e);
-    }
   }
 
   onMount(() => {
@@ -253,10 +315,15 @@
         // controls resuming the video pauses the track in Main, not only the
         // library's click that opened it.
         emitTo("main", "player:pause").catch(() => {});
+        played();
         report();
       }}
+      onplaying={played}
       onpause={report}
-      ontimeupdate={report}
+      ontimeupdate={() => {
+        played();
+        report();
+      }}
       onvolumechange={() => {
         if (video) level = levelOf(video);
         report();

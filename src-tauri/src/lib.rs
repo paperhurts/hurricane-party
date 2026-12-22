@@ -669,9 +669,13 @@ fn delete_media_file(app: AppHandle, path: String) -> Result<(), db::DbError> {
 
 /// The webview reporting playback state. Rust has no audio (D5), so this is
 /// the only way the control channel can answer `status` truthfully.
+///
+/// `started` comes only from Main, with the report it makes as it asks its
+/// element to play a track that has not begun (D214); the video window never
+/// sends it.
 #[tauri::command]
-fn report_state(app: AppHandle, state: hp_control::PlayerState) {
-    control::update_state(&app, state);
+fn report_state(app: AppHandle, state: hp_control::PlayerState, started: Option<bool>) {
+    control::update_state(&app, state, started.unwrap_or(false));
 }
 
 /// Main reporting the analyser's ramp, which it resolves from the skin and
@@ -696,6 +700,14 @@ fn transport(app: AppHandle, cmd: String, arg: Option<f64>) -> Result<(), String
 #[tauri::command]
 fn transport_state(app: AppHandle) -> hp_control::PlayerState {
     control::current(&app)
+}
+
+/// The track's level, as Main last set it: what a video window with no level
+/// of its own plays its first video at (D214). It asks, so no window has to
+/// be told. `None` until Main has reported.
+#[tauri::command]
+fn track_level(app: AppHandle) -> Option<f64> {
+    control::track_level(&app)
 }
 
 // ---- viz stream (D15, #6) ---------------------------------------------------
@@ -2258,6 +2270,7 @@ pub fn run() {
             report_palette,
             transport,
             transport_state,
+            track_level,
             viz_frame,
             viz_demand,
             wm_drag_start,

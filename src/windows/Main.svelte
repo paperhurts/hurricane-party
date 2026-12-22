@@ -5,7 +5,19 @@
   // is playing. Transport arriving from the control pipe lands here too.
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "../lib/media";
-  import { playAsks, playRefusal, playStep } from "../lib/player";
+  import {
+    askSays,
+    looked,
+    playAsks,
+    playRefusal,
+    playStep,
+    toggleStep,
+    trackSays,
+    trackShows,
+    type Handed,
+    type PlayState,
+    type Shown,
+  } from "../lib/player";
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import Classic from "./Classic.svelte";
   import SpectrumBars from "./SpectrumBars.svelte";
@@ -86,10 +98,19 @@
   }
 
   let track = $state<Track | null>(null);
-  // `playing` follows the element; `stopped` is the transport's own state,
-  // because a paused track and a stopped one both have the element paused.
-  let playing = $state(false);
+  // `shown` is what this window's display reads of the track: what the track
+  // last said of itself (`show`, D214), so it follows the element once it
+  // has begun to play the track, not when it is asked to, and holds what it
+  // read while the element opens one. `stopped` is the transport's own state,
+  // because a paused track and a stopped one both have the element paused; it
+  // is set at the ask, where the display is not.
+  let shown = $state<Shown>("none");
+  let playing = $derived(shown === "playing");
   let stopped = $state(true);
+  // The track whose file the element was last handed, and whether the
+  // element has begun to play it (`looked`). Not `track`: between taking a
+  // track and handing its file over, the element still holds the last one.
+  let handed: Handed | null = null;
   let pos = $state(0);
   let dur = $state(0);
   let vol = $state(1);
@@ -126,8 +147,8 @@
   // element's otherwise. Everything below the fold reads these, never the raw
   // audio state directly.
   let uiPlaying = $derived(remote ? remote.state === "playing" : playing);
-  let uiPaused = $derived(remote ? remote.state === "paused" : !!track && !stopped && !playing);
-  let uiStopped = $derived(remote ? remote.state === "stopped" : !!track && stopped);
+  let uiPaused = $derived(remote ? remote.state === "paused" : shown === "paused");
+  let uiStopped = $derived(remote ? remote.state === "stopped" : shown === "stopped");
   let uiPos = $derived(remote ? (remote.pos_s ?? 0) : pos);
   let uiDur = $derived(remote ? (remote.duration_s ?? 0) : dur);
   let uiVol = $derived(remote ? remote.volume : vol);
@@ -181,6 +202,8 @@
     if (t.raise) invoke("wm_raise", { label: "main" }).catch(() => {});
     ensureGraph();
     audio.src = await mediaSrc(t.path);
+    // The element holds this track's file from here, and has not begun it.
+    handed = { id: t.id, begun: false };
     // One transport (D69): starting a track pauses a video that is playing.
     // Nothing resumes it; the video window stays on its paused frame.
     emitTo("video", "hp://pause").catch(() => {});
@@ -216,6 +239,11 @@
     }
     stopped = false;
     ensureGraph();
+    // A track that has not begun takes the channel from a video here, at the
+    // ask, read as paused until it plays (`askSays`, D214).
+    handed = looked(handed, audio.readyState);
+    const started = askSays(track?.id ?? null, handed);
+    if (started) report(started, true);
     try {
       await audio.play();
     } catch (e) {
@@ -237,11 +265,27 @@
     push();
   }
 
+  /**
+   * Play / Pause as one press: the mini-player's button, the track's own
+   * row in the library, the tray's and the pipe's `toggle`. It goes by what
+   * the track reads after a look at the element (`toggleStep`, D214), the
+   * word the mini-player's button and the row's are labelled from, and not
+   * by the element's `paused`, which is false from the moment a track is
+   * asked to play: while one opened under a button that said Play, the
+   * press paused it, and it never sounded.
+   */
+  function toggle() {
+    show();
+    if (toggleStep(shown) === "pause") pause();
+    else play();
+  }
+
   function stop() {
     audio.pause();
     audio.currentTime = 0;
     pos = 0;
     stopped = true;
+    show();
     push();
   }
 
@@ -272,22 +316,78 @@
   }
   const uiPlay = () => (remote ? remoteCmd("play") : play());
   const uiPause = () => (remote ? remoteCmd("pause") : pause());
-  const uiToggle = () => (remote ? remoteCmd("toggle") : audio.paused ? play() : pause());
+  const uiToggle = () => (remote ? remoteCmd("toggle") : toggle());
   const uiStop = () => (remote ? remoteCmd("stop") : stop());
   const uiSeek = (frac: number) =>
     remote ? remoteCmd("seek", frac * (remote.duration_s ?? 0)) : seekTo(frac);
   const uiVolume = (frac: number) => (remote ? remoteCmd("volume", frac) : setVol(frac));
 
-  /** Tell every window what is playing, so the library's and the playlist's rows can light up. */
-  function tell() {
-    emit("player:now", { id: track?.id ?? null, playing }).catch(() => {});
+  /**
+   * What Main says of its track right now, or null while the element is
+   * still opening it (`trackSays`, D214). Everything Main says of playing,
+   * to the channel (`push`), to the other windows (`tell`) and on its own
+   * display (`show`), is this, so none of them says a track is playing
+   * before its element has begun to play it.
+   */
+  function says(): PlayState | null {
+    handed = looked(handed, audio.readyState);
+    return trackSays(track?.id ?? null, stopped, audio.paused, !!audio.error, handed);
   }
 
-  /** Mirror into Rust so the control channel answers `status` truthfully. */
+  /**
+   * The display takes the track's word as it stands now, and keeps what it
+   * read while the track has none (`trackShows`). Called wherever the track
+   * may have something new to say; taking a track is not one of them, so
+   * the tags stay as they were until its element answers.
+   */
+  function show() {
+    shown = trackShows(track?.id ?? null, says(), shown);
+  }
+
+  /**
+   * The element has something to say about playing: it was asked to, it
+   * can, it is. Take its word as it stands now, show it and pass it on. A
+   * track resumed has begun, and is playing the moment it is asked; one just
+   * handed over is playing when the element has opened it. Until then the
+   * display stays as it was, and so does the channel while the track has it,
+   * so one that will not open is never playing, and from one track to the
+   * next there is no pause on the way in.
+   */
+  function heard() {
+    show();
+    push();
+    tell();
+  }
+
+  /**
+   * Tell every window which track Main holds, and whether it is playing, so
+   * the library's and the playlist's rows can light up. The track is told at
+   * once, playing or not: the EQ window brings that track's own EQ (#121),
+   * and should have it before the sound starts.
+   */
+  function tell() {
+    emit("player:now", { id: track?.id ?? null, playing: says() === "playing" }).catch(() => {});
+  }
+
+  /**
+   * Mirror into Rust so the control channel answers `status` truthfully.
+   * Nothing is said while the element is still opening the track.
+   */
   function push() {
+    const state = says();
+    if (state) report(state);
+  }
+
+  /**
+   * The report itself. `started` goes with the one made as a track that has
+   * not begun is asked to play (`askSays`): on it the mirror gives the track
+   * the channel a video has, and hears nothing if the track has it already
+   * (D214).
+   */
+  function report(state: PlayState, started = false) {
     invoke("report_state", {
       state: {
-        state: !track || stopped ? "stopped" : audio.paused ? "paused" : "playing",
+        state,
         kind: "audio",
         media_id: track?.id ?? null,
         title: track?.title ?? null,
@@ -296,6 +396,7 @@
         pos_s: pos,
         volume: vol,
       },
+      started,
     }).catch(() => {});
   }
 
@@ -310,16 +411,22 @@
     error = missing
       ? "Can't open this file. Moved or deleted?"
       : `Playback failed (${audio.error?.message || code || "unknown"})`;
-    playing = false;
     // An element that failed is paused here, not left to the engine. Nothing
     // in the spec pauses it: Edge does, for an element in the document, a
     // moment after this event, and one outside a document stays `paused ===
-    // false` for good. The toggle and `push` below both read `paused`, so
-    // left as it was a failed track would toggle to a silent pause where it
-    // should be tried again, and be reported as playing.
+    // false` for good. The toggle read `paused` when this was written, and
+    // left as it was a failed track toggled to a silent pause where it
+    // should be tried again. It goes by what the track says now
+    // (`toggleStep`, D214), which is paused for a failed element either way;
+    // the element is paused all the same, so that `paused` is true of a
+    // track that makes no sound for whatever else reads it, and its `pause`
+    // event tells the graph to let go of the device (#88).
     audio.pause();
-    push();
-    tell();
+    // Paused, with whatever the channel is: a track that failed before it
+    // began took it when it was started (`askSays`, D214), so Play is the
+    // retry (D209); one the person has left for a video since takes nothing
+    // back by failing late.
+    heard();
     // The library is where the click came from and where the row is; it
     // shows the same words with the way out beside them (#78).
     if (missing) {
@@ -347,15 +454,14 @@
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
+    handed = null;
     track = null;
     error = null;
     missing = false;
     stopped = true;
-    playing = false;
     pos = 0;
     dur = 0;
-    push();
-    tell();
+    heard();
   }
 
   function removeMissing() {
@@ -392,7 +498,7 @@
       }, { target: { kind: "WebviewWindow", label: "main" } }),
       // The library opened a video (D69), or clicked the row that is playing.
       listen("player:pause", () => pause()),
-      listen("player:toggle", () => (audio.paused ? play() : pause())),
+      listen("player:toggle", () => toggle()),
       listen<EqState>("eq:set", (e) => {
         eq = e.payload;
         graph?.applyEq(eq);
@@ -413,7 +519,7 @@
           const { cmd, arg } = e.payload;
           if (cmd === "play") play();
           else if (cmd === "pause") pause();
-          else if (cmd === "toggle") audio.paused ? play() : pause();
+          else if (cmd === "toggle") toggle();
           else if (cmd === "stop") stop();
           else if (cmd === "next") step(1);
           else if (cmd === "prev") step(-1);
@@ -705,22 +811,22 @@
   crossorigin="anonymous"
   hidden
   onplay={() => {
-    playing = true;
     // One transport (D69), on the element's own event so it holds for
     // every way of starting: this window's button, the pipe, a key. The
     // library's row click already did this; this window's play did not,
     // and a video kept running under a resumed track.
     emitTo("video", "hp://pause").catch(() => {});
-    push();
-    tell();
+    // `play` is the asking, and comes before a file just handed over has
+    // been opened. Whether the track is playing is the element's to say.
+    heard();
   }}
+  onplaying={heard}
+  oncanplay={heard}
   onpause={() => {
-    playing = false;
     // Pause, stop, ended, unload: every way of going quiet ends here, so
     // this is where the graph is told to let go of the device (#88).
     graph?.idle();
-    push();
-    tell();
+    heard();
   }}
   onended={() => {
     // Not step(1): an ending is not a press of Next, and only an ending
@@ -729,7 +835,10 @@
   }}
   ontimeupdate={() => {
     pos = audio.currentTime;
-    push();
+    // A tick of the clock while nothing has said playing may be the first
+    // the element says of it: an engine owes no order to its events.
+    if (playing) push();
+    else heard();
   }}
   ondurationchange={() => {
     if (Number.isFinite(audio.duration)) dur = audio.duration;
