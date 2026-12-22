@@ -119,6 +119,15 @@ CREATE TABLE media (
   UNIQUE (root_id, relpath)
 );
 
+-- a track a person removed whose file was kept (D213): where the file is and the size
+-- it had, so the folder watch leaves it out. read only where there is no media row
+CREATE TABLE removed (
+  root_id       INTEGER NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+  relpath       TEXT NOT NULL,
+  filesize      INTEGER NOT NULL,
+  PRIMARY KEY (root_id, relpath)
+);
+
 CREATE TABLE playlists (
   id            INTEGER PRIMARY KEY,
   name          TEXT NOT NULL,
@@ -230,7 +239,8 @@ that exist purely to avoid a painful retrofit later — `profile_id` (O9), `libr
 
 There is deployed data now (the v0.4 Releases), so a column added since goes through
 `db::migrate`, which runs on every open and adds what an older database lacks:
-`playlists.position` (D116) is the first.
+`playlists.position` (D116) is the first. A table added since needs no step there: the
+`CREATE TABLE IF NOT EXISTS` batch makes it on the next open (`removed`, D213).
 
 The one data fix since is `db::normalize_roots`, run on every open (D83): a root the
 scanner stored in Windows' verbatim form (`\\?\C:\…`) is folded into the plain-path twin
@@ -242,8 +252,9 @@ then on.
 Three verbs, in `library.rs`, kept apart on purpose (D83, #78):
 
 - **Remove** a row: the row goes, its playlist memberships go (the cascade, then each list
-  closes its gap), the file stays. No undo; adding the folder or the URL again brings it
-  back.
+  closes its gap), the file stays. The removal is remembered while the file stays where
+  it is (`removed`), so the folder watch leaves the file out. No undo; adding the folder
+  or the URL again still brings it back (D213).
 - **Delete the file**: a separate call, made after the row is gone, from the notice that
   has already printed the path, behind a warning dialog. Rust refuses any path outside a
   library root. The only destructive action in the app.

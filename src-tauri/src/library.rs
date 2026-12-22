@@ -6,7 +6,8 @@
 //!     with it (the schema cascades) and each playlist closes the gap, so
 //!     positions stay dense the way `playlist::remove_item` keeps them. Adding the
 //!     folder or the URL again brings the row back, which is why there is no
-//!     undo.
+//!     undo. The removal is remembered while the file stays where it is
+//!     (`removed`), so the watch leaves the file out (D213).
 //!   - **`delete_file`**: the file goes. A separate call, made after the row is
 //!     gone, from the one place that has already said the path out loud. It is
 //!     the one destructive action in the app, so it refuses anything outside a
@@ -29,31 +30,45 @@ pub struct Removed {
     pub path: String,
 }
 
-/// Title and absolute path of one row, rebuilt from `(root, relpath)` the way
-/// `playlist::MediaRow` does (D28: the absolute path is never stored).
-fn lookup(conn: &Connection, id: i64) -> Result<Option<(String, String)>, DbError> {
+/// What a removal needs of the row it takes: its title, where its file is as
+/// `(root, relpath)` (D28: the absolute path is never stored), and the size
+/// the row had.
+struct Row {
+    title: String,
+    root_id: i64,
+    root: String,
+    relpath: String,
+    filesize: Option<i64>,
+}
+
+fn lookup(conn: &Connection, id: i64) -> Result<Option<Row>, DbError> {
     Ok(conn
         .query_row(
-            "SELECT m.title, r.path, m.relpath FROM media m
+            "SELECT m.title, m.root_id, r.path, m.relpath, m.filesize FROM media m
              JOIN library_roots r ON r.id = m.root_id WHERE m.id = ?1",
             [id],
             |r| {
-                let title: String = r.get(0)?;
-                let root: String = r.get(1)?;
-                let rel: String = r.get(2)?;
-                Ok((
-                    title,
-                    Path::new(&root).join(rel).to_string_lossy().to_string(),
-                ))
+                Ok(Row {
+                    title: r.get(0)?,
+                    root_id: r.get(1)?,
+                    root: r.get(2)?,
+                    relpath: r.get(3)?,
+                    filesize: r.get(4)?,
+                })
             },
         )
         .optional()?)
 }
 
 fn remove_in(tx: &Transaction, id: i64) -> Result<Removed, DbError> {
-    let Some((title, path)) = lookup(tx, id)? else {
+    let Some(row) = lookup(tx, id)? else {
         return Err(DbError::Io(format!("track {id} is not in the library")));
     };
+    // The absolute path, rebuilt the way `playlist::MediaRow` does.
+    let path = Path::new(&row.root)
+        .join(&row.relpath)
+        .to_string_lossy()
+        .to_string();
     // Which lists lose a member, asked before the cascade takes the evidence.
     let lists: Vec<i64> = {
         let mut st =
@@ -67,10 +82,64 @@ fn remove_in(tx: &Transaction, id: i64) -> Result<Removed, DbError> {
     for pid in lists {
         playlist::compact(tx, pid)?;
     }
+    // In the transaction that takes the row, so a checked selection is
+    // remembered all or nothing with it (D84).
+    remember(tx, &row)?;
+    let title = row.title;
     // Every row that leaves is on the record. A library is the user's, and
     // "where did that row go?" deserves an answer from the log, not a guess.
     eprintln!("library: removed {id} ({title}) at {path}");
     Ok(Removed { id, title, path })
+}
+
+/// What a removal leaves for the watch (D213). Every removal leaves the record
+/// at its path true for now: the file's size if the file is there, the row's
+/// if its drive is out, and no record if the file has gone.
+///
+/// The size is the file's on disk, never the row's while the file can be
+/// read: a row's size can be stale, and the watch would then take the file
+/// for one that had changed.
+fn remember(tx: &Connection, row: &Row) -> Result<(), DbError> {
+    let at = Path::new(&row.root).join(&row.relpath);
+    let size = match std::fs::metadata(&at) {
+        Ok(m) if m.is_file() => Some(m.len() as i64),
+        // Something else is at the path: no file to keep out.
+        Ok(_) => None,
+        // Gone from a root that is there: nothing to keep out, and the same
+        // file put back is a file that appears (D137).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && Path::new(&row.root).is_dir() => None,
+        // Its drive is out (D28, D143), or it cannot be read: away, not gone.
+        Err(_) => row.filesize,
+    };
+    match size {
+        Some(size) => tx.execute(
+            "INSERT INTO removed (root_id, relpath, filesize) VALUES (?1, ?2, ?3)
+             ON CONFLICT(root_id, relpath) DO UPDATE SET filesize = excluded.filesize",
+            rusqlite::params![row.root_id, row.relpath, size],
+        )?,
+        None => tx.execute(
+            "DELETE FROM removed WHERE root_id = ?1 AND relpath = ?2",
+            rusqlite::params![row.root_id, row.relpath],
+        )?,
+    };
+    Ok(())
+}
+
+/// The size on record for a removed track's kept file at `(root_id, relpath)`
+/// (D213), if there is one. For a file with no `media` row only: a row
+/// outranks the record, so nothing asks this where a row exists.
+pub fn removed_size(
+    conn: &Connection,
+    root_id: i64,
+    relpath: &str,
+) -> Result<Option<i64>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT filesize FROM removed WHERE root_id = ?1 AND relpath = ?2",
+            rusqlite::params![root_id, relpath],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// Remove one row. The file stays.
@@ -117,6 +186,43 @@ pub fn missing(conn: &Connection, root_id: i64) -> Result<Vec<i64>, DbError> {
         .filter(|(_, rel)| !Path::new(&root).join(rel).is_file())
         .map(|(id, _)| id)
         .collect())
+}
+
+/// Forget the removals under `root_id` whose files have gone (D213), so the
+/// same file put back later is a file that appears (D137). Returns how many.
+///
+/// A removal is forgotten only on the operating system's word that its file
+/// is not there, under a root that still is; the root is asked after the
+/// files, so a drive pulled part way through forgets nothing (D28).
+pub fn forget_gone(conn: &Connection, root_id: i64) -> Result<usize, DbError> {
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT path FROM library_roots WHERE id = ?1",
+            [root_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(root) = root else {
+        return Ok(0);
+    };
+    let gone: Vec<String> = {
+        let mut st = conn.prepare("SELECT relpath FROM removed WHERE root_id = ?1")?;
+        let rows = st.query_map([root_id], |r| r.get::<_, String>(0))?;
+        rows.filter_map(|r| r.ok())
+            // `Ok(false)` alone: a file that cannot be asked about is not gone.
+            .filter(|rel| matches!(Path::new(&root).join(rel).try_exists(), Ok(false)))
+            .collect()
+    };
+    if gone.is_empty() || !Path::new(&root).is_dir() {
+        return Ok(0);
+    }
+    for rel in &gone {
+        conn.execute(
+            "DELETE FROM removed WHERE root_id = ?1 AND relpath = ?2",
+            rusqlite::params![root_id, rel],
+        )?;
+    }
+    Ok(gone.len())
 }
 
 /// Drop every row under `root_id` whose file is gone. Returns how many.
@@ -466,5 +572,159 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&inside);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    fn id_of(conn: &Connection, title: &str) -> i64 {
+        conn.query_row("SELECT id FROM media WHERE title = ?1", [title], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    /// Every removal on record: root, relpath, size.
+    fn removals(conn: &Connection) -> Vec<(i64, String, i64)> {
+        conn.prepare("SELECT root_id, relpath, filesize FROM removed ORDER BY root_id, relpath")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// D213: the record carries the size the file has on disk when it is
+    /// removed, which is what the watch will find there, and not the size
+    /// its row had; and a second removal at that path rewrites it.
+    #[test]
+    fn a_removed_track_is_remembered_at_the_size_its_file_has_now() {
+        let dir = scratch("remembered");
+        std::fs::write(dir.join("0.mp3"), b"12345").unwrap();
+        let (mut conn, _) = fixture(&dir.to_string_lossy(), 1);
+        // A row gone stale: the file was written again since it was read.
+        conn.execute("UPDATE media SET filesize = 3", []).unwrap();
+
+        let id = id_of(&conn, "track 0");
+        remove(&mut conn, id).unwrap();
+        assert_eq!(removals(&conn), [(1, "0.mp3".to_string(), 5)]);
+
+        // Back as a row, as a click on its root brings it; written again at
+        // another size; removed again.
+        conn.execute(
+            "INSERT INTO media (root_id, relpath, kind, title, filesize, added_at)
+             VALUES (1, '0.mp3', 'audio', 'track 0', 5, 0)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(dir.join("0.mp3"), b"12345678").unwrap();
+        let id = id_of(&conn, "track 0");
+        remove(&mut conn, id).unwrap();
+        assert_eq!(removals(&conn), [(1, "0.mp3".to_string(), 8)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213: a row whose file had already gone when it was removed is not
+    /// remembered, by the *moved or deleted?* button or by a prune, and an
+    /// older removal on record at its path goes with it. Remembered, a file
+    /// moved away, its row dropped, and moved back would be kept out.
+    #[test]
+    fn a_row_whose_file_has_gone_is_not_remembered() {
+        let dir = scratch("gone-not-remembered");
+        let (mut conn, _) = fixture(&dir.to_string_lossy(), 3); // no file for any
+        conn.execute("UPDATE media SET filesize = 4", []).unwrap();
+        conn.execute(
+            "INSERT INTO removed (root_id, relpath, filesize) VALUES (1, '0.mp3', 4)",
+            [],
+        )
+        .unwrap();
+
+        let id = id_of(&conn, "track 1");
+        remove(&mut conn, id).unwrap();
+        assert_eq!(prune(&mut conn, 1).unwrap(), 2);
+        assert!(titles(&conn).is_empty());
+        assert!(removals(&conn).is_empty(), "{:?}", removals(&conn));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213, D28: a drive that is out is away, not gone. A track removed
+    /// while its root is not there is remembered at the size its row had,
+    /// which is all there is to go by; a row that never had a size leaves no
+    /// record, and an older one at its path goes.
+    #[test]
+    fn a_track_removed_while_its_drive_is_out_is_remembered_at_its_rows_size() {
+        let (mut conn, _) = fixture("/definitely/not/mounted", 2);
+        conn.execute("UPDATE media SET filesize = 7 WHERE title = 'track 0'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO removed (root_id, relpath, filesize) VALUES (1, '1.mp3', 9)",
+            [],
+        )
+        .unwrap();
+
+        let ids = [id_of(&conn, "track 0"), id_of(&conn, "track 1")];
+        remove_many(&mut conn, &ids).unwrap();
+        assert_eq!(removals(&conn), [(1, "0.mp3".to_string(), 7)]);
+    }
+
+    /// D213, D84: the record is written in the removal's transaction, so a
+    /// selection that fails remembers nothing, as it removes nothing.
+    /// (`remove_many_is_all_or_nothing` has rows with no file and no size,
+    /// which leave no record however it ends.)
+    #[test]
+    fn a_selection_that_fails_remembers_nothing() {
+        let dir = scratch("selection-fails");
+        std::fs::write(dir.join("0.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("1.mp3"), b"xx").unwrap();
+        let (mut conn, _) = fixture(&dir.to_string_lossy(), 2);
+        let ids = [id_of(&conn, "track 0"), id_of(&conn, "track 1"), 99];
+
+        assert!(remove_many(&mut conn, &ids).is_err());
+        assert_eq!(titles(&conn), ["track 0", "track 1"]);
+        assert!(removals(&conn).is_empty(), "{:?}", removals(&conn));
+
+        // The same two without the stranger are remembered, so the nothing
+        // above is the rollback's.
+        remove_many(&mut conn, &ids[..2]).unwrap();
+        assert_eq!(
+            removals(&conn),
+            [(1, "0.mp3".to_string(), 1), (1, "1.mp3".to_string(), 2)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213: a removal is forgotten when its file has gone, and only then.
+    #[test]
+    fn only_a_removal_whose_file_has_gone_is_forgotten() {
+        let dir = scratch("forget");
+        std::fs::write(dir.join("0.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("1.mp3"), b"xx").unwrap();
+        let (mut conn, _) = fixture(&dir.to_string_lossy(), 2);
+        let ids = [id_of(&conn, "track 0"), id_of(&conn, "track 1")];
+        remove_many(&mut conn, &ids).unwrap();
+
+        // Both files are where they were: nothing to forget.
+        assert_eq!(forget_gone(&conn, 1).unwrap(), 0);
+        assert_eq!(removals(&conn).len(), 2);
+
+        std::fs::remove_file(dir.join("0.mp3")).unwrap();
+        assert_eq!(forget_gone(&conn, 1).unwrap(), 1);
+        assert_eq!(removals(&conn), [(1, "1.mp3".to_string(), 2)]);
+        // A root the library does not have forgets nothing.
+        assert_eq!(forget_gone(&conn, 99).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213, D28: a file on a drive that is out reads as not there, exactly
+    /// as a deleted one does, so the root is asked too. Unplugged is not
+    /// gone, and the removal is still on record when the drive is back.
+    #[test]
+    fn a_root_that_is_not_there_forgets_no_removal() {
+        let dir = scratch("forget-root-out");
+        std::fs::write(dir.join("0.mp3"), b"x").unwrap();
+        let (mut conn, _) = fixture(&dir.to_string_lossy(), 1);
+        let id = id_of(&conn, "track 0");
+        remove(&mut conn, id).unwrap();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(forget_gone(&conn, 1).unwrap(), 0);
+        assert_eq!(removals(&conn), [(1, "0.mp3".to_string(), 1)]);
     }
 }

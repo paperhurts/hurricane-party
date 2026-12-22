@@ -97,6 +97,19 @@ CREATE TABLE IF NOT EXISTS media (
   UNIQUE (root_id, relpath)
 );
 
+-- A track a person removed whose file was kept (D213): where the file is and
+-- the size it had, so the watch leaves it out as it leaves a row's file. Read
+-- only for a file with no media row. (root_id, relpath) like media (D28), so
+-- it follows a drive to a new letter. ON DELETE CASCADE is for a build from
+-- before this table: its fold_root deletes a root, and a plain reference
+-- would refuse that.
+CREATE TABLE IF NOT EXISTS removed (
+  root_id       INTEGER NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+  relpath       TEXT NOT NULL,
+  filesize      INTEGER NOT NULL,
+  PRIMARY KEY (root_id, relpath)
+);
+
 CREATE TABLE IF NOT EXISTS playlists (
   id            INTEGER PRIMARY KEY,
   name          TEXT NOT NULL,
@@ -445,12 +458,19 @@ pub fn normalize_roots(conn: &mut Connection) -> Result<usize, DbError> {
 /// Fold root `from` into root `into`, which holds the same folder: `into`
 /// gains every row it does not already have, the rest are the same file
 /// twice, so the copy's playlist entries and history move to the survivor
-/// and the copy goes, and then `from` goes too.
+/// and the copy goes, and then `from` goes too. What a person removed under
+/// `from` and kept on disk (D213) moves with the rows.
 pub fn fold_root(tx: &rusqlite::Transaction, from: i64, into: i64) -> Result<(), DbError> {
     // Rows `into` does not have move over as they are; OR IGNORE leaves
     // behind exactly the ones it does.
     tx.execute(
         "UPDATE OR IGNORE media SET root_id = ?1 WHERE root_id = ?2",
+        rusqlite::params![into, from],
+    )?;
+    // A fold carries the removals with the rows (D213); one `into` already
+    // has stays behind and goes with the root.
+    tx.execute(
+        "UPDATE OR IGNORE removed SET root_id = ?1 WHERE root_id = ?2",
         rusqlite::params![into, from],
     )?;
     let dups: Vec<(i64, i64)> = {
@@ -1032,6 +1052,75 @@ mod tests {
             .collect();
         assert_eq!(members, [keep, keep]);
         assert_eq!(normalize_roots(&mut conn).unwrap(), 0);
+    }
+
+    /// Every removal on record: root, relpath, size.
+    fn removals(conn: &Connection) -> Vec<(i64, String, i64)> {
+        conn.prepare("SELECT root_id, relpath, filesize FROM removed ORDER BY root_id, relpath")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// D213: a fold carries what a person removed under the root that goes,
+    /// as it carries the rows. Where both roots have a removal on record at
+    /// one path, the survivor keeps its own.
+    #[test]
+    fn a_folded_root_keeps_what_was_removed_under_it() {
+        let mut conn = fresh();
+        root(&conn, 2, "/mnt/stick-added-by-hand");
+        root(&conn, 3, "/mnt/stick");
+        for (root_id, rel, size) in [
+            (2, "both.mp3", 5),
+            (2, "only-in-2.mp3", 6),
+            (3, "both.mp3", 7),
+        ] {
+            conn.execute(
+                "INSERT INTO removed (root_id, relpath, filesize) VALUES (?1, ?2, ?3)",
+                rusqlite::params![root_id, rel, size],
+            )
+            .unwrap();
+        }
+
+        let tx = conn.transaction().unwrap();
+        fold_root(&tx, 2, 3).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(
+            removals(&conn),
+            [
+                (3, "both.mp3".to_string(), 7),
+                (3, "only-in-2.mp3".to_string(), 6),
+            ]
+        );
+    }
+
+    /// D213: the installed release opens this database too and knows nothing
+    /// of `removed`. Its `fold_root` ends by deleting the root, and a plain
+    /// reference from a removal would refuse that; the cascade lets it
+    /// through and takes the root's removals with it. Through `open`, so
+    /// foreign keys are as the app has them.
+    #[test]
+    fn a_build_from_before_the_table_can_still_let_go_of_a_root() {
+        let dir = std::env::temp_dir().join(format!("hp-db-removed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open(&dir.join("hurricane-party.db")).unwrap();
+        root(&conn, 2, r"\\?\C:\lib");
+        conn.execute(
+            "INSERT INTO removed (root_id, relpath, filesize) VALUES (2, 'kept.mp3', 5)",
+            [],
+        )
+        .unwrap();
+
+        // All that build's fold does to the root, once its rows have moved.
+        conn.execute("DELETE FROM library_roots WHERE id = ?1", [2])
+            .unwrap();
+        assert!(removals(&conn).is_empty());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every job, every column, by name: what a row knows.
