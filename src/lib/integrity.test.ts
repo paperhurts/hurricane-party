@@ -148,6 +148,9 @@ describe("whether an offer is on the notice line", () => {
     expect(offerShowing("", [gone])).toBe(false);
     expect(offerShowing(null, [warned, undefined])).toBe(false);
     expect(offerShowing(null, [removed, gone, warned, landed])).toBe(false);
+    // The markup draws nothing at all without a notice, so not even an offer
+    // made with an empty line is on it.
+    expect(offerShowing("", [""])).toBe(false);
   });
 
   it("is, while the notice is the line the offer was made with", () => {
