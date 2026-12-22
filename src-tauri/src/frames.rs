@@ -33,15 +33,38 @@ pub fn is_frame_name(name: &str) -> bool {
 }
 
 /// `walk-2.png` as (the walk row, 2).
+///
+/// The invariant: any name at all gets an answer, and a name that is not a
+/// frame's gets `None`. This is asked of every entry in a folder of frames,
+/// not only of the frames, and four bytes from the end of `café.md` or `ボツ`
+/// is the middle of a letter: a name cut there without asking panics, and the
+/// import runs where a panic takes the player down. `get` asks.
 fn frame_of(name: &str) -> Option<(usize, u32)> {
+    let n = name.len().checked_sub(4)?;
     let stem = name
-        .len()
-        .checked_sub(4)
-        .filter(|&n| name[n..].eq_ignore_ascii_case(".png"))
-        .map(|n| &name[..n])?;
+        .get(n..)
+        .filter(|ext| ext.eq_ignore_ascii_case(".png"))
+        .and_then(|_| name.get(..n))?;
     let (state, n) = stem.rsplit_once('-')?;
     let row = STATES.iter().position(|s| s.eq_ignore_ascii_case(state))?;
     Some((row, n.parse().ok()?))
+}
+
+/// What a set of frames has to be before any of it is packed: an idle frame,
+/// and no state with more poses than a state holds (D183). `counts` is the
+/// number of frames in each state, in the format's order.
+fn fits(counts: &[usize]) -> Result<(), String> {
+    if counts.first().is_none_or(|&n| n == 0) {
+        return Err("there is no idle frame (idle-0.png): idle is the one state a companion cannot go without".into());
+    }
+    for (state, &n) in STATES.iter().zip(counts) {
+        if n > MAX_COLUMNS as usize {
+            return Err(format!(
+                "{state} has {n} frames; a state holds {MAX_COLUMNS}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -67,6 +90,16 @@ pub fn from_folder(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         })
         .collect();
     found.sort_by_key(|(row, n, _)| (*row, *n));
+    // The invariant: no frame is read or decoded until the set is known to
+    // fit. A decoded frame is up to 64 MB however small its file, so a folder
+    // of three hundred walks was gigabytes held, with the window frozen,
+    // before it was told a state holds 32 (D183). Every name found is one
+    // frame, so the names are the count.
+    let mut counts = [0usize; STATES.len()];
+    for (row, _, _) in &found {
+        counts[*row] += 1;
+    }
+    fits(&counts)?;
     let mut states: Vec<Poses> = STATES.iter().map(|_| Vec::new()).collect();
     for (row, _, path) in found {
         let label = path
@@ -182,13 +215,21 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     // The sheet beside the data file, by its own name only: nothing is read
     // from anywhere else. With no name in the data, the one Aseprite would
     // have given it, the data file's name as a .png, if it is there.
+    //
+    // The invariant: the sheet read is a file in the data file's own folder.
+    // The name's last part is only that when it is one plain file name: on
+    // Windows `sub/C:x.png` ends in `C:x.png`, which joined onto the folder
+    // replaces it (`file_in`).
     let dir = data.parent().ok_or("that file has no folder")?;
     let sheet_path = match &ase.meta.image {
-        Some(image) => dir.join(
-            Path::new(image)
+        Some(image) => {
+            let name = Path::new(image)
                 .file_name()
-                .ok_or("the Aseprite data names no sheet")?,
-        ),
+                .ok_or("the Aseprite data names no sheet")?
+                .to_string_lossy();
+            crate::skins::file_in(dir, &name)
+                .ok_or("the Aseprite data names a sheet that is not a file beside it")?
+        }
         None => data.with_extension("png"),
     };
     if !sheet_path.is_file() {
@@ -232,6 +273,17 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             }
             let img = crop_rect(&sheet, &f.frame)?;
             if img.px.chunks_exact(4).any(|p| p[3] > 8) {
+                // The invariant: a state never holds more frames than it may
+                // keep (D183). Each kept frame is a copy of its rectangle, as
+                // big as the whole sheet if the data says so, and a tag may
+                // run over every frame of the data, so the count is taken as
+                // they are kept and not once they all have been.
+                if states[row].len() == MAX_COLUMNS as usize {
+                    return Err(format!(
+                        "{} has more than {MAX_COLUMNS} frames drawn; a state holds {MAX_COLUMNS}",
+                        STATES[row]
+                    ));
+                }
                 let label = format!("the {} tag's frame {}", STATES[row], k + 1);
                 states[row].push((label, img));
             }
@@ -257,14 +309,30 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 
 /// One frame of a sheet, by the rectangle the data gives it.
+///
+/// The invariant: a rectangle that is not wholly inside the sheet is refused,
+/// whatever its numbers. They come straight from the data file, and `x + w`
+/// in a `u32` wraps round when they are large enough, lands back inside the
+/// sheet and passes; the rows are then cut from far past its end, which is a
+/// panic. So nothing is added before it is known to fit: each side is held
+/// against the room left beside its corner, and the cutting is counted in
+/// `usize`.
 fn crop_rect(sheet: &Image, r: &Rect) -> Result<Image, String> {
-    if r.w == 0 || r.h == 0 || r.x + r.w > sheet.w || r.y + r.h > sheet.h {
+    let inside = r.w != 0
+        && r.h != 0
+        && r.w <= sheet.w
+        && r.x <= sheet.w - r.w
+        && r.h <= sheet.h
+        && r.y <= sheet.h - r.h;
+    if !inside {
         return Err("a frame in the Aseprite data lies outside its sheet".into());
     }
-    let mut px = Vec::with_capacity((r.w * r.h * 4) as usize);
-    for y in r.y..r.y + r.h {
-        let s = ((y * sheet.w + r.x) * 4) as usize;
-        px.extend_from_slice(&sheet.px[s..s + (r.w * 4) as usize]);
+    let (x, y, w, h) = (r.x as usize, r.y as usize, r.w as usize, r.h as usize);
+    let across = sheet.w as usize;
+    let mut px = Vec::with_capacity(w * h * 4);
+    for row in y..y + h {
+        let s = (row * across + x) * 4;
+        px.extend_from_slice(&sheet.px[s..s + w * 4]);
     }
     Ok(Image { w: r.w, h: r.h, px })
 }
@@ -317,17 +385,9 @@ fn cut(label: &str, img: &Image) -> Result<Pose, String> {
 /// The frames, one list per state in the format's order, packed into a
 /// finished pack: its manifest, the 1x sheet and the twin.
 fn pack(name: &str, states: Vec<Poses>) -> Result<Vec<(String, Vec<u8>)>, String> {
-    if states[0].is_empty() {
-        return Err("there is no idle frame (idle-0.png): idle is the one state a companion cannot go without".into());
-    }
+    fits(&states.iter().map(Vec::len).collect::<Vec<_>>())?;
     let mut poses: Vec<Vec<Pose>> = Vec::new();
-    for (state, frames) in STATES.iter().zip(&states) {
-        if frames.len() > MAX_COLUMNS as usize {
-            return Err(format!(
-                "{state} has {} frames; a state holds {MAX_COLUMNS}",
-                frames.len()
-            ));
-        }
+    for frames in &states {
         poses.push(
             frames
                 .iter()
@@ -512,6 +572,153 @@ mod tests {
         assert!(!is_frame_name("wave-0.png"));
         assert!(!is_frame_name("idle-x.png"));
         assert!(!is_frame_name("companion.json"));
+    }
+
+    #[test]
+    fn a_neighbour_with_any_name_at_all_is_left_alone() {
+        // Four bytes from the end of each of these is the middle of a letter.
+        for name in [
+            "café.md",
+            "piñata",
+            "Entwürfe",
+            "ボツ",
+            "新しいフォルダー",
+            "🙂.md",
+        ] {
+            assert!(!is_frame_name(name), "{name}");
+        }
+        // And a frame is still a frame, whatever is written before its state.
+        assert!(!is_frame_name("ボツ-0.png"));
+        assert!(is_frame_name("idle-0.png"));
+        let dir = tmp("neighbours");
+        put(&dir, "idle-0.png", &block(8, 8, 0, 0, 8, 8));
+        fs::write(dir.join("café.md"), b"notes").unwrap();
+        fs::create_dir(dir.join("ボツ")).unwrap();
+        let (m, _, _) = sheets(&from_folder(&dir).unwrap());
+        assert_eq!(m["states"]["idle"]["frames"], serde_json::json!([0]));
+        assert!(dir.join("café.md").is_file() && dir.join("ボツ").is_dir());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rectangle_past_the_sheet_is_refused_however_large_its_numbers() {
+        let sheet = block(64, 16, 0, 0, 64, 16);
+        let max = u32::MAX;
+        for (x, y, w, h) in [
+            (max, 0, 2, 1), // x + w wraps round to 1
+            (max, 0, 1, 1), // and to 0
+            (0, max, 1, 2), // the same down the sheet
+            (2, 0, max, 1), // a width that wraps on its own
+            (0, 1, 1, max), // and a height
+            (max, max, max, max),
+            (60, 0, 5, 1), // one pixel over, with no wrapping at all
+            (0, 16, 1, 1),
+        ] {
+            let refused = crop_rect(&sheet, &Rect { x, y, w, h });
+            assert!(
+                refused.is_err(),
+                "{x},{y} {w}x{h} was cut from a 64x16 sheet"
+            );
+        }
+        // The corner that just fits still does.
+        let last = crop_rect(
+            &sheet,
+            &Rect {
+                x: 60,
+                y: 15,
+                w: 4,
+                h: 1,
+            },
+        );
+        assert_eq!(last.map(|i| i.px.len()).ok(), Some(16));
+
+        // The way it arrives: an Aseprite export whose idle frame says so.
+        let dir = tmp("ase-wrap");
+        aseprite_sheet(&dir);
+        let data = serde_json::json!({
+            "frames": [{ "frame": { "x": max, "y": 0, "w": 2, "h": 1 } }],
+            "meta": { "image": "sheet.png", "frameTags": [{ "name": "idle", "from": 0, "to": 0 }] },
+        });
+        let path = dir.join("wrap.json");
+        fs::write(&path, data.to_string()).unwrap();
+        let refused = from_aseprite(&path).err().unwrap_or_default();
+        assert!(refused.contains("outside its sheet"), "{refused}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_33rd_frame_is_refused_before_any_frame_is_read() {
+        let dir = tmp("count-first");
+        put(&dir, "idle-0.png", &block(8, 8, 0, 0, 8, 8));
+        // Thirty-three walks, none of which would decode: had one been read,
+        // the refusal would be that it is not a PNG.
+        for n in 0..33 {
+            fs::write(dir.join(format!("walk-{n}.png")), b"not a png").unwrap();
+        }
+        let refused = from_folder(&dir).err().unwrap_or_default();
+        assert_eq!(refused, "walk has 33 frames; a state holds 32");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_aseprite_tag_stops_at_its_33rd_drawn_frame() {
+        let dir = tmp("ase-count");
+        aseprite_sheet(&dir);
+        // Forty frames under one tag, all drawn. The 35th lies outside the
+        // sheet, which is what the refusal would be had it been reached.
+        let mut frames: Vec<serde_json::Value> = (0..40).map(|_| frame(0)).collect();
+        frames[34] = serde_json::json!({ "frame": { "x": 60, "y": 0, "w": 16, "h": 16 } });
+        let data = |to: usize| {
+            serde_json::json!({
+                "frames": frames,
+                "meta": { "image": "sheet.png", "frameTags": [{ "name": "idle", "from": 0, "to": to }] },
+            })
+            .to_string()
+        };
+        let path = dir.join("long.json");
+        fs::write(&path, data(39)).unwrap();
+        let refused = from_aseprite(&path).err().unwrap_or_default();
+        assert_eq!(
+            refused,
+            "idle has more than 32 frames drawn; a state holds 32"
+        );
+        // Thirty-two are taken, as they always were.
+        fs::write(&path, data(31)).unwrap();
+        let (m, one, _) = sheets(&from_aseprite(&path).unwrap());
+        assert_eq!(one.w, 32 * 64);
+        assert_eq!(
+            m["states"]["idle"]["frames"].as_array().map(Vec::len),
+            Some(31 * 12)
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_aseprite_sheet_is_only_ever_a_file_beside_its_data() {
+        let dir = tmp("ase-beside");
+        aseprite_sheet(&dir);
+        let data = |image: &str| {
+            serde_json::json!({
+                "frames": [frame(0)],
+                "meta": { "image": image, "frameTags": [{ "name": "idle", "from": 0, "to": 0 }] },
+            })
+            .to_string()
+        };
+        let path = dir.join("x.json");
+        // A name whose last part is a drive and a file: joined onto the
+        // folder it would be that drive's current directory, not the folder.
+        for image in ["sub/C:sheet.png", "sub/sheet.png:hidden"] {
+            fs::write(&path, data(image)).unwrap();
+            let refused = from_aseprite(&path).err().unwrap_or_default();
+            assert!(
+                refused.contains("not a file beside it"),
+                "{image}: {refused}"
+            );
+        }
+        // A path Aseprite wrote in front of the name is still only the name.
+        fs::write(&path, data("some/where/else/sheet.png")).unwrap();
+        assert!(from_aseprite(&path).is_ok());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
