@@ -299,29 +299,31 @@ pub fn set_identity(
     Ok(())
 }
 
-/// Write down what a job's own download was started with (D26, D204): the
-/// output template yt-dlp was given. It is written before yt-dlp starts, so a
-/// job killed at any point after has it, and it is what says, when the job
-/// runs again, that the file carrying its `[id]` is one it fetched itself.
-pub fn set_outtmpl(conn: &Connection, id: i64, outtmpl: &str) -> Result<(), DbError> {
+/// Write down the file a job's own download wrote (D26's "resolved output
+/// path", D204), once yt-dlp has finished it. This one file, and the cover
+/// beside it, are what the job may clear away, in this run or in the one
+/// that comes back after a kill. `updated_at` is left alone: this is a note
+/// on the row, not something that happened to the job.
+pub fn set_output(conn: &Connection, id: i64, path: &Path) -> Result<(), DbError> {
     conn.execute(
-        "UPDATE jobs SET outtmpl = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, outtmpl, db::now()],
+        "UPDATE jobs SET outtmpl = ?2 WHERE id = ?1",
+        params![id, path.to_string_lossy()],
     )?;
     Ok(())
 }
 
-/// Whether a job has started a download of its own, in this run or in one a
-/// kill, a pause or a failure cut short (D204). A job that has not has
-/// written nothing but its result, so nothing else beside it is its to clear
-/// away.
-pub fn began_download(conn: &Connection, id: i64) -> bool {
-    conn.query_row(
-        "SELECT outtmpl IS NOT NULL FROM jobs WHERE id = ?1",
-        [id],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+/// The file a job's own download wrote, when one has finished, in this run
+/// or in one a kill, a pause or a failure cut short (D204). `None` for a job
+/// that has fetched nothing yet: whatever carries its `[id]` on disk was put
+/// there by something else.
+pub fn own_output(conn: &Connection, id: i64) -> Option<PathBuf> {
+    conn.query_row("SELECT outtmpl FROM jobs WHERE id = ?1", [id], |r| {
+        r.get::<_, Option<String>>(0)
+    })
+    .ok()
+    .flatten()
+    .filter(|p| !p.is_empty())
+    .map(PathBuf::from)
 }
 
 pub fn set_progress(conn: &Connection, id: i64, p: &Progress) -> Result<(), DbError> {
@@ -954,38 +956,50 @@ mod tests {
         }
     }
 
-    /// D204: a job says it has fetched for itself from the moment its download
-    /// is started, and goes on saying so through a kill and the launch after,
+    /// D204: a job knows the file its own download wrote from the moment it
+    /// is whole, and goes on knowing through a kill and the launch after,
     /// which is when it matters: the run that comes back is the one that
-    /// clears up. Another job's download says nothing about this one.
+    /// clears up. A download that has only started has written no file to
+    /// know of, and still has none when it is made audio only part way
+    /// (D138). One job's file is not another's.
     #[test]
-    fn a_job_that_started_a_download_says_so_through_a_kill() {
+    fn a_job_knows_the_file_its_own_download_wrote_through_a_kill() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::db::schema_for_tests()).unwrap();
         let here = std::env::temp_dir();
         job(&conn, 1, "running", false, Some("abc"));
-        job(&conn, 2, "running", false, Some("def"));
-        assert!(!began_download(&conn, 1), "nothing fetched yet");
+        job(&conn, 2, "running", true, Some("def"));
+        assert_eq!(own_output(&conn, 1), None, "nothing fetched yet");
 
-        set_outtmpl(
-            &conn,
-            1,
-            "D:/Music/%(extractor)s/%(title)s [%(id)s].%(ext)s",
-        )
-        .unwrap();
-        assert!(began_download(&conn, 1));
-        assert!(!began_download(&conn, 2));
-        assert!(!began_download(&conn, 99), "a job that is not there");
+        let wrote = Path::new("D:/Music/youtube/Some Talk [abc].webm");
+        set_output(&conn, 1, wrote).unwrap();
+        assert_eq!(own_output(&conn, 1).as_deref(), Some(wrote));
+        assert_eq!(own_output(&conn, 2), None);
+        assert_eq!(own_output(&conn, 99), None, "a job that is not there");
 
         // The app is killed; the next launch puts both back in the queue
-        // (D10) and the runner claims one again.
+        // (D10).
         assert_eq!(crate::db::recover_interrupted(&conn).unwrap(), 2);
+        assert_eq!(
+            own_output(&conn, 1).as_deref(),
+            Some(wrote),
+            "and it still knows"
+        );
+
+        // The video download that had only started is made audio only: it
+        // comes back down the audio path with nothing it may clear away.
+        assert!(matches!(
+            switch_idle(&conn, 2).unwrap(),
+            Some(("switched", _))
+        ));
+        assert_eq!(own_output(&conn, 2), None);
+
+        // The runner's claim leaves the note where it is.
         assert!(
             matches!(claim_next(&conn, &here).unwrap(), Claim::Job(_)),
             "a job was not claimed again"
         );
-        assert!(began_download(&conn, 1), "and it still knows");
-        assert!(!began_download(&conn, 2));
+        assert_eq!(own_output(&conn, 1).as_deref(), Some(wrote));
     }
 
     /// A finished download can be cleared from the list at once; one still

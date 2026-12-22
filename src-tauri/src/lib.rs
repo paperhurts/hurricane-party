@@ -374,14 +374,18 @@ fn audio_from_video(app: AppHandle, id: i64) -> Result<FromVideo, String> {
         return Err("That is already audio.".into());
     }
     let file = std::path::Path::new(&root).join(&relpath);
-    // The audio path tidies a .webm next to the MP3 it makes, as its own
-    // scratch, so a .webm video would go before a person chose to delete it.
+    // D138 refuses a .webm video, because the audio path used to tidy any
+    // .webm next to the MP3 it made as its own scratch, so the video would go
+    // before a person chose to delete it. It no longer does (D204: a job
+    // clears away only the file its own download wrote), so the reason has
+    // gone and the words no longer give it. Lifting the refusal is the
+    // owner's call, and is not made here.
     if file
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
     {
-        return Err("A .webm video can't be made audio only here: making the MP3 would delete the video before you chose to.".into());
+        return Err("A .webm video can't be made audio only here.".into());
     }
     let no_link = || {
         "This video didn't come from a download, so there is no link to make its audio from."
