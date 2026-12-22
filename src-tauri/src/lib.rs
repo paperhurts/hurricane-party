@@ -1570,12 +1570,9 @@ struct SkinOnDisk {
 
 #[tauri::command]
 fn read_skin(app: AppHandle, id: String) -> Result<SkinOnDisk, skins::SkinError> {
-    let dir = skins_dir(&app).join(&id);
-    // Through `text_of`, so a manifest a person saved with a byte-order mark
-    // still parses (#146).
-    let manifest = std::fs::read(dir.join("manifest.json"))
-        .map(skins::text_of)
-        .map_err(|e| skins::SkinError::Io(format!("{id}: {e}")))?;
+    // The id is checked like every other skin command's (`manifest_of`): it
+    // names one folder inside the skins directory, never a path.
+    let (dir, manifest) = skins::manifest_of(&skins_dir(&app), &id)?;
     let art = skins::contents(&dir);
     Ok(SkinOnDisk {
         manifest,

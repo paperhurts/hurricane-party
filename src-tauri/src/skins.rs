@@ -8,13 +8,16 @@
 //! This module knows only about bytes: unpack, cap, hand back the names.
 //!
 //! **A pack is untrusted input from the internet** (skin-manifest.md), so:
-//! only the basename of each entry is ever used, which is what closes zip
-//! slip; only the extensions a skin is made of are written; and the entry
-//! count, each file and the total are capped, because a 16k x 16k PNG is a
-//! denial of service dressed as a skin.
+//! only the basename of each entry is ever used, and only when it is one
+//! plain file name (`file_in`), which together close zip slip; only the
+//! extensions a skin is made of are written; the entry count, each file and
+//! the total are capped, because a 16k x 16k PNG is a denial of service
+//! dressed as a skin; and an import that is refused part way takes its
+//! folder with it (`land`, D207).
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// At most this many files out of one zip.
@@ -127,14 +130,56 @@ fn slug_for(root: &Path, stem: &str) -> String {
 /// UTF-8, and a manifest someone edited that way was refused as "not valid
 /// JSON" on the first painted skin imported (#146).
 pub fn text_of(bytes: Vec<u8>) -> String {
-    let bytes = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        Some(rest) => rest.to_vec(),
-        None => bytes,
-    };
-    match String::from_utf8(bytes) {
+    match String::from_utf8(without_mark(bytes)) {
         Ok(s) => s,
         Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
     }
+}
+
+/// A text file's bytes without the UTF-8 byte-order mark an editor may have
+/// put in front of them. The mark is three bytes of nothing a person can see,
+/// and JSON read with it there is refused at line 1, column 1.
+pub fn without_mark(bytes: Vec<u8>) -> Vec<u8> {
+    match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(rest) => rest.to_vec(),
+        None => bytes,
+    }
+}
+
+/// Where a file an import brings is written or read: directly inside `dir`,
+/// under `name`, or nowhere.
+///
+/// The invariant: the path handed back has `dir` as its parent and `name` as
+/// its file name. A join is not always an append. On Windows `C:x.bmp` joined
+/// onto a folder replaces the folder, and the file lands in that drive's
+/// current directory; that name is the basename of the zip entry
+/// `skin/C:x.bmp`, which the zip reader lets through because it climbs
+/// nowhere. So the answer is read off the joined path itself, and a name with
+/// a separator or a colon in it is refused on every platform, so that a pack
+/// brings the same files wherever it is opened.
+pub fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let dest = dir.join(name);
+    (dest.parent() == Some(dir) && dest.file_name() == Some(OsStr::new(name))).then_some(dest)
+}
+
+/// Make `dir`, a new folder, and fill it, or leave no folder at all.
+///
+/// The invariant: when this returns an error, the folder it made is gone, and
+/// a folder it did not make is never touched. A skin lands in one folder or
+/// not at all (D105), and the webview can only throw away a skin it was given
+/// an id for, which a refused import never gives it. Left behind, a refused
+/// zip's folder kept its name (the next try became `name-2`), and one whose
+/// manifest was already written was listed as a skin (`installed`). The
+/// folder is made with `create_dir`, which fails when it is already there, so
+/// what is removed on the way out is only ever what this call made.
+fn land<T>(dir: &Path, fill: impl FnOnce() -> Result<T, SkinError>) -> Result<T, SkinError> {
+    fs::create_dir(dir)?;
+    fill().inspect_err(|_| {
+        fs::remove_dir_all(dir).ok();
+    })
 }
 
 /// A pack's manifest names the skin; a manifest that does not parse, or
@@ -180,7 +225,6 @@ pub fn unpack(zip_path: &Path, skins_dir: &Path) -> Result<Unpacked, SkinError> 
     fs::create_dir_all(skins_dir)?;
     let id = slug_for(skins_dir, &stem);
     let dir = skins_dir.join(&id);
-    fs::create_dir_all(&dir)?;
 
     let mut out = Unpacked {
         id: id.clone(),
@@ -191,7 +235,25 @@ pub fn unpack(zip_path: &Path, skins_dir: &Path) -> Result<Unpacked, SkinError> 
         viscolor: None,
         manifest: None,
     };
-    let mut total: u64 = 0;
+    land(&dir, || pour(&mut zip, &dir, native, &mut out))?;
+    if let Some(name) = out.manifest.as_deref().and_then(name_in) {
+        out.name = name;
+    }
+    Ok(out)
+}
+
+/// Write what a skin is made of out of `zip` into `dir`, its new folder, and
+/// note it in `out`. An error here is a refusal, and `land` then removes the
+/// folder with whatever was written before it.
+fn pour<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    dir: &Path,
+    native: bool,
+    out: &mut Unpacked,
+) -> Result<(), SkinError> {
+    // The total is counted twice, as a file's size is checked twice: by what
+    // the zip declares, before anything is read, and by what was read.
+    let (mut declared, mut written): (u64, u64) = (0, 0);
     for i in 0..zip.len() {
         let mut entry = zip
             .by_index(i)
@@ -199,15 +261,19 @@ pub fn unpack(zip_path: &Path, skins_dir: &Path) -> Result<Unpacked, SkinError> 
         if entry.is_dir() {
             continue;
         }
-        // Two belts. `enclosed_name` refuses any entry that climbs out of the
-        // archive's own root, and then only the basename of what is left is
-        // used, so everything a skin brings lands in this one folder.
+        // Three belts. `enclosed_name` refuses any entry that climbs out of
+        // the archive's own root; only the basename of what is left is used;
+        // and a basename that is not one plain file name is passed over
+        // (`file_in`), so everything a skin brings lands in this one folder.
         let name = match entry
             .enclosed_name()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
         {
             Some(n) => n.to_lowercase(),
             None => continue,
+        };
+        let Some(dest) = file_in(dir, &name) else {
+            continue;
         };
         let ext = Path::new(&name)
             .extension()
@@ -227,8 +293,8 @@ pub fn unpack(zip_path: &Path, skins_dir: &Path) -> Result<Unpacked, SkinError> 
                 entry.size()
             )));
         }
-        total += entry.size();
-        if total > MAX_TOTAL {
+        declared += entry.size();
+        if declared > MAX_TOTAL {
             return Err(SkinError::TooBig(format!(
                 "more than {MAX_TOTAL} bytes unpacked"
             )));
@@ -242,13 +308,24 @@ pub fn unpack(zip_path: &Path, skins_dir: &Path) -> Result<Unpacked, SkinError> 
                 "{name} unpacks to more than {MAX_FILE} bytes"
             )));
         }
+        // The invariant: a skin's folder never holds more than `MAX_TOTAL`
+        // bytes, counted as the bytes that came out of the zip. The sizes a
+        // zip declares cannot hold the cap on their own: an entry declared as
+        // nothing still unpacks to whatever its data says, 8 MB a time, and
+        // 200 of those are fifty times the cap.
+        written += bytes.len() as u64;
+        if written > MAX_TOTAL {
+            return Err(SkinError::TooBig(format!(
+                "more than {MAX_TOTAL} bytes unpacked"
+            )));
+        }
         match name.as_str() {
             "pledit.txt" => out.pledit = Some(text_of(bytes.clone())),
             "viscolor.txt" => out.viscolor = Some(text_of(bytes.clone())),
             MANIFEST => out.manifest = Some(text_of(bytes.clone())),
             _ => {}
         }
-        fs::write(dir.join(&name), &bytes)?;
+        fs::write(dest, &bytes)?;
         if name != MANIFEST {
             out.files.push(name);
         }
@@ -256,13 +333,9 @@ pub fn unpack(zip_path: &Path, skins_dir: &Path) -> Result<Unpacked, SkinError> 
 
     let art = |f: &String| f.ends_with(".bmp") || (native && f.ends_with(".png"));
     if !out.files.iter().any(art) || (native && out.manifest.is_none()) {
-        fs::remove_dir_all(&dir).ok();
         return Err(SkinError::Empty);
     }
-    if let Some(name) = out.manifest.as_deref().and_then(name_in) {
-        out.name = name;
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// Copy an `hp-skin/1` folder into `skins_dir` (#146), given its manifest:
@@ -325,7 +398,6 @@ pub fn copy_folder(manifest_path: &Path, skins_dir: &Path) -> Result<Unpacked, S
     fs::create_dir_all(skins_dir)?;
     let id = slug_for(skins_dir, &stem);
     let dir = skins_dir.join(&id);
-    fs::create_dir_all(&dir)?;
     let mut out = Unpacked {
         id: id.clone(),
         dir: dir.to_string_lossy().to_string(),
@@ -335,18 +407,22 @@ pub fn copy_folder(manifest_path: &Path, skins_dir: &Path) -> Result<Unpacked, S
         viscolor: None,
         manifest: Some(manifest.clone()),
     };
-    fs::write(dir.join(MANIFEST), manifest.as_bytes())?;
-    art.sort();
-    for (name, path) in art {
-        let bytes = fs::read(&path)?;
-        match name.as_str() {
-            "pledit.txt" => out.pledit = Some(text_of(bytes.clone())),
-            "viscolor.txt" => out.viscolor = Some(text_of(bytes.clone())),
-            _ => {}
+    // A copy that stops part way takes its folder with it, as a zip does.
+    land(&dir, || {
+        fs::write(dir.join(MANIFEST), manifest.as_bytes())?;
+        art.sort();
+        for (name, path) in art {
+            let bytes = fs::read(&path)?;
+            match name.as_str() {
+                "pledit.txt" => out.pledit = Some(text_of(bytes.clone())),
+                "viscolor.txt" => out.viscolor = Some(text_of(bytes.clone())),
+                _ => {}
+            }
+            fs::write(dir.join(&name), &bytes)?;
+            out.files.push(name);
         }
-        fs::write(dir.join(&name), &bytes)?;
-        out.files.push(name);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -545,6 +621,23 @@ pub fn installed(skins_dir: &Path) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// An installed skin's folder and the text of its manifest, by id.
+///
+/// The invariant: what is read is one folder inside the skins directory. The
+/// id goes through `child_of`, as every other command's does; joined on as it
+/// came, an absolute path replaces the skins directory and `..` climbs out of
+/// it, and this would read a `manifest.json`, and list the files, of any
+/// folder the caller named.
+pub fn manifest_of(skins_dir: &Path, id: &str) -> Result<(PathBuf, String), SkinError> {
+    let dir = child_of(skins_dir, id)?;
+    // Through `text_of`, so a manifest a person saved with a byte-order mark
+    // still parses (#146).
+    let manifest = fs::read(dir.join(MANIFEST))
+        .map(text_of)
+        .map_err(|e| SkinError::Io(format!("{id}: {e}")))?;
+    Ok((dir, manifest))
 }
 
 /// An id is one folder name under the skins directory, and never a path.
@@ -831,6 +924,205 @@ mod tests {
         let big = vec![0u8; (MAX_FILE + 1) as usize];
         let zip = write_zip(&t, "big.wsz", &[("main.bmp", &big)]);
         assert!(matches!(unpack(&zip, &skins), Err(SkinError::TooBig(_))));
+        assert!(!skins.join("big").exists(), "its folder goes with it");
+    }
+
+    #[test]
+    fn a_zipped_skin_refused_part_way_is_not_left_behind_as_a_skin() {
+        let t = temp();
+        let skins = t.join("skins");
+        let manifest: &[u8] = br#"{ "format": "hp-skin/1", "name": "Storm" }"#;
+        let big = vec![0u8; (MAX_FILE + 1) as usize];
+        // The manifest and a sheet are written before the entry that is
+        // refused is reached.
+        let zip = write_zip(
+            &t,
+            "storm.zip",
+            &[
+                ("storm/manifest.json", manifest),
+                ("storm/chrome.png", b"png bytes"),
+                ("storm/screenshot.png", &big),
+            ],
+        );
+        assert!(matches!(unpack(&zip, &skins), Err(SkinError::TooBig(_))));
+        assert!(!skins.join("storm").exists(), "nothing is left on disk");
+        assert!(installed(&skins).is_empty(), "and nothing is listed");
+        // Its name was never taken: the mended zip is `storm`, not `storm-2`.
+        let zip = write_zip(
+            &t,
+            "storm.zip",
+            &[
+                ("storm/manifest.json", manifest),
+                ("storm/chrome.png", b"png bytes"),
+            ],
+        );
+        assert_eq!(unpack(&zip, &skins).unwrap().id, "storm");
+        fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn a_folder_already_there_is_never_the_one_a_refusal_removes() {
+        let t = temp();
+        let kept = t.join("kept");
+        fs::create_dir(&kept).unwrap();
+        fs::write(kept.join("manifest.json"), "{}").unwrap();
+        let tried = land(&kept, || -> Result<(), SkinError> { Err(SkinError::Empty) });
+        assert!(
+            matches!(tried, Err(SkinError::Io(_))),
+            "refused for being there, before anything is poured into it"
+        );
+        assert!(kept.join("manifest.json").is_file());
+        // The one it made goes with the refusal, and what was in it.
+        let new = t.join("new");
+        let tried = land(&new, || -> Result<(), SkinError> {
+            fs::write(new.join("main.bmp"), b"BM")?;
+            Err(SkinError::Empty)
+        });
+        assert!(matches!(tried, Err(SkinError::Empty)));
+        assert!(!new.exists());
+        fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn only_one_plain_file_name_is_a_file_in_a_folder() {
+        let dir = Path::new("skins").join("evil");
+        for good in ["main.bmp", "chrome@2x.png", "manifest.json", "read me.txt"] {
+            assert_eq!(file_in(&dir, good), Some(dir.join(good)), "{good}");
+        }
+        for bad in [
+            "c:evil.bmp",
+            "C:evil.bmp",
+            "d:notes.txt",
+            "main.bmp:stream",
+            "a/b.bmp",
+            "a\\b.bmp",
+            "/b.bmp",
+            "\\b.bmp",
+            "\\\\server\\share\\b.bmp",
+            "..",
+            ".",
+            "",
+        ] {
+            assert_eq!(file_in(&dir, bad), None, "{bad:?}");
+        }
+    }
+
+    /// The drive the tests run on, as a zip's entry would name it: `C:`.
+    fn drive() -> String {
+        use std::path::{Component, Prefix};
+        let cwd = std::env::current_dir().unwrap();
+        match cwd.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", d as char),
+                _ => "C:".into(),
+            },
+            _ => "C:".into(),
+        }
+    }
+
+    #[test]
+    fn an_entry_named_for_a_drive_is_written_nowhere() {
+        let t = temp();
+        // `skin/C:name.bmp` climbs nowhere, so the zip reader lets it by, and
+        // its basename `C:name.bmp` joined onto a folder is that drive's
+        // current directory: for these tests, the one they run in.
+        let probe = format!("hp-slip-{}.bmp", std::process::id());
+        let stray = std::env::current_dir().unwrap().join(&probe);
+        let entry = format!("skin/{}{probe}", drive());
+        let zip = write_zip(
+            &t,
+            "drive.wsz",
+            &[(entry.as_str(), b"BM out"), ("skin/MAIN.BMP", b"BM in")],
+        );
+        let skins = t.join("skins");
+        let out = unpack(&zip, &skins);
+        // Looked for and cleared before anything is asserted, so a failure
+        // here does not leave the file it found lying in the source tree.
+        let escaped = stray.exists();
+        fs::remove_file(&stray).ok();
+        assert!(!escaped, "{probe} was written to the working directory");
+        assert_eq!(out.unwrap().files, vec!["main.bmp"]);
+        let held: Vec<String> = fs::read_dir(skins.join("drive"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(held, ["main.bmp"], "the skin's folder holds the skin");
+        fs::remove_dir_all(&t).ok();
+    }
+
+    /// The same zip with every entry declared as holding nothing, in its
+    /// directory and in each file's own header: the sizes a zip gives are the
+    /// zip's word, and this one lies.
+    fn declared_empty(mut zip: Vec<u8>) -> Vec<u8> {
+        let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+        let u32_at = |b: &[u8], at: usize| {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
+        };
+        // A zip with no comment ends in its 22-byte end record, which says
+        // how many entries the directory has and where it starts.
+        let end = zip.len() - 22;
+        assert_eq!(&zip[end..end + 4], b"PK\x05\x06");
+        let mut at = u32_at(&zip, end + 16);
+        for _ in 0..u16_at(&zip, end + 10) {
+            assert_eq!(&zip[at..at + 4], b"PK\x01\x02");
+            let local = u32_at(&zip, at + 42);
+            assert_eq!(&zip[local..local + 4], b"PK\x03\x04");
+            zip[at + 24..at + 28].fill(0);
+            zip[local + 22..local + 26].fill(0);
+            at += 46 + u16_at(&zip, at + 28) + u16_at(&zip, at + 30) + u16_at(&zip, at + 32);
+        }
+        zip
+    }
+
+    #[test]
+    fn a_zip_that_declares_its_files_empty_is_still_held_to_the_total() {
+        let t = temp();
+        let skins = t.join("skins");
+        // Five sheets of 7 MB: each inside the cap on a file, 35 MB together.
+        let sheet = vec![0u8; 7 * 1024 * 1024];
+        let names: Vec<String> = (0..5).map(|n| format!("sheet{n}.bmp")).collect();
+        let files: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), sheet.as_slice()))
+            .collect();
+        let path = t.join("liar.wsz");
+        fs::write(&path, declared_empty(zip_with(&files))).unwrap();
+        // The lie is in place: by its own account the zip unpacks to nothing.
+        let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        let declared: u64 = (0..zip.len())
+            .map(|i| zip.by_index(i).unwrap().size())
+            .sum();
+        assert_eq!(declared, 0);
+        drop(zip);
+        assert!(matches!(unpack(&path, &skins), Err(SkinError::TooBig(_))));
+        assert!(!skins.join("liar").exists());
+        fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn a_skin_is_read_by_its_id_and_an_id_that_is_a_path_reads_nothing() {
+        let t = temp();
+        let skins = t.join("skins");
+        fs::create_dir_all(skins.join("mine")).unwrap();
+        fs::write(skins.join("mine/manifest.json"), b"\xEF\xBB\xBF{}").unwrap();
+        let (dir, manifest) = manifest_of(&skins, "mine").unwrap();
+        assert_eq!((dir, manifest.as_str()), (skins.join("mine"), "{}"));
+        // A folder that is not a skin's, with a manifest.json of its own.
+        let other = t.join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("manifest.json"), "{}").unwrap();
+        let absolute = other.to_string_lossy().into_owned();
+        for id in [
+            absolute.as_str(),
+            "../elsewhere",
+            "..\\elsewhere",
+            "mine/../../elsewhere",
+            "..",
+            "",
+        ] {
+            assert!(manifest_of(&skins, id).is_err(), "{id:?} read a manifest");
+        }
+        fs::remove_dir_all(&t).ok();
     }
 
     #[test]
