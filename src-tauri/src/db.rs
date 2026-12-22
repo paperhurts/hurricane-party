@@ -1106,15 +1106,23 @@ mod tests {
         assert_eq!(recover_interrupted(&conn).unwrap(), 0);
     }
 
-    /// D10: the queue survives a hard power loss because the database is
+    /// D10: the queue comes back after a hard stop because the database is
     /// opened in WAL, and this is the only place that says so. What `open`
     /// sets is read back from the connection it returns; then the files are
     /// taken as they stand while that connection is still open, with
-    /// nothing closed or checkpointed, which is what a power cut leaves, and
-    /// the launch after it finds the download in them and puts it back in
-    /// the queue.
+    /// nothing closed or checkpointed, which is what a killed app leaves,
+    /// and the launch after it finds the download in them and puts it back
+    /// in the queue.
+    ///
+    /// A kill, not a power cut, and no test here can stand in for one: the
+    /// copy is read through the system's cache, so it holds every commit
+    /// whether or not it had reached the disk. Under `synchronous = NORMAL`,
+    /// which this pins, a power cut leaves the database whole and may still
+    /// take the last commits before it (SQLite's own account of WAL; D204
+    /// lists a job whose last writes went that way). That is the trade
+    /// `open` makes on purpose, against a sync on every progress tick.
     #[test]
-    fn the_database_opens_in_wal_and_the_queue_is_there_after_a_power_cut() {
+    fn the_database_opens_in_wal_and_the_queue_is_there_after_the_app_is_killed() {
         let dir = std::env::temp_dir().join(format!("hp-db-open-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // `open` makes the folder: a first launch has none.
@@ -1156,9 +1164,10 @@ mod tests {
         .unwrap();
         assert!(wal(&path).is_file(), "the write went to the log");
 
-        // The power goes. What is on the disk is these two files as they
-        // are now; the connection above never closes them.
-        let cut = dir.join("after-the-cut").join("hurricane-party.db");
+        // The app is killed. What it leaves is these two files as they are
+        // now, unclosed and uncheckpointed; the connection above never
+        // closes them.
+        let cut = dir.join("after-the-kill").join("hurricane-party.db");
         std::fs::create_dir_all(cut.parent().unwrap()).unwrap();
         for (from, to) in [(path.clone(), cut.clone()), (wal(&path), wal(&cut))] {
             std::fs::write(to, std::fs::read(from).unwrap()).unwrap();
