@@ -113,3 +113,22 @@ export function offerShowing(notice: string | null, own: (string | undefined)[])
   if (!notice) return false;
   return own.includes(notice);
 }
+
+/**
+ * The events on which the library window reads the marks again (D211). A
+ * mark is on a row, and neither comes nor goes by that window's buttons
+ * alone. `integrity:changed` is a check marking or clearing a file, or
+ * Accept. `library-changed` is the rows themselves changing, from any
+ * window: a row leaves by Remove from library and by a prune in the library
+ * window, and by **remove** on Main's "moved or deleted?" strip and the
+ * video window's (D84), which the library window hears of by that event and
+ * nothing else; and a download that came down short is marked as it lands
+ * (D142), with only that event after it.
+ *
+ * App.svelte listens for each of these and reads the marks, so this list is
+ * what the screen goes by. Read on the first alone, a marked row removed in
+ * Main went on being counted in the line above the list with no row left to
+ * show, and a short download wore its tag without being counted there or
+ * offered Download again.
+ */
+export const MARKS_READ_ON = ["integrity:changed", "library-changed"] as const;

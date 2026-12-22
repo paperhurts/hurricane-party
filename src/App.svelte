@@ -10,7 +10,7 @@
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
-  import { doneLine, offerShowing, quietLine, type Report } from "./lib/integrity";
+  import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Report } from "./lib/integrity";
   import { between, placeFor, type Place } from "./lib/rows";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
@@ -341,10 +341,14 @@
 
   /**
    * The marks as the database has them now. A mark is on a row, so it is
-   * read again wherever one can come or go: a check marking or clearing a
-   * file, Accept, and a row leaving the library, whether removed, pruned or
-   * set aside to be downloaded again (D211). The line above the list counts
-   * what was last read here, and so does the line a check ends on.
+   * read again whenever one may have come or gone (D211): on the events in
+   * `MARKS_READ_ON`, a check marking or clearing a file and the library's
+   * rows changing. The second is how a row removed from Main's strip or the
+   * video window, and a download that landed marked, reach this window at
+   * all. Accept, a removal, a prune and a download again, which are this
+   * window's own, also read them themselves as they finish. The line above
+   * the list counts what was last read here, and so does the line a check
+   * ends on.
    */
   async function refreshFailures() {
     failures = await invoke<Failed[]>("integrity_failures").catch(() => failures);
@@ -595,11 +599,15 @@
         refreshLibrary();
         refreshStorage();
       }),
-      // A check marked something, or cleared it (#164).
+      // A check marked something, or cleared it (#164): the rows wear it.
       listen("integrity:changed", () => {
-        refreshFailures();
         refreshLibrary();
       }),
+      // The marks themselves, on whatever can bring one or take one away
+      // (D211): a check, and the rows changing from any window, which is all
+      // this one hears of a row removed in Main or the video window, or of a
+      // download that landed marked.
+      ...MARKS_READ_ON.map((event) => listen(event, () => refreshFailures())),
       listen<{ looked: number; failed: number }>("integrity:progress", (e) => {
         notice = `Checking\u2026 ${e.payload.looked} looked at, ${e.payload.failed} failed so far.`;
       }),

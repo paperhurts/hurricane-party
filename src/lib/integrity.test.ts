@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { doneLine, offerShowing, quietLine, type Unread } from "./integrity";
+import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Unread } from "./integrity";
 
 describe("what Check files says when it is done", () => {
   it("says everything is as it was when every file was read and none failed", () => {
@@ -201,5 +201,27 @@ describe("whether an offer is on the notice line", () => {
     expect(offerShowing(queued, [])).toBe(false);
     expect(offerShowing(queued, [undefined, undefined])).toBe(false);
     expect(offerShowing(removed, [undefined, undefined, undefined, undefined])).toBe(false);
+  });
+});
+
+// A mark is on a row, and the library window is not the only one a row
+// leaves by: **remove** on Main's "moved or deleted?" strip and the video
+// window's take the row out themselves, and `library-changed` is all the
+// library window hears of it. While the marks were read only when a check
+// said so, and after the library window's own removals, a marked row removed
+// in Main went on being counted: "1 file failed the integrity check" with no
+// row to show, Show them left the list empty, and the next check closed on
+// "nothing has changed". App.svelte listens for each event listed here and
+// reads the marks, so the list is the rule and not a description of it.
+describe("when the library reads the marks again", () => {
+  it("is when a check marks or clears a file, or one is accepted", () => {
+    expect(MARKS_READ_ON).toContain("integrity:changed");
+  });
+
+  // Every removal says this and nothing else: `remove_from_library` from
+  // Main and the video window, `remove_tracks` and `prune_root` from the
+  // library. So does a download as it lands, marked short or not.
+  it("is when the library's rows change, from whichever window", () => {
+    expect(MARKS_READ_ON).toContain("library-changed");
   });
 });
