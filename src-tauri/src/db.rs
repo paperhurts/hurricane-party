@@ -1033,4 +1033,161 @@ mod tests {
         assert_eq!(members, [keep, keep]);
         assert_eq!(normalize_roots(&mut conn).unwrap(), 0);
     }
+
+    /// Every job, every column, by name: what a row knows.
+    fn job_rows(conn: &Connection) -> Vec<Vec<(String, rusqlite::types::Value)>> {
+        let mut st = conn.prepare("SELECT * FROM jobs ORDER BY id").unwrap();
+        let names: Vec<String> = st.column_names().iter().map(|n| n.to_string()).collect();
+        st.query_map([], |r| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| Ok((name.clone(), r.get(i)?)))
+                .collect()
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+    }
+
+    /// D10, D26: at launch, a download the last run left `running` goes
+    /// back in the queue, and that is all that happens to it. It keeps the
+    /// stage it died in, the video it is, the bytes it had and the file it
+    /// wrote, which is what makes the run that takes it up a resume and not
+    /// a restart. Nothing that was not running is touched.
+    #[test]
+    fn a_download_left_running_goes_back_in_the_queue_as_it_was() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        for (id, status, stage) in [
+            (1, "running", "download"),
+            (2, "paused", "download"),
+            (3, "failed", "download"),
+            (4, "done", "verify"),
+            (5, "queued", "probe"),
+            (6, "running", "extract"),
+        ] {
+            conn.execute(
+                "INSERT INTO jobs (id, url, want_video, status, stage, title, video_id, outtmpl,
+                                   progress, bytes_done, bytes_total, error, attempts,
+                                   created_at, updated_at, download_root, estimate_bytes)
+                 VALUES (?1, 'https://youtu.be/x', 1, ?2, ?3, 'Some Talk', 'abc',
+                         'D:/Music/youtube/Some Talk [abc].webm', 0.5, 4096, 8192, 'was offline',
+                         2, 7, 7, 'D:/Music', 9000)",
+                rusqlite::params![id, status, stage],
+            )
+            .unwrap();
+        }
+        let before = job_rows(&conn);
+
+        assert_eq!(recover_interrupted(&conn).unwrap(), 2);
+
+        let after = job_rows(&conn);
+        assert_eq!(after.len(), before.len());
+        for (was, is) in before.iter().zip(&after) {
+            let text = |v: &rusqlite::types::Value| match v {
+                rusqlite::types::Value::Text(s) => s.clone(),
+                other => format!("{other:?}"),
+            };
+            let id = text(&was[0].1);
+            let ran = was
+                .iter()
+                .any(|(n, v)| n == "status" && text(v) == "running");
+            for ((name, old), (_, new)) in was.iter().zip(is) {
+                match (ran, name.as_str()) {
+                    (true, "status") => assert_eq!(text(new), "queued", "job {id}"),
+                    // When it was put back, and nothing else about it.
+                    (true, "updated_at") => assert_ne!(new, old, "job {id}"),
+                    _ => assert_eq!(new, old, "job {id}: {name}"),
+                }
+            }
+        }
+        // A second launch finds nothing left to recover.
+        assert_eq!(recover_interrupted(&conn).unwrap(), 0);
+    }
+
+    /// D10: the queue survives a hard power loss because the database is
+    /// opened in WAL, and this is the only place that says so. What `open`
+    /// sets is read back from the connection it returns; then the files are
+    /// taken as they stand while that connection is still open, with
+    /// nothing closed or checkpointed, which is what a power cut leaves, and
+    /// the launch after it finds the download in them and puts it back in
+    /// the queue.
+    #[test]
+    fn the_database_opens_in_wal_and_the_queue_is_there_after_a_power_cut() {
+        let dir = std::env::temp_dir().join(format!("hp-db-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // `open` makes the folder: a first launch has none.
+        let path = dir.join("first-launch").join("hurricane-party.db");
+        let wal = |p: &std::path::Path| PathBuf::from(format!("{}-wal", p.display()));
+        let pragma = |conn: &Connection, name: &str| -> String {
+            conn.query_row(&format!("PRAGMA {name}"), [], |r| {
+                r.get::<_, rusqlite::types::Value>(0)
+            })
+            .map(|v| match v {
+                rusqlite::types::Value::Text(s) => s,
+                rusqlite::types::Value::Integer(n) => n.to_string(),
+                other => format!("{other:?}"),
+            })
+            .unwrap()
+        };
+
+        let conn = open(&path).unwrap();
+        assert_eq!(pragma(&conn, "journal_mode"), "wal");
+        assert_eq!(pragma(&conn, "synchronous"), "1", "NORMAL, WAL's pairing");
+        // On, whoever turned them on: the bundled SQLite is built with them
+        // on, so this notices `open` switching them off, and would not
+        // notice its own line going while that build default stands.
+        assert_eq!(pragma(&conn, "foreign_keys"), "1");
+        // And they are enforced, not only switched on: a track cannot name a
+        // root that is not there.
+        assert!(conn
+            .execute(
+                "INSERT INTO media (root_id, relpath, kind, title, added_at)
+                 VALUES (99, 'x.mp3', 'audio', 'x', 0)",
+                [],
+            )
+            .is_err());
+        conn.execute(
+            "INSERT INTO jobs (id, url, status, stage, video_id, bytes_done, created_at, updated_at)
+             VALUES (1, 'https://youtu.be/x', 'running', 'download', 'abc', 4096, 0, 0)",
+            [],
+        )
+        .unwrap();
+        assert!(wal(&path).is_file(), "the write went to the log");
+
+        // The power goes. What is on the disk is these two files as they
+        // are now; the connection above never closes them.
+        let cut = dir.join("after-the-cut").join("hurricane-party.db");
+        std::fs::create_dir_all(cut.parent().unwrap()).unwrap();
+        for (from, to) in [(path.clone(), cut.clone()), (wal(&path), wal(&cut))] {
+            std::fs::write(to, std::fs::read(from).unwrap()).unwrap();
+        }
+
+        // The next launch: the same `open`, on a database that is already
+        // there, and the recovery lib.rs runs after it.
+        let next = open(&cut).unwrap();
+        assert_eq!(pragma(&next, "journal_mode"), "wal");
+        assert_eq!(recover_interrupted(&next).unwrap(), 1);
+        let kept: (String, String, String, i64) = next
+            .query_row(
+                "SELECT status, stage, video_id, bytes_done FROM jobs WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            kept,
+            (
+                "queued".to_string(),
+                "download".to_string(),
+                "abc".to_string(),
+                4096
+            )
+        );
+
+        drop(next);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
