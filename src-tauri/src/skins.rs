@@ -155,8 +155,15 @@ pub fn without_mark(bytes: Vec<u8>) -> Vec<u8> {
 /// current directory; that name is the basename of the zip entry
 /// `skin/C:x.bmp`, which the zip reader lets through because it climbs
 /// nowhere. So the answer is read off the joined path itself, and a name with
-/// a separator or a colon in it is refused on every platform, so that a pack
-/// brings the same files wherever it is opened.
+/// a separator or a colon in it is refused on every platform, so that one
+/// name gets one answer wherever it is asked.
+///
+/// That is a rule for the name handed in, and no promise that a pack brings
+/// the same files everywhere. What an entry's basename is, is still the
+/// platform's to say (`pour`): a zip that puts a backslash between folder
+/// and file, as Windows PowerShell's `Compress-Archive` does, is cut there
+/// on Windows and comes in, and where a backslash is no separator the whole
+/// entry is one name with a backslash in it, and is passed over.
 pub fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
     if name.contains(['/', '\\', ':']) {
         return None;
@@ -625,13 +632,24 @@ pub fn installed(skins_dir: &Path) -> Vec<String> {
 
 /// An installed skin's folder and the text of its manifest, by id.
 ///
-/// The invariant: what is read is one folder inside the skins directory. The
-/// id goes through `child_of`, as every other command's does; joined on as it
-/// came, an absolute path replaces the skins directory and `..` climbs out of
-/// it, and this would read a `manifest.json`, and list the files, of any
-/// folder the caller named.
+/// The invariant: what is read is a skin `installed` lists, and nothing else.
+/// Joined on as it came, an id that is an absolute path replaces the skins
+/// directory and `..` climbs out of it, and this would read a
+/// `manifest.json`, and list the files, of any folder the caller named. So
+/// the id is looked for among the folders the skins directory holds, by
+/// name, and a path is not one of those.
+///
+/// Not `child_of`: that takes the ids the app makes, and the list has always
+/// offered any folder with a manifest in it, a copy a person made in the
+/// file manager (`storm - Copy`) included. Held to `child_of`, such a skin
+/// would be offered in the picker and refused when picked.
 pub fn manifest_of(skins_dir: &Path, id: &str) -> Result<(PathBuf, String), SkinError> {
-    let dir = child_of(skins_dir, id)?;
+    if !installed(skins_dir).iter().any(|name| name == id) {
+        return Err(SkinError::Io(format!(
+            "{id:?} is not a skin in the skins folder"
+        )));
+    }
+    let dir = skins_dir.join(id);
     // Through `text_of`, so a manifest a person saved with a byte-order mark
     // still parses (#146).
     let manifest = fs::read(dir.join(MANIFEST))
@@ -640,7 +658,9 @@ pub fn manifest_of(skins_dir: &Path, id: &str) -> Result<(PathBuf, String), Skin
     Ok((dir, manifest))
 }
 
-/// An id is one folder name under the skins directory, and never a path.
+/// An id the app made (`slug_for`) is one folder name under the skins
+/// directory, and never a path. This is what the commands that write into a
+/// skin's folder or remove it take; reading one is `manifest_of`.
 fn child_of(skins_dir: &Path, id: &str) -> Result<PathBuf, SkinError> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(SkinError::Io(format!("{id:?} is not a skin id")));
@@ -743,6 +763,39 @@ mod tests {
         let dir = skins.join(&out.id);
         assert!(dir.join("manifest.json").is_file());
         assert!(!dir.join("tool.exe").exists());
+        fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn a_zip_with_backslashes_for_separators_comes_in_only_where_they_are_separators() {
+        let t = temp();
+        let skins = t.join("skins");
+        // What Windows PowerShell's `Compress-Archive` writes for a folder.
+        let zip = write_zip(
+            &t,
+            "my-skin.zip",
+            &[
+                ("my-skin\\manifest.json", br#"{ "name": "Mine" }"#),
+                ("my-skin\\chrome.png", b"png bytes"),
+            ],
+        );
+        // The backslashes are in place: the zip holds the names as given.
+        let held = zip::ZipArchive::new(fs::File::open(&zip).unwrap()).unwrap();
+        assert!(held.file_names().any(|n| n == "my-skin\\chrome.png"));
+        drop(held);
+        let out = unpack(&zip, &skins);
+        if std::path::is_separator('\\') {
+            let out = out.unwrap();
+            assert_eq!(
+                (out.name.as_str(), out.files),
+                ("Mine", vec!["chrome.png".to_string()])
+            );
+        } else {
+            // Each entry is one name with a backslash in it, which is no
+            // file's name (`file_in`): nothing comes in and nothing is left.
+            assert!(matches!(out, Err(SkinError::Empty)));
+            assert!(!skins.join("my-skin").exists());
+        }
         fs::remove_dir_all(&t).ok();
     }
 
@@ -1107,20 +1160,75 @@ mod tests {
         fs::write(skins.join("mine/manifest.json"), b"\xEF\xBB\xBF{}").unwrap();
         let (dir, manifest) = manifest_of(&skins, "mine").unwrap();
         assert_eq!((dir, manifest.as_str()), (skins.join("mine"), "{}"));
-        // A folder that is not a skin's, with a manifest.json of its own.
+        // A folder that is not a skin's, with a manifest.json of its own, and
+        // one more in the skins directory and in the folder above it, so
+        // that every way out of a skin's folder has something to read.
         let other = t.join("elsewhere");
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("manifest.json"), "{}").unwrap();
+        fs::write(skins.join("manifest.json"), "{}").unwrap();
+        fs::write(t.join("manifest.json"), "{}").unwrap();
         let absolute = other.to_string_lossy().into_owned();
+        let through = skins.join("mine").to_string_lossy().into_owned();
         for id in [
             absolute.as_str(),
+            // The skin itself, named by a path and not by its name.
+            through.as_str(),
+            "./mine",
+            "mine/",
+            "mine/.",
             "../elsewhere",
             "..\\elsewhere",
             "mine/../../elsewhere",
+            "mine/..",
             "..",
+            ".",
             "",
         ] {
             assert!(manifest_of(&skins, id).is_err(), "{id:?} read a manifest");
+        }
+        fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn every_skin_the_list_offers_can_be_read_whatever_its_folder_is_called() {
+        let t = temp();
+        let skins = t.join("skins");
+        // One an import made, and four a person put there: a copy made in
+        // the file manager, and names no import would give.
+        let mut held = [
+            "storm-kitty",
+            "storm-kitty - Copy",
+            "my_skin",
+            "skin.v2",
+            "ボツ",
+        ]
+        .map(String::from)
+        .to_vec();
+        held.sort();
+        for name in &held {
+            fs::create_dir_all(skins.join(name)).unwrap();
+            fs::write(
+                skins.join(name).join("manifest.json"),
+                format!("[{name:?}]"),
+            )
+            .unwrap();
+        }
+        // Not skins: a folder with no manifest in it, and one left under an
+        // id that ships, which the skin inside the app shadows.
+        fs::create_dir_all(skins.join("half")).unwrap();
+        fs::create_dir_all(skins.join("eyewall")).unwrap();
+        fs::write(skins.join("eyewall/manifest.json"), "{}").unwrap();
+
+        let listed = installed(&skins);
+        assert_eq!(listed, held);
+        for id in &listed {
+            let (dir, manifest) = manifest_of(&skins, id)
+                .unwrap_or_else(|e| panic!("{id:?} is offered and was refused: {e}"));
+            assert_eq!((dir, manifest), (skins.join(id), format!("[{id:?}]")));
+        }
+        for id in ["half", "eyewall"] {
+            assert!(manifest_of(&skins, id).is_err(), "{id:?} is not offered");
         }
         fs::remove_dir_all(&t).ok();
     }

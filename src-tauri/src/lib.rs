@@ -1570,8 +1570,8 @@ struct SkinOnDisk {
 
 #[tauri::command]
 fn read_skin(app: AppHandle, id: String) -> Result<SkinOnDisk, skins::SkinError> {
-    // The id is checked like every other skin command's (`manifest_of`): it
-    // names one folder inside the skins directory, never a path.
+    // The id names an installed skin, one of the folders `list_skins` offers
+    // from the skins directory, and never a path (`manifest_of`).
     let (dir, manifest) = skins::manifest_of(&skins_dir(&app), &id)?;
     let art = skins::contents(&dir);
     Ok(SkinOnDisk {
