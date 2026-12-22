@@ -137,9 +137,11 @@
   let addMenuFor = $state<number | null>(null);
   // The offers that ride on a notice (#78). Deleting the file is a second,
   // separate step after a removal, never part of it; pruning follows a rescan
-  // that found rows whose files are gone. Each is cleared with the notice.
-  let pendingDelete = $state<Removed[]>([]);
-  let pendingPrune = $state<{ rootId: number; count: number } | null>(null);
+  // that found rows whose files are gone. Each is cleared with the notice,
+  // and each holds the notice it was made with, as the two storage offers
+  // above do: an offer's button is drawn only beside its own line (D211).
+  let pendingDelete = $state<{ files: Removed[]; notice: string } | null>(null);
+  let pendingPrune = $state<{ rootId: number; count: number; notice: string } | null>(null);
   // The checked rows (D84). Removal from the library is a selection and a
   // button, never a one-click glyph: a × beside every row was one slip away
   // from a row vanishing, and the playlist's × sets the expectation that a ×
@@ -369,7 +371,7 @@
       await invoke("remove_tracks", { ids: [f.id] });
       await invoke("delete_media_file", { path: f.path });
       await invoke("enqueue_url", { url: f.url, wantVideo: kindOf === "video" });
-      pendingDelete = [];
+      pendingDelete = null;
       notice = `Deleted it and queued it again. It lands in the library when it finishes.`;
       await refreshFailures();
       await refreshLibrary();
@@ -385,18 +387,14 @@
    * any past them counted. A check a person asked for is not talked over
    * while it runs, since it says the same itself when it ends, and neither is
    * an offer that is on the line now; the next launch says it again. An
-   * offer whose line has gone is not on screen, and holds nothing back.
+   * offer whose line has gone is not on screen, and holds nothing back; nor
+   * does it come back beside this line, which is not the one it was made
+   * with (D211).
    */
   function quietDone(r: Report) {
     const said = quietLine(r);
     if (!said || checking) return;
-    if (offerShowing(notice, pendingDelete.length > 0 || pendingPrune !== null, [pendingAudio?.notice, swapOffer?.notice])) return;
-    // With no notice up, a file to delete or rows to prune still held are
-    // an offer whose line went without it. Its button is drawn beside
-    // whatever the notice says, and this notice is not about it, so it goes
-    // rather than come back here.
-    pendingDelete = [];
-    pendingPrune = null;
+    if (offerShowing(notice, [pendingDelete?.notice, pendingPrune?.notice, pendingAudio?.notice, swapOffer?.notice])) return;
     notice = said;
   }
 
@@ -1392,7 +1390,7 @@
   function clearNotice() {
     notice = null;
     error = null;
-    pendingDelete = [];
+    pendingDelete = null;
     pendingPrune = null;
     pendingAudio = null;
     swapOffer = null;
@@ -1415,11 +1413,12 @@
         if (missing?.id === id) missing = null;
       }
       selected = selected.filter((id) => !ids.includes(id));
-      pendingDelete = gone;
       notice =
         gone.length === 1
           ? `Removed “${gone[0].title}” from the library. Its file is still at ${gone[0].path}`
           : `Removed ${gone.length} tracks from the library. Their files are still on disk.`;
+      // Made with the line that says the files are still there (D211).
+      pendingDelete = gone.length ? { files: gone, notice } : null;
       await refreshLibrary();
     } catch (e) {
       error = String(e);
@@ -1479,10 +1478,14 @@
   /**
    * The one destructive action in the app, and it reads like one: a warning
    * dialog that prints the path, with Keep as the safe answer. Rust refuses
-   * anything outside a library root regardless.
+   * anything outside a library root regardless. It deletes only for an offer
+   * that is on its own line (D211), the one that says these files are still
+   * on disk.
    */
   async function deleteFiles() {
-    const rs = pendingDelete;
+    const offer = pendingDelete;
+    if (!offer || !offerShowing(notice, [offer.notice])) return;
+    const rs = offer.files;
     if (!rs.length) return;
     // Every path, in the dialog, up to a screenful; past that the count
     // carries it, and the notice above still lists what was removed.
@@ -1505,16 +1508,19 @@
         failed.push(String(e));
       }
     }
-    pendingDelete = [];
+    pendingDelete = null;
     const done = rs.length - failed.length;
     notice = rs.length === 1 && !failed.length ? `Deleted ${rs[0].path}` : `Deleted ${done} of ${rs.length} files.`;
     if (failed.length) error = failed.join("\n");
   }
 
-  /** After a rescan found rows whose files are gone: drop them. */
+  /**
+   * After a rescan found rows whose files are gone: drop them. Only for an
+   * offer that is on its own line (D211), the one that counted them.
+   */
   async function pruneMissing() {
     const p = pendingPrune;
-    if (!p) return;
+    if (!p || !offerShowing(notice, [p.notice])) return;
     try {
       const n = await invoke<number>("prune_root", { rootId: p.rootId });
       pendingPrune = null;
@@ -1594,20 +1600,24 @@
     // dropped. Dropping them is the offer beside the notice (#78).
     if (r.missing > 0) {
       notice += ` ${r.missing} row${r.missing === 1 ? "" : "s"} in the library point${r.missing === 1 ? "s" : ""} at a file that is gone.`;
-      pendingPrune = { rootId: r.root_id, count: r.missing };
+      // Made with the whole line, so only once the count is on it (D211).
+      pendingPrune = { rootId: r.root_id, count: r.missing, notice };
     }
   }
 
   /**
    * A root's watch counted rows whose files have gone (#111). The same words
-   * and the same offer a rescan gives. Another offer already up (a file to
-   * delete, a skin to keep) is not pushed aside for it: the rows stay
-   * counted, and a click on the root offers them again.
+   * and the same offer a rescan gives. A file to delete that is offered on
+   * the line now is not pushed aside for it: the rows stay counted, and a
+   * click on the root offers them again. It is asked of what is on screen
+   * (D211): an offer to delete whose line has gone is still held, and while
+   * the question was whether one was held, the watch said nothing until
+   * something cleared it.
    */
   function watchedGone(g: { root_id: number; root: string; missing: number }) {
-    if (pendingDelete.length) return;
+    if (offerShowing(notice, [pendingDelete?.notice])) return;
     notice = `${g.missing} row${g.missing === 1 ? "" : "s"} in ${g.root} point${g.missing === 1 ? "s" : ""} at a file that is gone.`;
-    pendingPrune = { rootId: g.root_id, count: g.missing };
+    pendingPrune = { rootId: g.root_id, count: g.missing, notice };
   }
 
   // Cone (#85, D135): what the radar says, on the line under the paste box.
@@ -1821,22 +1831,24 @@
   {#if notice}
     <p class="notice" class:warn={notice === warnNotice}>
       <span>{notice}</span>
-      {#if swapOffer && swapOffer.notice === notice}
+      <!-- Every offer by the one rule (D211): its button only beside the line
+           it was made with, which `offerShowing` decides. -->
+      {#if swapOffer && offerShowing(notice, [swapOffer.notice])}
         <button class="mini" onclick={() => removeTracks([swapOffer!.mediaId])} title="Takes the video's row out of the library; deleting its file is the step after, and asks first">
           Remove the video…
         </button>
       {/if}
-      {#if pendingAudio && pendingAudio.notice === notice}
+      {#if pendingAudio && offerShowing(notice, [pendingAudio.notice])}
         <button class="mini" onclick={() => makeAudio(pendingAudio!.ids)} title="Switch to audio only, even one already downloading">
           {pendingAudio.ids.length === 1 ? "Make it audio only" : "Make them audio only"}
         </button>
       {/if}
-      {#if pendingDelete.length}
+      {#if pendingDelete && offerShowing(notice, [pendingDelete.notice])}
         <button class="mini danger" onclick={deleteFiles} title="Asks first, and shows every path">
-          {pendingDelete.length === 1 ? "Delete the file…" : `Delete the ${pendingDelete.length} files…`}
+          {pendingDelete.files.length === 1 ? "Delete the file…" : `Delete the ${pendingDelete.files.length} files…`}
         </button>
       {/if}
-      {#if pendingPrune}
+      {#if pendingPrune && offerShowing(notice, [pendingPrune.notice])}
         <button class="mini" onclick={pruneMissing}>Remove {pendingPrune.count === 1 ? "it" : `those ${pendingPrune.count}`} from the library</button>
       {/if}
     </p>

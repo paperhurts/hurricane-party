@@ -92,19 +92,24 @@ export function quietLine(r: Report): string | null {
 }
 
 /**
- * Whether an offer is on the library's notice line as it is drawn now, which
- * is when the quiet pass leaves that line alone. It is asked of what is on
- * screen, not of whether an offer is still held: nothing takes an offer away
- * when its line is replaced or emptied, and one whose line had gone went on
- * silencing the quiet pass.
+ * Whether an offer is on the library's notice line as it is drawn now. An
+ * offer is a button beside the notice (delete the file, remove the rows
+ * whose files are gone, make it audio only, remove the video), and its
+ * button is drawn only beside the line it was made with (D211): `own` is
+ * the text each offer asked about was made with, `undefined` for one that is
+ * not held, and an offer is on the line while the notice still says exactly
+ * that. No offer is drawn without a notice.
  *
- * This follows the notice's markup in App.svelte. No offer is drawn without a
- * notice. `beside` is whether there is an offer drawn beside whatever the
- * notice says (a file to delete, rows to prune). `own` is the text each other
- * offer was made with (make it audio only, remove the video), which is drawn
- * only while the notice still says exactly that.
+ * The notice's markup in App.svelte draws each button by this, one offer at
+ * a time, so what is asked here is what is on screen and not whether an
+ * offer is still held: nothing takes an offer away when its line is replaced
+ * or emptied. The quiet pass asks it of all four and leaves the line alone
+ * while any is on it, the watch asks it of a file to delete, and the delete
+ * and the prune ask it of themselves before they act. A file to delete and
+ * rows to prune were once drawn beside whatever the notice said, so the
+ * button that deletes a file stood beside lines that named no file.
  */
-export function offerShowing(notice: string | null, beside: boolean, own: (string | undefined)[]): boolean {
+export function offerShowing(notice: string | null, own: (string | undefined)[]): boolean {
   if (!notice) return false;
-  return beside || own.includes(notice);
+  return own.includes(notice);
 }
