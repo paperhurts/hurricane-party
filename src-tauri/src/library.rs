@@ -106,7 +106,11 @@ fn remember(tx: &Connection, row: &Row) -> Result<(), DbError> {
         // Something else is at the path: no file to keep out.
         Ok(_) => None,
         // Gone from a root that is there: nothing to keep out, and the same
-        // file put back is a file that appears (D137).
+        // file put back is a file that appears (D137). The root is asked by
+        // its folder, as `missing` and `forget_gone` ask it, and the three
+        // change together: the empty folder a drive leaves where it was
+        // mounted by hand (#275) lands here, as a root whose file has gone,
+        // and not in the arm below (D213, What it costs).
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && Path::new(&row.root).is_dir() => None,
         // Its drive is out (D28, D143), or it cannot be read: away, not gone.
         Err(_) => row.filesize,
@@ -165,7 +169,8 @@ pub fn remove_many(conn: &mut Connection, ids: &[i64]) -> Result<Vec<Removed>, D
 ///
 /// A missing *root* is not a missing file (D28: the drive is unplugged, the
 /// library is fine), so a root that is not a directory reports nothing rather
-/// than everything.
+/// than everything. `remember` and `forget_gone` ask a root the same way
+/// (D213), so a change to how it is asked here is a change to them.
 pub fn missing(conn: &Connection, root_id: i64) -> Result<Vec<i64>, DbError> {
     let root: Option<String> = conn
         .query_row(
@@ -729,5 +734,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(forget_gone(&conn, 1).unwrap(), 0);
         assert_eq!(removals(&conn), [(1, "0.mp3".to_string(), 1)]);
+    }
+
+    /// D213: gone is the operating system's word that a file is not there,
+    /// and nothing less. A file it cannot be asked about, as under a drive
+    /// left mounted and dead where every read is an error (#275), is away,
+    /// though its root's folder is there: a track removed then is remembered
+    /// at the size its row had, and the removal is not forgotten. A name no
+    /// file can have stands in for the read that fails.
+    #[test]
+    fn a_file_that_cannot_be_asked_about_is_away_not_gone() {
+        let dir = scratch("cannot-be-asked");
+        let (mut conn, _) = fixture(&dir.to_string_lossy(), 1);
+        let unaskable = "no\0such name.mp3";
+        conn.execute("UPDATE media SET relpath = ?1, filesize = 6", [unaskable])
+            .unwrap();
+        // Neither there nor not there: the asking itself fails.
+        assert!(dir.is_dir());
+        assert!(dir.join(unaskable).try_exists().is_err());
+
+        let id = id_of(&conn, "track 0");
+        remove(&mut conn, id).unwrap();
+        assert_eq!(removals(&conn), [(1, unaskable.to_string(), 6)]);
+
+        assert_eq!(forget_gone(&conn, 1).unwrap(), 0);
+        assert_eq!(removals(&conn), [(1, unaskable.to_string(), 6)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
