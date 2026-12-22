@@ -15,12 +15,28 @@ export type PlayStep = "start" | "reopen" | "resume";
  * What Play does. With nothing held, or stopped, it is a standing start, the
  * library's call (D97). Otherwise the element plays on from where it is
  * (D68), unless it holds an error: then nothing is loaded in it and `play()`
- * is refused without a word, so the file is opened again. It may be back, on
- * a drive that came back (D143).
+ * is refused without a word, so the file is opened again, which is the
+ * library's to do (`playAsks`). It may be back, on a drive that came back
+ * (D143).
  */
 export function playStep(held: boolean, stopped: boolean, failed: boolean): PlayStep {
   if (!held || stopped) return "start";
   return failed ? "reopen" : "resume";
+}
+
+/**
+ * What Main asks the library for a Play it does not answer itself, or null
+ * when the element it holds plays on. A standing start is the library's
+ * (D97), and so is opening a track again. Main holds the path it was handed
+ * before the open failed, and a drive that comes back under another letter
+ * takes its files to another path (D143): read again from the element, the
+ * old path fails again, and a file that is there is called moved or deleted,
+ * with the offer to remove its row. The library holds the row as it is now.
+ */
+export function playAsks(step: PlayStep): "player:start" | "player:reopen" | null {
+  if (step === "start") return "player:start";
+  if (step === "reopen") return "player:reopen";
+  return null;
 }
 
 /**

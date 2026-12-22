@@ -5,7 +5,7 @@
   // is playing. Transport arriving from the control pipe lands here too.
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "../lib/media";
-  import { playRefusal, playStep } from "../lib/player";
+  import { playAsks, playRefusal, playStep } from "../lib/player";
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import Classic from "./Classic.svelte";
   import SpectrumBars from "./SpectrumBars.svelte";
@@ -195,31 +195,26 @@
     // when nothing was picked. Stopped used to replay the loaded track here,
     // so a row clicked after Stop was never heard from. Main is the one
     // transport (D81), so its Play, the strip's and the pipe's all reach this.
-    const step = playStep(!!track, stopped, !!audio.error);
-    if (step === "start") {
-      emitTo("library", "player:start", track?.id ?? null).catch(() => {});
+    //
+    // A track that failed to open is the library's call too. Play here, the
+    // strip's, the pipe's and the toggle from its row all used to be refused
+    // by the element without a word. The element cannot be asked to read its
+    // source again: that is the path Main was handed before the failure, and
+    // the file is somewhere else once its drive is back under another letter
+    // (D143). The library holds the row as it is now, and answers with a
+    // load, or says the drive is still out and sends nothing.
+    const ask = playAsks(playStep(!!track, stopped, !!audio.error));
+    if (ask) {
+      emitTo("library", ask, track?.id ?? null).catch(() => {});
+      // What the strip says was true when the open failed. The drive may
+      // have gone since, and then it is the drive to name, with no remove.
+      if (ask === "player:reopen" && track) nameDrive(track.id);
       return;
     }
     stopped = false;
     ensureGraph();
-    // A track that failed to open is tried again where it stands: Play here,
-    // the strip's, the pipe's and a second click on its row all used to be
-    // refused by the element without a word, the last of them after wiping
-    // the message from both windows. `load()` empties the element of its
-    // error and reads the same source again, from the top.
-    const reopened = step === "reopen" ? track?.id : undefined;
-    if (reopened != null) {
-      error = null;
-      missing = false;
-      pos = 0;
-      audio.load();
-    }
     try {
       await audio.play();
-      // It opened after all, and is sounding: the library still holds the
-      // verdict from the open that failed, with the offer to remove the row,
-      // and this try did not come through its own `play` to clear it.
-      if (reopened != null) emitTo("library", "player:opened", reopened).catch(() => {});
     } catch (e) {
       // The element's own verdict (onError: "moved or deleted?") is the
       // specific one, and it is racing this rejection for the same strip. When
@@ -325,18 +320,23 @@
     // The library is where the click came from and where the row is; it
     // shows the same words with the way out beside them (#78).
     if (missing) {
-      const id = track.id;
-      emitTo("library", "player:missing", { id, title: track.title }).catch(() => {});
-      // A file on a drive that is out is away, not gone (D143): say where,
-      // and take back the offer to remove it.
-      invoke<string | null>("track_drive_out", { id })
-        .then((drive) => {
-          if (!drive || track?.id !== id) return;
-          missing = false;
-          error = `On ${drive}, which isn't plugged in`;
-        })
-        .catch(() => {});
+      emitTo("library", "player:missing", { id: track.id, title: track.title }).catch(() => {});
+      nameDrive(track.id);
     }
+  }
+
+  /**
+   * A file on a drive that is out is away, not gone (D143): say where, and
+   * take back the offer to remove it.
+   */
+  function nameDrive(id: number) {
+    invoke<string | null>("track_drive_out", { id })
+      .then((drive) => {
+        if (!drive || track?.id !== id) return;
+        missing = false;
+        error = `On ${drive}, which isn't plugged in`;
+      })
+      .catch(() => {});
   }
 
   /** Let go of the track: the library removed it (#78), here or from its own window. */

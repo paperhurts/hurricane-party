@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { levelOf, playHeld, playRefusal, playStep, videoState, wearLevel } from "./player";
+import { levelOf, playAsks, playHeld, playRefusal, playStep, videoState, wearLevel } from "./player";
 
 describe("a play() that was overtaken is not a failure", () => {
   // What the engine rejects with, checked in Edge: the name is the rule, the
@@ -41,6 +41,23 @@ describe("what Play does with the track Main holds", () => {
 
   it("opens a track that failed to open again, rather than play an element with nothing in it", () => {
     expect(playStep(true, false, true)).toBe("reopen");
+  });
+});
+
+describe("whose call a Play is", () => {
+  it("is the library's from a standing start (D97)", () => {
+    expect(playAsks("start")).toBe("player:start");
+  });
+
+  it("is the library's for a track that failed to open: it holds the row as it is now, Main the old path (D143)", () => {
+    expect(playAsks("reopen")).toBe("player:reopen");
+    // Every way of pressing Play on the failed track ends here, never at the
+    // element, which would read the path it was handed before the failure.
+    expect(playAsks(playStep(true, false, true))).not.toBeNull();
+  });
+
+  it("is the element's own when the track is loaded (D68)", () => {
+    expect(playAsks("resume")).toBeNull();
   });
 });
 

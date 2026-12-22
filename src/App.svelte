@@ -619,11 +619,15 @@
         missing = { ...e.payload, drive };
         if (drive) refreshLibrary();
       }),
-      // ...and when that file opened after all, on a second try from Main,
-      // the strip or the pipe, which does not come through `play` here: the
-      // verdict, and its offer to remove a row that is now playing, go.
-      listen<number>("player:opened", (e) => {
-        if (missing?.id === e.payload) missing = null;
+      // ...and hands a track that failed to open back here when Play is
+      // pressed on it, on Main, the strip, the tray or the pipe. The row is
+      // opened as it is now, not from the path Main was handed before the
+      // failure: its drive may have come back under another letter since
+      // (D143). `play` takes the verdict above with it, and says so instead
+      // of trying when the drive is still out.
+      listen<number>("player:reopen", (e) => {
+        const t = queue.find((x) => x.id === e.payload) ?? tracks.find((x) => x.id === e.payload);
+        if (t) play(t);
       }),
       // A drive came back under another letter, and its root moved with it (D143).
       listen<{ label: string; to: string }[]>("library-moved", (e) => {
