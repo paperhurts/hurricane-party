@@ -201,8 +201,11 @@
     // by the element without a word. The element cannot be asked to read its
     // source again: that is the path Main was handed before the failure, and
     // the file is somewhere else once its drive is back under another letter
-    // (D143). The library holds the row as it is now, and answers with a
-    // load, or says the drive is still out and sends nothing.
+    // (D143). The library holds the row as it is now, and answers one of
+    // three ways (D209): with a load; or by saying the drive is still out,
+    // sending nothing; or, when the row has gone from the library since,
+    // with `player:removed`, on which this window lets go of the track as it
+    // does for a removal, and the next Play is a standing start.
     const ask = playAsks(playStep(!!track, stopped, !!audio.error));
     if (ask) {
       emitTo("library", ask, track?.id ?? null).catch(() => {});
@@ -382,7 +385,8 @@
         target: { kind: "WebviewWindow", label: "main" },
       }),
       listen<Track>("player:load", (e) => load(e.payload)),
-      // The library removed a row (#78); if it is the one loaded here, let go.
+      // The library removed a row (#78), or was handed back a track whose row
+      // had already gone (D209); if it is the one loaded here, let go.
       listen<number>("player:removed", (e) => {
         if (track?.id === e.payload) unload();
       }, { target: { kind: "WebviewWindow", label: "main" } }),

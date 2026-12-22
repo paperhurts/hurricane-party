@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { levelOf, playAsks, playHeld, playRefusal, playStep, videoState, wearLevel } from "./player";
+import { handedBack, levelOf, playAsks, playHeld, playRefusal, playStep, videoState, wearLevel } from "./player";
 
 describe("a play() that was overtaken is not a failure", () => {
   // What the engine rejects with, checked in Edge: the name is the rule, the
@@ -58,6 +58,34 @@ describe("whose call a Play is", () => {
 
   it("is the element's own when the track is loaded (D68)", () => {
     expect(playAsks("resume")).toBeNull();
+  });
+});
+
+describe("what the library does with a track Main handed back (D209)", () => {
+  const moved = { id: 7, path: "F:/hp/song.wav" };
+  const other = { id: 8, path: "F:/hp/other.wav" };
+
+  it("opens the row as the library holds it now", () => {
+    expect(handedBack(7, [other, moved], [], null)).toEqual({ open: moved, pick: null });
+  });
+
+  it("finds a track whose list is no longer the queue in the library", () => {
+    expect(handedBack(7, [other], [other, moved], null)).toEqual({ open: moved, pick: null });
+    // The queue's own row first, where a standing start looks first too.
+    const queued = { id: 7, path: "F:/hp/song.wav", item: 3 };
+    expect(handedBack<{ id: number; path: string; item?: number }>(7, [queued], [moved], null)).toEqual({
+      open: queued,
+      pick: null,
+    });
+  });
+
+  it("uses up no pick: the row picked in the playlist window is still picked afterwards", () => {
+    expect(handedBack(7, [moved, other], [], 8)).toEqual({ open: moved, pick: 8 });
+  });
+
+  it("has Main let go of a track whose row has gone, rather than answer nothing", () => {
+    expect(handedBack(7, [other], [other], null)).toEqual({ letGo: 7 });
+    expect(handedBack(7, [], [], 8)).toEqual({ letGo: 7 });
   });
 });
 

@@ -9,6 +9,7 @@
   import { alertsStale, issued, readout, type RadarStatus } from "./lib/radar";
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
+  import { handedBack } from "./lib/player";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
   import { between, placeFor, type Place } from "./lib/rows";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
@@ -100,7 +101,8 @@
   // a double-click an album ago must not outrank the song that was stopped.
   // So a track starting clears it, and a pick of the track already current is
   // no pick, since a double-click's selection can arrive after the play it
-  // caused.
+  // caused. A track Main hands back to be opened again (`player:reopen`) is
+  // not one starting, and leaves the pick as it was (D209).
   let picked: number | null = null;
   let libraryPath = $state("");
   // The theme the app wears (#147), picked in the settings window (#233) and
@@ -620,14 +622,23 @@
         if (drive) refreshLibrary();
       }),
       // ...and hands a track that failed to open back here when Play is
-      // pressed on it, on Main, the strip, the tray or the pipe. The row is
-      // opened as it is now, not from the path Main was handed before the
-      // failure: its drive may have come back under another letter since
+      // pressed on it, on Main, the strip, the tray or the pipe (D209). The
+      // row is opened as it is now, not from the path Main was handed before
+      // the failure: its drive may have come back under another letter since
       // (D143). `play` takes the verdict above with it, and says so instead
-      // of trying when the drive is still out.
+      // of trying when the drive is still out. It also uses up the pick, as
+      // it must for a track beginning, and this is not one: the pick is put
+      // back as it was. A row that has gone from the library has nothing to
+      // open, so Main is told to let go of the track, as `removeTracks` tells
+      // it. The answer is `handedBack`'s, under test.
       listen<number>("player:reopen", (e) => {
-        const t = queue.find((x) => x.id === e.payload) ?? tracks.find((x) => x.id === e.payload);
-        if (t) play(t);
+        const answer = handedBack(e.payload, queue, tracks, picked);
+        if ("letGo" in answer) {
+          emitTo("main", "player:removed", answer.letGo).catch(() => {});
+          return;
+        }
+        play(answer.open);
+        picked = answer.pick;
       }),
       // A drive came back under another letter, and its root moved with it (D143).
       listen<{ label: string; to: string }[]>("library-moved", (e) => {

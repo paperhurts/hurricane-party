@@ -4,7 +4,9 @@
 // `play()` that a newer load or a pause overtook rejects just as a real
 // refusal does; and one built anew starts at full volume. The windows read
 // and drive their element through these, so the rules can be tested without
-// one.
+// one. A track that failed to open is handed to the library (`playAsks`), and
+// what the library does with it is here beside that (`handedBack`), the one
+// rule in this file that the library keeps rather than a player window.
 
 export type PlayState = "playing" | "paused" | "stopped";
 
@@ -37,6 +39,41 @@ export function playAsks(step: PlayStep): "player:start" | "player:reopen" | nul
   if (step === "start") return "player:start";
   if (step === "reopen") return "player:reopen";
   return null;
+}
+
+/**
+ * What the library does with a track Main handed back: open the row again
+ * and leave the pick at `pick`, or have Main let go of the track.
+ */
+export type HandedBack<T> = { open: T; pick: number | null } | { letGo: number };
+
+/**
+ * The library's answer to `player:reopen` (D209). The row is looked for as
+ * the library holds it now: in the queue, then in the whole library, since
+ * the queue may be another list by now, and never holds a row whose drive is
+ * out (D143).
+ *
+ * There, it is opened again from that row, and the row picked in the
+ * playlist window stays picked. This is Play on the track Main already
+ * holds, as a resume is, not a track beginning (D97), so it uses up no pick
+ * whether the file opens this time or not: a retry that failed again would
+ * otherwise have cost the row the person pointed at, and Stop then Play
+ * would try the dead track once more.
+ *
+ * Gone, Main is told to let go of it, as it is for a removal. A row can
+ * leave the library without Main hearing of it (the library's offer to drop
+ * the rows whose files have gone), and with no answer Play on a track nobody
+ * has a row for does nothing and says nothing. With the track let go, the
+ * next Play is a standing start (D97).
+ */
+export function handedBack<T extends { id: number }>(
+  id: number,
+  queue: readonly T[],
+  tracks: readonly T[],
+  picked: number | null,
+): HandedBack<T> {
+  const row = queue.find((t) => t.id === id) ?? tracks.find((t) => t.id === id);
+  return row ? { open: row, pick: picked } : { letGo: id };
 }
 
 /**
