@@ -48,8 +48,8 @@
   // where the last one was left and not at full volume. `level` is what its
   // element wears, null before the window has built one. It is the window's
   // `own` from the first video that plays in it (`played`); until then
-  // `load` takes the track's level for each video it is about to show
-  // (D214).
+  // `load` takes the track's level for each video it is asked for, the one
+  // it already holds included (`takeTracksLevel`, D214).
   let level: Level | null = null;
   let own = false;
   // The element, whenever the window gets one or loses it. A new one wears
@@ -104,6 +104,21 @@
    */
   function played() {
     if (!own && video && isPlaying(video)) own = true;
+  }
+
+  /**
+   * The first video to play in the window plays where Main's volume is
+   * (D214), so while none has, the level is asked for each time the window
+   * is asked for a video: before there is an element to wear it, or onto
+   * the one that has yet to play. Rust mirrors what Main last set (D70),
+   * and a command asks only Rust, so no window is sent an event for this.
+   * With no answer the element is left as it is.
+   */
+  async function takeTracksLevel() {
+    const mains = await invoke<number | null>("track_level").catch(() => null);
+    // A video may have played while Rust was asked: `own` is read again.
+    level = firstLevel(level, own, mains);
+    if (video) wearLevel(video, level);
   }
 
   /**
@@ -163,6 +178,17 @@
     // failed switch since then may have left its message over the video, and
     // this click is the user asking for the track back.
     if (track?.id === id) {
+      // A video that has yet to play here is still the window's first, and
+      // plays where Main's volume is now (D214): one that would not open,
+      // asked for again once its file is back, used to play at the level
+      // Main had when it failed, and that became the window's own. Asked
+      // before the message goes, since that builds the element that wears
+      // it. The track may be let go of while Rust is asked, and then there
+      // is nothing here to play.
+      if (!own) {
+        await takeTracksLevel();
+        if (track?.id !== id) return;
+      }
       error = null;
       // And it is asked to play: nothing to a video that is playing, a resume
       // for one left paused (D69), from the top for one that has ended, which
@@ -180,18 +206,9 @@
         return;
       }
       const url = await mediaSrc(found.path);
-      // The first video to play in the window plays where Main's volume is
-      // (D214), so until one has, the level is asked for before the video
-      // is shown: before there is an element to wear it, or onto the one
-      // that has yet to play. Rust mirrors what Main last set (D70), and a
-      // command asks only Rust, so no window is sent an event for this.
-      // With no answer the element is left as it is.
-      if (!own) {
-        const mains = await invoke<number | null>("track_level").catch(() => null);
-        // A video may have played while Rust was asked: `own` is read again.
-        level = firstLevel(level, own, mains);
-        if (video) wearLevel(video, level);
-      }
+      // Until a video has played here the level is the track's, asked for
+      // before this one is shown (`takeTracksLevel`, D214).
+      if (!own) await takeTracksLevel();
       track = found;
       src = url;
       error = null;
