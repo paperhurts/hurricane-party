@@ -12,7 +12,7 @@
 
     Writes into .sid\odd-imports\ (gitignored, never referenced by code),
     from the skin and the companion that ship. Run again, it replaces its own
-    seven folders and nothing else.
+    eight folders and nothing else.
 
     Nothing here does harm to the machine it is made on. The zip entry named
     for a drive holds a copy of Eyewall's own sheet, called
@@ -42,7 +42,7 @@ $utf8 = New-Object System.Text.UTF8Encoding $false
 
 $folders = @(
     "1-odd-name", "2-refused-part-way", "3-neighbours", "4-rectangle",
-    "5-count-first", "6-byte-order-mark", "7-declared-empty"
+    "5-count-first", "6-byte-order-mark", "7-declared-empty", "8-set-ceiling"
 )
 foreach ($f in $folders) {
     $old = Join-Path $Out $f
@@ -208,6 +208,26 @@ try {
 } finally { $read.Dispose() }
 if ($told -ne 0) { throw "liar.wsz still declares $told bytes" }
 
+# 8. A set of frames that comes to more than a set may between them (256
+#    megapixels, MAX_SET_PIXELS in src-tauri\src\frames.rs): an idle frame,
+#    and sixteen walks that say they are 4096 px square and are nothing but
+#    the saying of it. Each is the first 33 bytes of a PNG, its signature
+#    and its header chunk; a set is added up from the first 24 bytes of each
+#    file, so these are refused for what they come to and never decoded.
+$dir = New-Folder (Join-Path $Out "8-set-ceiling\set")
+New-PngFile (Join-Path $dir "idle-0.png") 64 64 @(20, 8, 24, 56)
+$says = [byte[]](
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, # the signature
+    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, # a 13-byte chunk, IHDR
+    0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x00, # 4096 wide, 4096 high
+    0x08, 0x06, 0x00, 0x00, 0x00,                   # 8 bits, RGBA, three zeros
+    0x00, 0x00, 0x00, 0x00                          # a checksum nothing reads
+)
+if ($says.Length -ne 33) { throw "the header is $($says.Length) bytes, not 33" }
+foreach ($n in 0..15) {
+    [System.IO.File]::WriteAllBytes((Join-Path $dir "walk-$n.png"), $says)
+}
+
 # What was made, and what picking each should do. Library, Settings, then
 # Import skin... or Import companion...
 $rel = $Out
@@ -235,7 +255,10 @@ if ($Out.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) {
     "7. Import skin: 7-declared-empty\liar.wsz"
     "   Refused: more than 33554432 bytes unpacked. No liar folder in the app's"
     "   skins folder."
-    "8. No file to pick: after 2, keep storm, and in the app's skins folder copy"
+    "8. Import companion: 8-set-ceiling\set\idle-0.png"
+    "   Refused at once: the frames come to more than 256 megapixels between"
+    "   them. (Sixteen walks that say 4096 x 4096 and hold no picture.)"
+    "9. No file to pick: after 2, keep storm, and in the app's skins folder copy"
     "   its folder beside it as storm - Copy. Open Settings again and pick"
     "   storm - Copy: the windows wear it, and nothing says it could not be worn."
 )
