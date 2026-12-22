@@ -619,6 +619,12 @@
         missing = { ...e.payload, drive };
         if (drive) refreshLibrary();
       }),
+      // ...and when that file opened after all, on a second try from Main,
+      // the strip or the pipe, which does not come through `play` here: the
+      // verdict, and its offer to remove a row that is now playing, go.
+      listen<number>("player:opened", (e) => {
+        if (missing?.id === e.payload) missing = null;
+      }),
       // A drive came back under another letter, and its root moved with it (D143).
       listen<{ label: string; to: string }[]>("library-moved", (e) => {
         notice = e.payload.map((m) => `${m.label} is at ${m.to} now, where its drive came back.`).join(" ");

@@ -5,6 +5,7 @@
   // is playing. Transport arriving from the control pipe lands here too.
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "../lib/media";
+  import { playRefusal, playStep } from "../lib/player";
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import Classic from "./Classic.svelte";
   import SpectrumBars from "./SpectrumBars.svelte";
@@ -162,8 +163,10 @@
     error = null;
     missing = false;
     // Re-clicking the track already loaded is "play", not "start over" (the
-    // same rule the video window keeps, D68).
-    if (track?.id === t.id && !stopped) {
+    // same rule the video window keeps, D68). One that failed to open is not
+    // loaded: asked for again it is opened again, from the row as it is now,
+    // since its file may have moved with its drive (D143).
+    if (playStep(track?.id === t.id, stopped, !!audio.error) === "resume") {
       await play();
       return;
     }
@@ -192,20 +195,41 @@
     // when nothing was picked. Stopped used to replay the loaded track here,
     // so a row clicked after Stop was never heard from. Main is the one
     // transport (D81), so its Play, the strip's and the pipe's all reach this.
-    if (!track || stopped) {
+    const step = playStep(!!track, stopped, !!audio.error);
+    if (step === "start") {
       emitTo("library", "player:start", track?.id ?? null).catch(() => {});
       return;
     }
     stopped = false;
     ensureGraph();
+    // A track that failed to open is tried again where it stands: Play here,
+    // the strip's, the pipe's and a second click on its row all used to be
+    // refused by the element without a word, the last of them after wiping
+    // the message from both windows. `load()` empties the element of its
+    // error and reads the same source again, from the top.
+    const reopened = step === "reopen" ? track?.id : undefined;
+    if (reopened != null) {
+      error = null;
+      missing = false;
+      pos = 0;
+      audio.load();
+    }
     try {
       await audio.play();
+      // It opened after all, and is sounding: the library still holds the
+      // verdict from the open that failed, with the offer to remove the row,
+      // and this try did not come through its own `play` to clear it.
+      if (reopened != null) emitTo("library", "player:opened", reopened).catch(() => {});
     } catch (e) {
       // The element's own verdict (onError: "moved or deleted?") is the
       // specific one, and it is racing this rejection for the same strip. When
       // the element holds an error, it has said or is about to say what went
-      // wrong; this generic line is for the refusals that never reach it.
-      if (!audio.error) error = `Couldn't play: ${(e as Error).message}`;
+      // wrong; this generic line is for the refusals that never reach it. And
+      // a play() that a newer load or a pause overtook is no refusal at all:
+      // said here, it landed after that load had cleared the strip and sat
+      // over the next track for as long as it played.
+      const said = playRefusal(e, !!audio.error);
+      if (said) error = said;
     }
     push();
   }
@@ -289,6 +313,13 @@
       ? "Can't open this file. Moved or deleted?"
       : `Playback failed (${audio.error?.message || code || "unknown"})`;
     playing = false;
+    // An element that failed is paused here, not left to the engine. Nothing
+    // in the spec pauses it: Edge does, for an element in the document, a
+    // moment after this event, and one outside a document stays `paused ===
+    // false` for good. The toggle and `push` below both read `paused`, so
+    // left as it was a failed track would toggle to a silent pause where it
+    // should be tried again, and be reported as playing.
+    audio.pause();
     push();
     tell();
     // The library is where the click came from and where the row is; it
