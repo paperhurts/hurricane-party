@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { doneLine, offerShowing, quietLine, type Unread } from "./integrity";
+import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Unread } from "./integrity";
 
 describe("what Check files says when it is done", () => {
   it("says everything is as it was when every file was read and none failed", () => {
@@ -118,36 +118,113 @@ describe("what the quiet pass says", () => {
   });
 });
 
-// The quiet pass leaves the notice line to an offer that is on it. An offer
-// is held until something clears it, and plenty replaces or empties the line
-// without doing so: a removed track's "Delete the file" outlived its notice
-// and went on silencing the quiet pass, which speaks a few times a launch.
+// An offer's button is drawn only beside the line the offer was made with
+// (D211), and the notice's markup draws each of the four by this. An offer is
+// held until something clears it, and more than twenty places replace or
+// empty the line without doing so. While a file to delete and rows to prune
+// were drawn beside whatever the notice said, a hand test found "Delete the
+// file" beside a check's closing line, beside "Reading the list" and beside a
+// cancelled download, and "Remove it from the library" beside a paused
+// download and beside the storage warning.
 describe("whether an offer is on the notice line", () => {
   const removed = "Removed \u201csong\u201d from the library. Its file is still at D:\\Music\\song.mp3";
+  const gone = "3 rows in D:\\Music point at a file that is gone.";
   const warned = "Queued 12 of 14. The download drive would be 91% full. Audio only would take 2 GB.";
+  const landed = "The MP3 of \u201cfilm\u201d is in the library. The video still takes 2 GB until you remove it.";
   const queued = "Queued 12 of 14 into \u201cStorm mix\u201d.";
+  // The lines the hand test found an offer beside, none of them its own.
+  const others = [
+    "Reading the list\u2026",
+    "Checked 394 files. Everything is as it was.",
+    'Cancelled 6 downloads of "Storm mix".',
+    'Paused 13 downloads of "Storm mix".',
+    "The check after launch could not read 1 file this time.",
+    queued,
+  ];
 
   it("is not, when there is no notice to draw it beside", () => {
-    expect(offerShowing(null, true, [])).toBe(false);
-    expect(offerShowing("", true, [])).toBe(false);
-    expect(offerShowing(null, false, [warned, undefined])).toBe(false);
-    expect(offerShowing(null, true, [warned, warned])).toBe(false);
+    expect(offerShowing(null, [])).toBe(false);
+    expect(offerShowing(null, [removed])).toBe(false);
+    expect(offerShowing("", [gone])).toBe(false);
+    expect(offerShowing(null, [warned, undefined])).toBe(false);
+    expect(offerShowing(null, [removed, gone, warned, landed])).toBe(false);
+    // The markup draws nothing at all without a notice, so not even an offer
+    // made with an empty line is on it.
+    expect(offerShowing("", [""])).toBe(false);
   });
 
-  it("is, for an offer drawn beside whatever the notice says", () => {
-    expect(offerShowing(removed, true, [])).toBe(true);
-    expect(offerShowing(queued, true, [undefined, undefined])).toBe(true);
+  it("is, while the notice is the line the offer was made with", () => {
+    expect(offerShowing(removed, [removed])).toBe(true);
+    expect(offerShowing(gone, [gone])).toBe(true);
+    expect(offerShowing(warned, [warned])).toBe(true);
+    expect(offerShowing(landed, [landed])).toBe(true);
+    // Asked of several at once, as the quiet pass asks: any one will do.
+    expect(offerShowing(removed, [removed, undefined, undefined, undefined])).toBe(true);
+    expect(offerShowing(gone, [undefined, gone, warned, landed])).toBe(true);
+    expect(offerShowing(warned, [undefined, warned])).toBe(true);
   });
 
-  it("is, for an offer made with its own words, only while the notice still says them", () => {
-    expect(offerShowing(warned, false, [warned, undefined])).toBe(true);
-    expect(offerShowing(warned, false, [undefined, warned])).toBe(true);
-    expect(offerShowing(queued, false, [warned, undefined])).toBe(false);
-    expect(offerShowing(queued, false, [warned, removed])).toBe(false);
+  it("is not, for any offer, once another line has taken its place", () => {
+    for (const line of others) {
+      expect(offerShowing(line, [removed])).toBe(false);
+      expect(offerShowing(line, [gone])).toBe(false);
+      expect(offerShowing(line, [warned])).toBe(false);
+      expect(offerShowing(line, [landed])).toBe(false);
+      expect(offerShowing(line, [removed, gone, warned, landed])).toBe(false);
+    }
+    // Nor beside another offer's line: rows to prune are not offered beside
+    // the storage warning, nor a file to delete beside the rows that are gone.
+    expect(offerShowing(warned, [gone])).toBe(false);
+    expect(offerShowing(gone, [removed])).toBe(false);
+    expect(offerShowing(removed, [gone, warned, landed])).toBe(false);
+  });
+
+  // A rescan writes its line in two steps, what it scanned and then how many
+  // rows point at a file that is gone. The offer goes with the whole line: one
+  // made with the first step alone would never be drawn.
+  it("is, for a line written in steps, only for an offer made with the whole of it", () => {
+    // A file found that already has a row counts as updated, so a rescan
+    // that adds nothing says every file it found was.
+    const scanned = "Scanned 40 files \u2014 0 added, 40 updated.";
+    const whole = `${scanned} 3 rows in the library point at a file that is gone.`;
+    expect(offerShowing(whole, [whole])).toBe(true);
+    expect(offerShowing(whole, [scanned])).toBe(false);
+  });
+
+  // A line that says nearly the same is another line: the offer is for what
+  // its own line named, and the count or the path beside it may have changed.
+  it("is not, beside a line that only resembles its own", () => {
+    expect(offerShowing("2 rows in D:\\Music point at a file that is gone.", [gone])).toBe(false);
+    expect(offerShowing(`${removed} `, [removed])).toBe(false);
+    expect(offerShowing(removed.toLowerCase(), [removed])).toBe(false);
   });
 
   it("is not, when no offer is held", () => {
-    expect(offerShowing(queued, false, [])).toBe(false);
-    expect(offerShowing(queued, false, [undefined, undefined])).toBe(false);
+    expect(offerShowing(queued, [])).toBe(false);
+    expect(offerShowing(queued, [undefined, undefined])).toBe(false);
+    expect(offerShowing(removed, [undefined, undefined, undefined, undefined])).toBe(false);
+  });
+});
+
+// A mark is on a row, and the library window is not the only one a row
+// leaves by: **remove** on Main's "moved or deleted?" strip and the video
+// window's take the row out themselves, and `library-changed` is all the
+// library window hears of it. While the marks were read only when a check
+// said so, and after the library window's own removals, a marked row removed
+// in Main went on being counted: "1 file failed the integrity check" with no
+// row to show, Show them left the list empty, and the next check closed on
+// "nothing has changed". App.svelte listens for each event listed here and
+// reads the marks, so the list is the rule and not a description of it.
+describe("when the library reads the marks again", () => {
+  it("is when a check marks or clears a file, or one is accepted", () => {
+    expect(MARKS_READ_ON).toContain("integrity:changed");
+  });
+
+  // Every removal says this and nothing else: `remove_from_library` from
+  // Main and the video window, `remove_tracks` and `prune_root` from the
+  // library. A download says it as it lands, marked short or not, and says
+  // no `integrity:changed`.
+  it("is when the library's rows change, from whichever window", () => {
+    expect(MARKS_READ_ON).toContain("library-changed");
   });
 });
