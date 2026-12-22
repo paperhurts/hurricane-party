@@ -154,14 +154,15 @@ fn integrity_failures(app: AppHandle) -> Result<Vec<integrity::Failed>, db::DbEr
 }
 
 /// Take a file as it is now and hash it again: what a person presses when
-/// they changed it themselves.
+/// they changed it themselves. The database is handed over whole, not
+/// locked here: `accept` holds it to find the file and to write, and lets it
+/// go for the read, which for a film is minutes (D205).
 #[tauri::command]
 async fn integrity_accept(app: AppHandle, id: i64) -> Result<(), String> {
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app2.state::<Db>();
-        let conn = state.0.lock().unwrap();
-        integrity::accept(&conn, id)
+        integrity::accept(&state, id)
     })
     .await
     .map_err(|e| e.to_string())?

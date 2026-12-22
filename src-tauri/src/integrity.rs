@@ -6,7 +6,7 @@
 //! so a file that has changed, gone short or stopped opening is found while
 //! there is still a connection to fix it with.
 //!
-//! Three results, kept apart:
+//! Four results, kept apart (D205 added the last and narrowed the third):
 //!
 //!   - **missing** — the file is not there. That is #78's path already (the
 //!     row stays, a rescan counts it, a person prunes it), so this marks
@@ -18,19 +18,35 @@
 //!     owner's call) or takes the row out.
 //!   - **unreadable** — `lofty` cannot open it, or it has fallen short of the
 //!     length the library recorded. No ffmpeg decode: that is a process per
-//!     file and minutes per film (D50).
+//!     file and minutes per film (D50). Said only of a container `lofty` has
+//!     a reader for, and never of bytes that are still the ones hashed.
+//!   - **not read** — the file is there and a read of it failed: a drive
+//!     pulled part way through, a share that dropped, another program holding
+//!     it. That says nothing about the file, so it marks nothing either, and
+//!     the next pass reads it again. The first three a pass fails to read,
+//!     in the order it takes them, are named instead, with the reason the
+//!     system gave, and the rest are counted: in the line Check files ends
+//!     on, and in a notice from the quiet pass. A file that fails every
+//!     read, a bad sector, is the damage this check is for, and with no mark
+//!     on its row that name is the only thing that tells a person which file
+//!     it is. Nothing is written for such a file, so the order among the
+//!     ones that keep failing does not change: while they do, the three a
+//!     pass names are the same three every time, and the others are found
+//!     only once those three are dealt with (removed, replaced, or readable
+//!     again). How the rest should be found is the owner's call, left open
+//!     in D205.
 //!
 //! The pass never touches a `.part` (D26): it reads only files that have a
 //! `media` row.
 
 use crate::db::{self, Db, DbError};
-use lofty::file::AudioFile;
+use lofty::file::{AudioFile, FileType};
 use lofty::probe::Probe;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -75,6 +91,8 @@ pub enum Outcome {
     Changed,
     /// `lofty` will not open it, or it has fallen short.
     Unreadable(String),
+    /// It is there, and a read of it failed. Nothing is known about the file.
+    NotRead(String),
 }
 
 /// The SHA-256 of a file, read a little at a time.
@@ -85,7 +103,11 @@ pub fn hash_file(path: &Path) -> std::io::Result<String> {
 /// The same, holding the read to `limit` bytes a second when there is one, so
 /// a long file cannot take the drive from whatever is playing.
 pub fn hash_file_at(path: &Path, limit: Option<u64>) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    hash_reader(std::fs::File::open(path)?, limit)
+}
+
+/// The SHA-256 of everything a reader gives, at that pace.
+fn hash_reader(mut file: impl Read, limit: Option<u64>) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK];
     let per_chunk = limit.map(|bytes| Duration::from_secs_f64(CHUNK as f64 / bytes as f64));
@@ -125,30 +147,150 @@ pub fn examine_at(
     duration_s: Option<f64>,
     limit: Option<u64>,
 ) -> Outcome {
+    examine_through(path, |p| std::fs::File::open(p), sha256, duration_s, limit)
+}
+
+/// The same, reading the file through `open`, which is `File::open` everywhere
+/// but in a test: a drive that fails a read cannot be had from a real file.
+fn examine_through<R: Read + Seek>(
+    path: &Path,
+    open: impl Fn(&Path) -> std::io::Result<R>,
+    sha256: Option<&str>,
+    duration_s: Option<f64>,
+    limit: Option<u64>,
+) -> Outcome {
     if !path.is_file() {
         return Outcome::Missing;
     }
-    let read = Probe::open(path).and_then(|p| p.read());
+    // Invariant (D205): a read that failed is not a verdict about the file.
+    // Every failed read below, the tag reader's or the hash's, comes out
+    // through this, and it never says changed or unreadable. It looks again
+    // instead: a file that went with its drive is missing, and one still
+    // there was not read. Neither is written down, so the next pass reads
+    // it again.
+    let not_read = |e: std::io::Error| {
+        if path.is_file() {
+            Outcome::NotRead(e.to_string())
+        } else {
+            Outcome::Missing
+        }
+    };
+    let hash = || open(path).and_then(|file| hash_reader(file, limit));
+
+    let Some(was) = sha256 else {
+        // Never fingerprinted, so there are no bytes to hold it to: the tag
+        // reader is asked first, and a file it refuses is not read through.
+        return match complaint(path, &open, duration_s) {
+            Err(e) => not_read(e),
+            Ok(Some(why)) => Outcome::Unreadable(why),
+            Ok(None) => match hash() {
+                Err(e) => not_read(e),
+                Ok(got) => Outcome::Passed { sha256: got },
+            },
+        };
+    };
+    match hash() {
+        Err(e) => not_read(e),
+        // Invariant (D205): a file whose bytes are the ones fingerprinted
+        // passes, whatever the tag reader makes of it. A fingerprint is only
+        // ever written for a file the reader opened and did not find short
+        // of the length recorded for it, or one it has no reader for, which
+        // is held to its bytes and nothing more, or one a person accepted;
+        // and what the reader makes of a file follows from its bytes. So
+        // these bytes were found good, or were never the reader's to judge,
+        // or were taken as they are, and asking again could only take an
+        // Accept back.
+        Ok(got) if got == was => Outcome::Passed { sha256: got },
+        // The bytes have changed. The reader says how, where it has
+        // something against them.
+        Ok(_) => match complaint(path, &open, duration_s) {
+            Err(e) => not_read(e),
+            Ok(Some(why)) => Outcome::Unreadable(why),
+            Ok(None) => Outcome::Changed,
+        },
+    }
+}
+
+/// A file being read, that keeps the first read the drive failed.
+///
+/// `lofty` gives one error for a file it can make no sense of and for a read
+/// that did not come back, and only the first is about the file. So its reads
+/// are watched where they are made: an error from the drive is kept here, and
+/// one `lofty` raises itself over the bytes it was given, the end of the file
+/// arriving early among them, is not. That is the thing itself, where the
+/// kind of error is only what usually goes with it.
+struct Watched<R> {
+    file: R,
+    failed: Option<std::io::Error>,
+}
+
+impl<R: Read> Read for Watched<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.file.read(buf);
+        if let Err(e) = &got {
+            // Interrupted is "ask again", and every reader does.
+            if e.kind() != ErrorKind::Interrupted && self.failed.is_none() {
+                self.failed = Some(std::io::Error::new(e.kind(), e.to_string()));
+            }
+        }
+        got
+    }
+}
+
+impl<R: Seek> Seek for Watched<R> {
+    /// Not watched. A seek the system refuses is nearly always `lofty`
+    /// following a damaged file's own numbers to somewhere that does not
+    /// exist, which is about the file; and a drive that has gone is caught
+    /// by the look `complaint` takes after a refusal.
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// What the tag reader has against a file: that it will not open, or that it
+/// has fallen short of `duration_s`. `None` when it has nothing against it,
+/// and `Err` when a read failed, which is nothing against the file either.
+fn complaint<R: Read + Seek>(
+    path: &Path,
+    open: impl Fn(&Path) -> std::io::Result<R>,
+    duration_s: Option<f64>,
+) -> std::io::Result<Option<String>> {
+    // Invariant (D205): a container `lofty` has no reader for is never judged
+    // by whether `lofty` opens it. `lofty` knows a file by its extension and
+    // refuses every .mkv, .webm, .mov, .avi, .wma, .oga and .alac there is,
+    // all of which a folder scan claims (D64). This is the question `lofty`
+    // asks itself before it reads, not a list kept here to drift from its
+    // own. Such a file is fingerprinted and held to its bytes, nothing more.
+    let Some(kind) = FileType::from_path(path) else {
+        return Ok(None);
+    };
+    let mut file = Watched {
+        file: open(path)?,
+        failed: None,
+    };
+    let read = Probe::with_file_type(BufReader::new(&mut file), kind).read();
+    if let Some(e) = file.failed {
+        return Err(e);
+    }
     let Ok(tagged) = read else {
-        return Outcome::Unreadable("it will not open any more".into());
+        // Refused over bytes that every read gave up. If the drive went in
+        // the moment since, the file went with it, and that is not a refusal.
+        if !path.is_file() {
+            return Err(ErrorKind::NotFound.into());
+        }
+        return Ok(Some("it will not open any more".into()));
     };
     let now = tagged.properties().duration().as_secs_f64();
     if let Some(was) = duration_s.filter(|d| *d > 1.0) {
         if now > 0.0 && now < was * SHORT_ENOUGH {
-            return Outcome::Unreadable(format!(
+            return Ok(Some(format!(
                 "it is {} long now, where it was {}",
                 clock(now),
                 clock(was)
-            ));
+            )));
         }
     }
-    match hash_file_at(path, limit) {
-        Err(e) => Outcome::Unreadable(format!("it could not be read: {e}")),
-        Ok(got) => match sha256 {
-            Some(was) if was != got => Outcome::Changed,
-            _ => Outcome::Passed { sha256: got },
-        },
-    }
+    Ok(None)
 }
 
 /// A row to look at.
@@ -271,10 +413,17 @@ impl Pass {
 /// read, and nothing when it was not there to read. A missing file is never
 /// written down (#78), so it keeps its place at the head of the order, and
 /// charging it the size the library has for it spent the whole of every
-/// launch's budget on a film that had been moved away.
+/// launch's budget on a film that had been moved away. A file a read failed
+/// on is not written down either (D205), so it is charged nothing for the
+/// same reason: charged, a film that fails late would end every launch's
+/// pass where it stands, with nothing behind it ever looked at.
+///
+/// What that costs, and D205 says so: the bytes before the failure were read
+/// and are not counted, so while such a file stands the quiet pass reads it
+/// up to the failure at every launch, over and above its budget.
 fn bytes_read(outcome: &Outcome, size: i64) -> u64 {
     match outcome {
-        Outcome::Missing => 0,
+        Outcome::Missing | Outcome::NotRead(_) => 0,
         _ => size.max(0) as u64,
     }
 }
@@ -288,8 +437,9 @@ fn record(conn: &Connection, id: i64, outcome: &Outcome) -> Result<(), DbError> 
              WHERE id = ?1",
             params![id, sha256, db::now()],
         )?,
-        // Missing is #78's, not this pass's: the row is left exactly as it is.
-        Outcome::Missing => 0,
+        // Missing is #78's, not this pass's, and a read that failed says
+        // nothing about the file (D205): the row is left exactly as it is.
+        Outcome::Missing | Outcome::NotRead(_) => 0,
         Outcome::Changed => conn.execute(
             "UPDATE media SET integrity = 'changed', integrity_note = ?2, verified_at = ?3 WHERE id = ?1",
             params![
@@ -306,6 +456,26 @@ fn record(conn: &Connection, id: i64, outcome: &Outcome) -> Result<(), DbError> 
     Ok(())
 }
 
+/// How many of the files a pass could not read its report names. The library
+/// shows them in one notice, each with its path and the system's reason, so
+/// the first three in the pass's order are named and the rest are counted.
+///
+/// Which three is not chance. Nothing is written for a read that failed, so
+/// those rows keep their places while every row that passed moves behind
+/// them: for as long as the same files keep failing, the three a pass names
+/// are the same three every time, and a fourth is named only once one of
+/// those is dealt with. How the rest should be found is the owner's call,
+/// left open in D205.
+const UNREAD_NAMED: usize = 3;
+
+/// A file a pass could not read, for the line that names it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Unread {
+    pub path: String,
+    /// What the system said when the read failed.
+    pub why: String,
+}
+
 /// What a pass did.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Report {
@@ -313,8 +483,53 @@ pub struct Report {
     pub passed: usize,
     pub failed: usize,
     pub missing: usize,
+    /// There, and a read of them failed: not checked, and not marked.
+    pub unread: usize,
+    /// The first of those in the pass's order, by name, `UNREAD_NAMED` at
+    /// most. Nothing is written on a row for a read that failed, so this is
+    /// the one place a person can learn which file it was (D205): the
+    /// library shows them when a check ends, and in a notice from the quiet
+    /// pass. A file past those is counted in `unread` and named nowhere.
+    pub unread_files: Vec<Unread>,
     /// True when it stopped on its budget with rows still to look at.
     pub more: bool,
+}
+
+impl Report {
+    /// Count one look at the file at `path`, and say whether it found a
+    /// failure to show.
+    ///
+    /// Invariant (D205): a file a read failed on is counted on its own. It is
+    /// not a pass, so the line Check files ends on cannot say everything is
+    /// as it was over it, and it is not a failure, so no row is marked for a
+    /// drive that was pulled.
+    ///
+    /// Invariant (D205): and the first `UNREAD_NAMED` of them are named
+    /// here, where they are counted. A file that fails every read is never
+    /// marked, the release build has no console and writes no log, so a
+    /// count alone would leave a person knowing that a file is going bad and
+    /// not which. A count alone is what a file past those gets.
+    fn count(&mut self, path: &Path, outcome: &Outcome) -> bool {
+        self.looked += 1;
+        match outcome {
+            Outcome::Passed { .. } => self.passed += 1,
+            Outcome::Missing => self.missing += 1,
+            Outcome::NotRead(why) => {
+                self.unread += 1;
+                if self.unread_files.len() < UNREAD_NAMED {
+                    self.unread_files.push(Unread {
+                        path: path.to_string_lossy().into_owned(),
+                        why: why.clone(),
+                    });
+                }
+            }
+            Outcome::Changed | Outcome::Unreadable(_) => {
+                self.failed += 1;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// How a pass is run.
@@ -324,6 +539,36 @@ pub enum Pace {
     Quiet,
     /// Everything, now, because a person asked (the day before a storm).
     Now,
+}
+
+/// A moment at which the quiet pass may send the library its report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Moment {
+    /// It has just counted a file it could not read.
+    Found,
+    /// It has returned.
+    Returned,
+}
+
+/// Whether the quiet pass sends its report at `moment` (`integrity:quiet`).
+///
+/// Each report sent replaces the library's notice line, and a pass that sent
+/// one for every file it could not read rewrote that line about four times
+/// a second for as long as a folder of them lasted, over whatever a person
+/// had just been told there. So it is sent only when it has something new
+/// to say.
+///
+/// As a file is found, while the names can still change: that is up to the
+/// last name the report keeps, and it is said then because the pass ends
+/// minutes later and the app may be shut by then. After that only the count
+/// moves, so that is sent once, when the pass returns, and only if it
+/// counted more than it named. That is `UNREAD_NAMED` reports and one more a
+/// launch at most, however many reads fail.
+fn quiet_says(report: &Report, moment: Moment) -> bool {
+    match moment {
+        Moment::Found => (1..=UNREAD_NAMED).contains(&report.unread),
+        Moment::Returned => report.unread > report.unread_files.len(),
+    }
 }
 
 /// Read the library back, each row once. Returns what it found.
@@ -374,21 +619,23 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
             .await
             .unwrap_or(Outcome::Unreadable("the check itself failed".into()));
             read += bytes_read(&outcome, row.size);
-            report.looked += 1;
-            let failed = match &outcome {
-                Outcome::Passed { .. } => {
-                    report.passed += 1;
-                    false
+            let failed = report.count(&row.path, &outcome);
+            if let Outcome::NotRead(why) = &outcome {
+                // For whoever is running a debug build beside a console.
+                eprintln!("integrity: row {} was not read: {why}", row.id);
+                // A person is told by the report, which names the first of
+                // these and counts the rest. A check they asked for shows it
+                // when it ends. The quiet pass marks what it finds and says
+                // nothing else, and this file has no mark (D205), so while
+                // the report still has a name to add it is said now and not
+                // when the pass ends: that is minutes away, the app may be
+                // shut by then, and a file that fails every read keeps its
+                // place near the head of the order, so it is reached early.
+                // Past the last name it is said once more, by `spawn`.
+                if pace == Pace::Quiet && quiet_says(&report, Moment::Found) {
+                    let _ = app.emit("integrity:quiet", report.clone());
                 }
-                Outcome::Missing => {
-                    report.missing += 1;
-                    false
-                }
-                _ => {
-                    report.failed += 1;
-                    true
-                }
-            };
+            }
             {
                 let state = app.state::<Db>();
                 let conn = state.0.lock().unwrap();
@@ -426,16 +673,23 @@ fn busy(app: &AppHandle) -> bool {
 }
 
 /// The quiet pass: after launch, never at it (D95), and it stops for the day
-/// when its budget is spent.
+/// when its budget is spent. It marks what it finds and otherwise says
+/// nothing, but for the files it could not read: `sweep` sends the library
+/// its report as each of the first few is found, and it is sent once more
+/// from here when the pass counted more of them than it named.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(START_DELAY).await;
         let report = sweep(&app, Pace::Quiet).await;
+        if quiet_says(&report, Moment::Returned) {
+            let _ = app.emit("integrity:quiet", report.clone());
+        }
         if report.looked > 0 {
             eprintln!(
-                "integrity: looked at {} file(s), {} failed{}",
+                "integrity: looked at {} file(s), {} failed, {} not read{}",
                 report.looked,
                 report.failed,
+                report.unread,
                 if report.more {
                     ", more next launch"
                 } else {
@@ -498,32 +752,76 @@ pub fn failures(conn: &Connection) -> Result<Vec<Failed>, DbError> {
 }
 
 /// Take a file as it is now: hash it again and clear the mark. What a person
-/// presses when they retagged it themselves (the owner's call).
-pub fn accept(conn: &Connection, id: i64) -> Result<(), DbError> {
-    let path: Option<String> = conn
+/// presses when they retagged it themselves (the owner's call), and what
+/// settles a file marked unreadable, since bytes that match their fingerprint
+/// pass from then on (D205).
+///
+/// A file that is not there, or that a read fails on, is not taken: the row
+/// is left as it was and the reason comes back, where this used to write
+/// "unreadable" over whatever the mark said and report that it had worked.
+pub fn accept(db: &Db, id: i64) -> Result<(), DbError> {
+    accept_with(db, id, hash_file)
+}
+
+/// The file a row names, when there is such a row.
+fn file_of(conn: &Connection, id: i64) -> Result<Option<PathBuf>, DbError> {
+    Ok(conn
         .query_row(
-            "SELECT r.path || '/' || m.relpath FROM media m
+            "SELECT r.path, m.relpath FROM media m
              JOIN library_roots r ON r.id = m.root_id WHERE m.id = ?1",
             [id],
-            |r| r.get(0),
+            |r| Ok(Path::new(&r.get::<_, String>(0)?).join(r.get::<_, String>(1)?)),
         )
-        .ok();
-    let Some(path) = path else {
+        .optional()?)
+}
+
+/// `accept`, reading the file with `hash`, which is `hash_file` everywhere
+/// but in a test that wants to stand where the read happens.
+fn accept_with(
+    db: &Db,
+    id: i64,
+    hash: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> Result<(), DbError> {
+    // Invariant (D205): the database is never held while a file is read.
+    // There is one connection behind one lock, a film is minutes to hash,
+    // and every window waits on that lock. So it is taken to find the file,
+    // let go for the read, and taken again to write, as the pass does.
+    let found = {
+        let conn = db.0.lock().unwrap();
+        file_of(&conn, id)?
+    };
+    let Some(path) = found else {
         return Ok(());
     };
-    match hash_file(Path::new(&path)) {
-        Ok(sha) => record(conn, id, &Outcome::Passed { sha256: sha }),
-        Err(e) => record(
-            conn,
-            id,
-            &Outcome::Unreadable(format!("it could not be read: {e}")),
-        ),
+    let sha = hash(&path).map_err(|e| {
+        DbError::Io(if path.is_file() {
+            format!(
+                "{} could not be read, so it is left as it was: {e}",
+                path.display()
+            )
+        } else {
+            format!("{} is not there to take", path.display())
+        })
+    })?;
+    let conn = db.0.lock().unwrap();
+    // The library carried on while the file was read. What was read is
+    // written only on a row that still names that file: a row that went is
+    // nothing to write on, and an id handed out again is another file's.
+    match file_of(&conn, id)? {
+        Some(now) if now == path => record(&conn, id, &Outcome::Passed { sha256: sha }),
+        Some(_) => Err(DbError::Io(format!(
+            "{} was moved in the library while it was read, so nothing was taken",
+            path.display()
+        ))),
+        None => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::Mutex;
 
     /// A real, tiny sound file: PCM, mono, 8 kHz, so `lofty` opens it and
     /// reads a length from it, which is what half the check is about.
@@ -787,6 +1085,10 @@ mod tests {
     fn a_missing_file_costs_the_quiet_pass_nothing() {
         let film = 17 * 1024 * 1024 * 1024;
         assert_eq!(bytes_read(&Outcome::Missing, film), 0);
+        // Nor is one a read failed on written down (D205), so a film held
+        // open by another program at every launch would do the same.
+        let not_read = Outcome::NotRead("the device is not ready".into());
+        assert_eq!(bytes_read(&not_read, film), 0);
         for read in [
             Outcome::Passed {
                 sha256: "aa".into(),
@@ -853,24 +1155,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `accept`, for a test that is about something else. It stands where the
+    /// file is read and asks for the database with `try_lock`, so if Accept
+    /// ever kept the database for the read again the test fails there. Called
+    /// through `accept` itself it would reach the second lock with the first
+    /// still held and wait on it for ever, and the run would hang where it
+    /// should fail.
+    fn take(db: &Db, id: i64) -> Result<(), DbError> {
+        accept_with(db, id, |path| {
+            assert!(
+                db.0.try_lock().is_ok(),
+                "the database is held while the file is read"
+            );
+            hash_file(path)
+        })
+    }
+
     /// What each result writes: a pass moves the row on, a failure is kept on
     /// it with its reason, and accepting takes the file as it now is.
     #[test]
     fn a_failure_stays_on_the_row_until_it_is_accepted() {
         let dir = scratch("record");
-        let conn = library(&dir);
+        let db = Db(Mutex::new(library(&dir)));
         let f = dir.join("song.mp3");
         std::fs::write(&f, b"bytes").unwrap();
-        row(&conn, 1, 1, "song.mp3", Some("nottherightone"), Some(1));
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "song.mp3", Some("nottherightone"), Some(1));
 
-        record(&conn, 1, &Outcome::Changed).unwrap();
-        let failed = failures(&conn).unwrap();
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].state, "changed");
-        assert!(failed[0].note.as_deref().unwrap().contains("retag"));
-        assert!(failed[0].path.ends_with("song.mp3"));
+            record(&conn, 1, &Outcome::Changed).unwrap();
+            let failed = failures(&conn).unwrap();
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].state, "changed");
+            assert!(failed[0].note.as_deref().unwrap().contains("retag"));
+            assert!(failed[0].path.ends_with("song.mp3"));
+        }
 
-        accept(&conn, 1).unwrap();
+        take(&db, 1).unwrap();
+        let conn = db.0.lock().unwrap();
         assert!(failures(&conn).unwrap().is_empty());
         let (sha, integrity): (Option<String>, Option<String>) = conn
             .query_row(
@@ -881,6 +1203,690 @@ mod tests {
             .unwrap();
         assert_eq!(sha.as_deref(), Some(hash_file(&f).unwrap().as_str()));
         assert_eq!(integrity, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Everything a check writes on a row, for every row: to see that
+    /// nothing was written.
+    type Written = (
+        i64,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    fn written(conn: &Connection) -> Vec<Written> {
+        let mut st = conn
+            .prepare(
+                "SELECT id, sha256, verified_at, integrity, integrity_note FROM media ORDER BY id",
+            )
+            .unwrap();
+        st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    /// One pass over the library the way `sweep` makes it, without the app:
+    /// each row looked at as it is handed out, its file read through `open`,
+    /// and what it came to counted and written down. Returns the report.
+    ///
+    /// Bounded the way `walk` is. A pass that takes more lots than the
+    /// library has, or hands out more rows than it holds, is the fault of a
+    /// pass that never ends, and a test that waited on one would hang the run
+    /// where it should fail it.
+    fn pass_through<R: Read + Seek>(db: &Db, open: impl Fn(&Path) -> std::io::Result<R>) -> Report {
+        let held: i64 =
+            db.0.lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0))
+                .unwrap();
+        let mut pass = Pass::begin(&db.0.lock().unwrap()).unwrap();
+        let mut report = Report::default();
+        let mut lots = 0;
+        loop {
+            let rows = {
+                let conn = db.0.lock().unwrap();
+                pass.next(&conn, BATCH).unwrap()
+            };
+            let Some(rows) = rows else { break };
+            lots += 1;
+            assert!(
+                lots <= held / BATCH as i64 + 1,
+                "lot {lots} of a library of {held} rows: the pass would never end"
+            );
+            for row in rows {
+                let outcome = examine_through(
+                    &row.path,
+                    &open,
+                    row.sha256.as_deref(),
+                    row.duration_s,
+                    None,
+                );
+                report.count(&row.path, &outcome);
+                assert!(
+                    report.looked as i64 <= held,
+                    "the pass handed out row {} again: it would never end",
+                    row.id
+                );
+                record(&db.0.lock().unwrap(), row.id, &outcome).unwrap();
+            }
+        }
+        report
+    }
+
+    /// A pass over the real files. Returns what is marked afterwards, as
+    /// (id, reason).
+    fn check(db: &Db) -> Vec<(i64, String)> {
+        pass_through(db, |path| std::fs::File::open(path));
+        let conn = db.0.lock().unwrap();
+        failures(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.id, f.note.unwrap_or_default()))
+            .collect()
+    }
+
+    /// `lofty` knows a file by its extension, and has no reader for seven of
+    /// the containers a folder scan claims (D64). Every such file was marked
+    /// "it will not open any more" by the first pass to reach it, intact and
+    /// playing. It is fingerprinted and held to its bytes, which is all this
+    /// check can say of it (D205).
+    #[test]
+    fn a_container_the_tag_reader_cannot_read_is_fingerprinted_not_judged_by_it() {
+        let dir = scratch("containers");
+        for ext in ["mkv", "webm", "mov", "avi", "wma", "oga", "alac", "MKV"] {
+            let f = dir.join(format!("film.{ext}"));
+            std::fs::write(&f, b"a film, as far as anything here can tell").unwrap();
+            assert!(
+                Probe::open(&f).and_then(|p| p.read()).is_err(),
+                "{ext}: lofty refuses it, which is why it used to be marked"
+            );
+            let sha = hash_file(&f).unwrap();
+            let passed = Outcome::Passed {
+                sha256: sha.clone(),
+            };
+            // The first pass to reach it: this is its fingerprint, with a
+            // length on its row or without one.
+            assert_eq!(examine(&f, None, None), passed, "{ext}");
+            assert_eq!(examine(&f, None, Some(5400.0)), passed, "{ext}");
+            // Every pass after: it is what it was until its bytes change.
+            assert_eq!(examine(&f, Some(&sha), Some(5400.0)), passed, "{ext}");
+            std::fs::write(&f, b"not the film it was").unwrap();
+            assert_eq!(
+                examine(&f, Some(&sha), Some(5400.0)),
+                Outcome::Changed,
+                "{ext}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Accept cleared the mark and nothing else, so the next pass found the
+    /// same short download, or the same file `lofty` refuses, and marked it
+    /// again: it held only for a file that had changed. Bytes that are still
+    /// the ones fingerprinted pass (D205), so what a person took stays taken,
+    /// and it is those bytes that were taken, not the file for ever.
+    #[test]
+    fn an_accepted_file_stays_accepted_until_its_bytes_change() {
+        let dir = scratch("accepted");
+        let db = Db(Mutex::new(library(&dir)));
+        // A download that came down at a minute where the site said three,
+        // and a file the tag reader will not open.
+        std::fs::write(dir.join("cut.wav"), wav(60.0, 3)).unwrap();
+        std::fs::write(dir.join("odd.mp3"), b"this is not an mp3").unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "cut.wav", None, None);
+            row(&conn, 2, 1, "odd.mp3", None, None);
+            conn.execute("UPDATE media SET duration_s = 180 WHERE id = 1", [])
+                .unwrap();
+        }
+        let short = (1, "it is 1:00 long now, where it was 3:00".to_string());
+        let shut = (2, "it will not open any more".to_string());
+        assert_eq!(check(&db), [short.clone(), shut.clone()]);
+        // A marked row is left alone, so another pass changes nothing.
+        assert_eq!(check(&db), [short, shut.clone()]);
+
+        take(&db, 1).unwrap();
+        take(&db, 2).unwrap();
+        // The pass after the press, and the one after that.
+        assert_eq!(check(&db), []);
+        assert_eq!(check(&db), []);
+
+        // Shorter again, and still not an MP3: neither is what was taken.
+        std::fs::write(dir.join("cut.wav"), wav(50.0, 4)).unwrap();
+        std::fs::write(dir.join("odd.mp3"), b"nor is this one").unwrap();
+        assert_eq!(
+            check(&db),
+            [
+                (1, "it is 0:50 long now, where it was 3:00".to_string()),
+                shut
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file on a drive that stops answering: it gives up `left` bytes and
+    /// then every read of it fails, as a read does when a stick is pulled or
+    /// a share drops.
+    struct Pulled {
+        file: std::fs::File,
+        left: usize,
+    }
+
+    impl Pulled {
+        /// How `examine_through` is handed a file that fails after `left`.
+        fn after(left: usize) -> impl Fn(&Path) -> std::io::Result<Pulled> {
+            move |path| {
+                Ok(Pulled {
+                    file: std::fs::File::open(path)?,
+                    left,
+                })
+            }
+        }
+    }
+
+    impl Read for Pulled {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Err(std::io::Error::other("the device is not ready"));
+            }
+            let most = buf.len().min(self.left);
+            let got = self.file.read(&mut buf[..most])?;
+            self.left -= got;
+            Ok(got)
+        }
+    }
+
+    impl Seek for Pulled {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    /// A drive pulled part way through a film, or a file another program is
+    /// holding, was written down as "unreadable", and a marked row is skipped
+    /// by every pass after, so it stayed for good on a healthy file. A read
+    /// that failed is no verdict (D205): wherever it fails, the file is not
+    /// read, and when it has gone with its drive it is missing.
+    #[test]
+    fn a_read_that_failed_is_not_a_verdict_about_the_file() {
+        let dir = scratch("pulled");
+        let f = dir.join("film.wav");
+        std::fs::write(&f, wav(30.0, 7)).unwrap();
+        let sha = hash_file(&f).unwrap();
+        let not_read = |outcome: Outcome, at: &str| match outcome {
+            Outcome::NotRead(why) => assert!(why.contains("not ready"), "{at}: {why}"),
+            other => panic!("{at}: {other:?}"),
+        };
+
+        // Never fingerprinted, and the tag reader's first read fails.
+        not_read(
+            examine_through(&f, Pulled::after(0), None, Some(30.0), None),
+            "the tag reader's read",
+        );
+        // The tag reader gets all it asks for, and the hash after it does
+        // not: the file is opened once for each.
+        let opens = Cell::new(0);
+        let second = |path: &Path| {
+            opens.set(opens.get() + 1);
+            Pulled::after(if opens.get() == 1 {
+                usize::MAX
+            } else {
+                100_000
+            })(path)
+        };
+        not_read(
+            examine_through(&f, second, None, Some(30.0), None),
+            "the first hash",
+        );
+        assert_eq!(opens.get(), 2, "it had got as far as the hash");
+        // Fingerprinted, and pulled part way through the hash.
+        not_read(
+            examine_through(&f, Pulled::after(100_000), Some(&sha), Some(30.0), None),
+            "a later hash",
+        );
+        // Fingerprinted and since changed: the hash comes back whole and
+        // different, and the read that fails is the tag reader's after it.
+        opens.set(0);
+        let second = |path: &Path| {
+            opens.set(opens.get() + 1);
+            Pulled::after(if opens.get() == 1 { usize::MAX } else { 0 })(path)
+        };
+        not_read(
+            examine_through(&f, second, Some("nottheseones"), Some(30.0), None),
+            "the tag reader's read, after the hash",
+        );
+        assert_eq!(opens.get(), 2, "it had got as far as the tag reader");
+        // It will not even open: another program has it.
+        let held = |_: &Path| Err::<Pulled, _>(std::io::Error::other("the device is not ready"));
+        not_read(examine_through(&f, held, None, None, None), "the open");
+        not_read(
+            examine_through(&f, held, Some(&sha), None, None),
+            "the open",
+        );
+
+        // Nothing was wrong with the file: read whole, it is what it was.
+        assert_eq!(
+            examine(&f, Some(&sha), Some(30.0)),
+            Outcome::Passed {
+                sha256: sha.clone()
+            }
+        );
+
+        // The drive went, and the file with it: that is a missing file.
+        let gone = |path: &Path| {
+            std::fs::remove_file(path).unwrap();
+            Err::<Pulled, _>(std::io::Error::other("the device is not ready"))
+        };
+        assert_eq!(
+            examine_through(&f, gone, Some(&sha), None, None),
+            Outcome::Missing
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file on a drive that goes between two reads: every read it is asked
+    /// for comes back, and the first seek after takes the file with it.
+    struct Unplugged {
+        file: std::fs::File,
+        path: PathBuf,
+    }
+
+    impl Read for Unplugged {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.file.read(buf)
+        }
+    }
+
+    impl Seek for Unplugged {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            let _ = std::fs::remove_file(&self.path);
+            Err(std::io::Error::other("the device is not ready"))
+        }
+    }
+
+    /// No read failed, so nothing was kept by the watch on them, and `lofty`
+    /// reports a refused seek the way it reports a file it can make no sense
+    /// of. The look taken after a refusal is what tells the two apart: the
+    /// file went with its drive, and that is a missing file.
+    #[test]
+    fn a_drive_that_went_at_a_seek_is_a_missing_file_not_an_unreadable_one() {
+        let dir = scratch("unplugged");
+        let f = dir.join("film.wav");
+        std::fs::write(&f, wav(30.0, 7)).unwrap();
+        let unplugged = |path: &Path| {
+            Ok(Unplugged {
+                file: std::fs::File::open(path)?,
+                path: path.to_path_buf(),
+            })
+        };
+        assert_eq!(
+            examine_through(&f, unplugged, None, Some(30.0), None),
+            Outcome::Missing
+        );
+        assert!(!f.exists(), "the tag reader did seek, and the file went");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other side of the same line: a file `lofty` refuses over bytes it
+    /// was given is unreadable, and that includes one whose end comes before
+    /// its own header says it should. No read failed; the file is short.
+    #[test]
+    fn a_file_the_tag_reader_refuses_with_every_read_answered_is_still_unreadable() {
+        let dir = scratch("refused");
+        let f = dir.join("cut-off.wav");
+        std::fs::write(&f, &wav(30.0, 7)[..20]).unwrap();
+        // Through a drive that never fails a read, however far it goes.
+        match examine_through(&f, Pulled::after(usize::MAX), None, None, None) {
+            Outcome::Unreadable(why) => assert_eq!(why, "it will not open any more"),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is written for a file that was not read: nothing, so it keeps
+    /// its place and the next pass takes it again; and it is counted on its
+    /// own, as neither a pass nor a failure.
+    #[test]
+    fn a_file_that_was_not_read_is_left_as_it_was_and_counted_apart() {
+        let dir = scratch("not-read");
+        let conn = library(&dir);
+        row(&conn, 1, 1, "film.wav", Some("aa"), Some(7));
+        row(&conn, 2, 1, "never.wav", None, None);
+        let before = written(&conn);
+        let not_read = Outcome::NotRead("the device is not ready".into());
+        record(&conn, 1, &not_read).unwrap();
+        record(&conn, 2, &not_read).unwrap();
+        assert_eq!(written(&conn), before);
+        assert!(failures(&conn).unwrap().is_empty());
+        let next: Vec<i64> = Pass::begin(&conn).unwrap().rest.collect();
+        assert_eq!(next, [2, 1], "both are taken again, in the order they had");
+
+        let film = dir.join("film.wav");
+        let named = vec![Unread {
+            path: film.to_string_lossy().into_owned(),
+            why: "the device is not ready".into(),
+        }];
+        let mut report = Report::default();
+        assert!(
+            !report.count(&film, &not_read),
+            "there is nothing to show on a row"
+        );
+        assert_eq!(
+            report,
+            Report {
+                looked: 1,
+                unread: 1,
+                unread_files: named.clone(),
+                ..Report::default()
+            }
+        );
+        // One of each of the others, to see none of them lands in its place,
+        // or is named as a file that was not read.
+        let other = dir.join("other.wav");
+        assert!(!report.count(
+            &other,
+            &Outcome::Passed {
+                sha256: "aa".into()
+            }
+        ));
+        assert!(!report.count(&other, &Outcome::Missing));
+        assert!(report.count(&other, &Outcome::Changed));
+        assert!(report.count(
+            &other,
+            &Outcome::Unreadable("it will not open any more".into())
+        ));
+        assert_eq!(
+            report,
+            Report {
+                looked: 5,
+                passed: 1,
+                failed: 2,
+                missing: 1,
+                unread: 1,
+                unread_files: named,
+                more: false
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that fails every read, a bad sector under it, is never marked
+    /// (D205), and the release build has no console and no log. So the report
+    /// carries which files were not read and why, for the line that ends a
+    /// check and for the quiet pass: a count alone would tell a person that a
+    /// file is going bad and not which. The first few are named and the rest
+    /// counted, since the library shows them in one notice.
+    #[test]
+    fn a_file_that_was_not_read_is_named_in_the_report() {
+        let dir = scratch("named");
+        let mut report = Report::default();
+        let crc = "Data error (cyclic redundancy check). (os error 23)";
+        for n in 1..=UNREAD_NAMED + 2 {
+            report.count(
+                &dir.join(format!("film {n}.mp4")),
+                &Outcome::NotRead(crc.into()),
+            );
+        }
+        assert_eq!(report.unread, UNREAD_NAMED + 2, "every one is counted");
+        let names: Vec<&str> = report
+            .unread_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        let first: Vec<String> = (1..=UNREAD_NAMED)
+            .map(|n| {
+                dir.join(format!("film {n}.mp4"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, first, "the first of them are named, in order");
+        assert!(report.unread_files.iter().all(|f| f.why == crc));
+
+        // As the library is sent it: `doneLine` and `quietLine` in
+        // src/lib/integrity.ts read these names.
+        let sent = serde_json::to_value(&report).unwrap();
+        assert_eq!(sent["unread"], UNREAD_NAMED + 2);
+        assert_eq!(sent["unread_files"][0]["path"], first[0].as_str());
+        assert_eq!(sent["unread_files"][0]["why"], crc);
+        assert_eq!(sent["unread_files"].as_array().unwrap().len(), UNREAD_NAMED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the quiet pass sends the library over a pass that could not read
+    /// `unread` files, with one it could read after each: every report it
+    /// sends, in order. `quiet_says` is asked where `sweep` asks it, after a
+    /// file that was not read is counted, and where `spawn` asks it, when
+    /// the pass has returned.
+    fn quiet_reports(unread: usize) -> Vec<Report> {
+        let mut report = Report::default();
+        let mut sent = Vec::new();
+        for n in 1..=unread {
+            let film = PathBuf::from(format!("film {n}.mp4"));
+            report.count(&film, &Outcome::NotRead("the device is not ready".into()));
+            if quiet_says(&report, Moment::Found) {
+                sent.push(report.clone());
+            }
+            let song = PathBuf::from(format!("song {n}.mp3"));
+            report.count(
+                &song,
+                &Outcome::Passed {
+                    sha256: "aa".into(),
+                },
+            );
+        }
+        if quiet_says(&report, Moment::Returned) {
+            sent.push(report.clone());
+        }
+        sent
+    }
+
+    /// The quiet pass sent its whole report for every file it could not
+    /// read, a quarter second apart, and each one replaces the library's
+    /// notice line: a folder of 2,000 that refuse a read held that line for
+    /// more than eight minutes of every launch. It says so while there is a
+    /// name to add, and once more when it returns if there were more than
+    /// it named.
+    #[test]
+    fn the_quiet_pass_says_what_it_could_not_read_a_few_times_not_once_a_file() {
+        // Nothing unread, nothing said: not as it goes, and not at the end.
+        assert!(quiet_reports(0).is_empty());
+        assert!(!quiet_says(&Report::default(), Moment::Found));
+        assert!(!quiet_says(&Report::default(), Moment::Returned));
+
+        // Up to the last name the report keeps, each is said as it is found,
+        // and the end has nothing to add.
+        for unread in 1..=UNREAD_NAMED {
+            let sent = quiet_reports(unread);
+            let names: Vec<usize> = sent.iter().map(|r| r.unread_files.len()).collect();
+            assert_eq!(names, (1..=unread).collect::<Vec<_>>(), "{unread} unread");
+            assert_eq!(sent.last().unwrap().unread, unread);
+        }
+
+        // Past it only the count moves, and that is said once, at the end,
+        // however many there were.
+        for unread in [UNREAD_NAMED + 1, UNREAD_NAMED + 2, 2_000] {
+            let sent = quiet_reports(unread);
+            assert_eq!(sent.len(), UNREAD_NAMED + 1, "{unread} unread");
+            let counts: Vec<usize> = sent.iter().map(|r| r.unread).collect();
+            let mut said: Vec<usize> = (1..=UNREAD_NAMED).collect();
+            said.push(unread);
+            assert_eq!(counts, said, "the last one counts them all");
+            assert_eq!(sent.last().unwrap().unread_files.len(), UNREAD_NAMED);
+        }
+    }
+
+    /// The whole road, with a real file: a pass over a library where another
+    /// program holds one file. The row is left as it was, the other file is
+    /// checked, and what comes out names the held file with what the system
+    /// said about it.
+    #[test]
+    fn a_pass_names_the_file_it_could_not_read_and_checks_the_rest() {
+        let dir = scratch("pass-names");
+        let db = Db(Mutex::new(library(&dir)));
+        std::fs::write(dir.join("held.wav"), wav(2.0, 1)).unwrap();
+        std::fs::write(dir.join("free.wav"), wav(2.0, 2)).unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "held.wav", None, None);
+            row(&conn, 2, 1, "free.wav", None, None);
+        }
+        let before = written(&db.0.lock().unwrap());
+        let held = dir.join("held.wav");
+        let in_use = "it is being used by another process";
+        let report = pass_through(&db, |path| {
+            if path == held {
+                Err(std::io::Error::other(in_use))
+            } else {
+                std::fs::File::open(path)
+            }
+        });
+        assert_eq!(
+            (report.looked, report.passed, report.unread, report.failed),
+            (2, 1, 1, 0)
+        );
+        assert_eq!(
+            report.unread_files,
+            [Unread {
+                path: held.to_string_lossy().into_owned(),
+                why: in_use.into()
+            }]
+        );
+        {
+            let conn = db.0.lock().unwrap();
+            assert_eq!(written(&conn)[0], before[0], "the held row is untouched");
+            assert!(failures(&conn).unwrap().is_empty(), "and nothing is marked");
+        }
+
+        // Let go, the next pass reads it and has nothing to name.
+        let report = pass_through(&db, |path| std::fs::File::open(path));
+        assert_eq!((report.passed, report.unread), (2, 0));
+        assert!(report.unread_files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Accept read the whole file with the database locked, and there is one
+    /// lock: every window waited on it for the length of a film. It is let go
+    /// for the read (D205). `try_lock`, never `lock`: with the database held
+    /// this has to fail where it stands, not wait for ever.
+    #[test]
+    fn accept_lets_the_database_go_while_it_reads_the_file() {
+        let dir = scratch("accept-lock");
+        let db = Db(Mutex::new(library(&dir)));
+        let f = dir.join("film.mp3");
+        std::fs::write(&f, b"a film's worth of bytes").unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "film.mp3", Some("nottherightone"), Some(1));
+            record(&conn, 1, &Outcome::Changed).unwrap();
+        }
+
+        let read = Cell::new(false);
+        accept_with(&db, 1, |path| {
+            assert!(
+                db.0.try_lock().is_ok(),
+                "the database is held while the file is read"
+            );
+            read.set(true);
+            hash_file(path)
+        })
+        .unwrap();
+        assert!(read.get(), "and the file was read");
+
+        let conn = db.0.lock().unwrap();
+        assert_eq!(
+            written(&conn)[0].1.as_deref(),
+            Some(hash_file(&f).unwrap().as_str())
+        );
+        assert!(failures(&conn).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Accept on a file it could not read wrote "unreadable" over whatever
+    /// the mark said and told the library it had worked. It takes nothing it
+    /// did not read: the row is left as it was, and the reason comes back.
+    #[test]
+    fn accept_does_not_take_a_file_it_could_not_read() {
+        let dir = scratch("accept-unread");
+        let db = Db(Mutex::new(library(&dir)));
+        std::fs::write(dir.join("song.mp3"), b"bytes").unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "song.mp3", Some("was"), Some(1));
+            row(&conn, 2, 1, "gone.mp3", Some("was"), Some(1));
+            record(&conn, 1, &Outcome::Changed).unwrap();
+            record(&conn, 2, &Outcome::Changed).unwrap();
+        }
+        let before = written(&db.0.lock().unwrap());
+
+        // There, and the read fails.
+        let pulled = |_: &Path| Err(std::io::Error::other("the device is not ready"));
+        let why = accept_with(&db, 1, pulled).unwrap_err().to_string();
+        assert!(why.contains("song.mp3 could not be read"), "{why}");
+        assert!(why.contains("the device is not ready"), "{why}");
+        // Not there at all.
+        let why = accept(&db, 2).unwrap_err().to_string();
+        assert!(why.contains("gone.mp3 is not there to take"), "{why}");
+
+        assert_eq!(written(&db.0.lock().unwrap()), before);
+        // A row that is not in the library is nothing to take, as before.
+        accept(&db, 99).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the database let go for the read, the library carries on under
+    /// it. What was read is written only on the row that still names that
+    /// file: SQLite hands the highest id out again, so a track taken out and
+    /// a download landing during the read must not be given the old file's
+    /// fingerprint, or have its own mark cleared.
+    #[test]
+    fn accept_writes_only_on_the_row_that_still_names_the_file_it_read() {
+        let dir = scratch("accept-moved");
+        let db = Db(Mutex::new(library(&dir)));
+        std::fs::write(dir.join("old.mp3"), b"bytes").unwrap();
+        std::fs::write(dir.join("new.mp3"), b"other bytes").unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "old.mp3", Some("was"), Some(1));
+            record(&conn, 1, &Outcome::Changed).unwrap();
+        }
+        let short = Outcome::Unreadable("it is 1:00 long now, where it was 3:00".into());
+
+        // Taken out during the read, and its id given to a download that
+        // came down short.
+        let why = accept_with(&db, 1, |path| {
+            let conn = db.0.try_lock().expect("the database is let go");
+            conn.execute("DELETE FROM media WHERE id = 1", []).unwrap();
+            row(&conn, 1, 1, "new.mp3", None, None);
+            record(&conn, 1, &short).unwrap();
+            hash_file(path)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(why.contains("nothing was taken"), "{why}");
+        {
+            let conn = db.0.lock().unwrap();
+            let (_, sha, _, integrity, _) = written(&conn).remove(0);
+            assert_eq!(
+                (sha, integrity.as_deref()),
+                (None, Some("unreadable")),
+                "the row that has the id now is as it was"
+            );
+        }
+
+        // Taken out and nothing in its place: there is no row to write on.
+        accept_with(&db, 1, |path| {
+            let conn = db.0.try_lock().expect("the database is let go");
+            conn.execute("DELETE FROM media WHERE id = 1", []).unwrap();
+            hash_file(path)
+        })
+        .unwrap();
+        assert!(written(&db.0.lock().unwrap()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
