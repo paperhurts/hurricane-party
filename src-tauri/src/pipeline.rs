@@ -2094,8 +2094,12 @@ async fn extract_mp3(
         .args(args)
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start ffmpeg: {e}")))?;
-    // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child)?;
+    // Pause and Cancel stop this child (D117). A stop that came as ffmpeg
+    // was starting ends it too (D206), here or in the stop's own hands, and
+    // the run does not leave on the spot: it waits below until ffmpeg has
+    // gone, as it does for one stopped later, so that the scratch is no
+    // longer open in ffmpeg when it is removed.
+    let stopped = track_child(app, job_id, child).err();
 
     let mut tail = Tail::new();
     let mut code = 0;
@@ -2108,19 +2112,39 @@ async fn extract_mp3(
             _ => {}
         }
     }
-    if code != 0 {
-        let _ = std::fs::remove_file(&scratch);
-        return Err(PipelineError::Ffmpeg {
-            code,
-            tail: tail.text(),
-        });
-    }
+    settle_conversion(&scratch, &dest, stopped, code, tail.text())?;
+    Ok(dest)
+}
 
+/// What becomes of a conversion's scratch once ffmpeg has gone: the finished
+/// name when it ended well, and nothing at all otherwise.
+///
+/// `stopped` is a run that was paused or cancelled as ffmpeg started and
+/// ended the child itself (`track_child`, D206). Its scratch goes the way a
+/// failed conversion's does, and however ffmpeg ended: a stop that a short
+/// conversion outran is still a stop, and makes no MP3. Left behind, a
+/// cancelled job's `Song [id].part.mp3` has no row to keep the folder watch
+/// off it (D137), and the library takes a file for a track by its last
+/// extension.
+fn settle_conversion(
+    scratch: &Path,
+    dest: &Path,
+    stopped: Option<PipelineError>,
+    code: i32,
+    tail: String,
+) -> Result<()> {
+    if let Some(stop) = stopped {
+        let _ = std::fs::remove_file(scratch);
+        return Err(stop);
+    }
+    if code != 0 {
+        let _ = std::fs::remove_file(scratch);
+        return Err(PipelineError::Ffmpeg { code, tail });
+    }
     // Atomic on the same volume: after this the name either doesn't exist or
     // refers to a complete file. Never both.
-    std::fs::rename(&scratch, &dest)
-        .map_err(|e| PipelineError::Io(format!("couldn't finalise {}: {e}", dest.display())))?;
-    Ok(dest)
+    std::fs::rename(scratch, dest)
+        .map_err(|e| PipelineError::Io(format!("couldn't finalise {}: {e}", dest.display())))
 }
 
 /// The whole job: probe, fetch, extract, hand back something playable.
@@ -2368,6 +2392,69 @@ mod tests {
             find_by_id(&tmp, "abc123").is_none(),
             "a .part.mp3 must not be returned as the finished track"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// D206: a conversion stopped as ffmpeg starts takes its scratch with
+    /// it, as one that failed does, and makes no MP3 even when ffmpeg got
+    /// to the end before the kill reached it. The scratch matters after a
+    /// Cancel: the library claims a file by its last extension, and a
+    /// cancelled job has no row to keep the folder watch off it (D137).
+    #[test]
+    fn a_stopped_conversion_leaves_no_scratch_and_makes_no_mp3() {
+        let tmp = std::env::temp_dir().join("hp-settle-conversion-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let scratch = tmp.join("Song [abc123].part.mp3");
+        let dest = tmp.join("Song [abc123].mp3");
+        let begin = || std::fs::write(&scratch, b"a few frames").unwrap();
+
+        begin();
+        assert!(
+            crate::localimport::claims(&scratch),
+            "which is what the library would make of one left behind"
+        );
+
+        // Stopped, and ffmpeg killed.
+        let ended = settle_conversion(
+            &scratch,
+            &dest,
+            Some(PipelineError::Stopped),
+            1,
+            String::new(),
+        );
+        assert!(matches!(ended, Err(PipelineError::Stopped)));
+        assert!(!scratch.exists(), "the scratch of a stopped conversion");
+        assert!(!dest.exists());
+
+        // Stopped, and ffmpeg ended well before the kill reached it.
+        begin();
+        let ended = settle_conversion(
+            &scratch,
+            &dest,
+            Some(PipelineError::Stopped),
+            0,
+            String::new(),
+        );
+        assert!(matches!(ended, Err(PipelineError::Stopped)));
+        assert!(!scratch.exists());
+        assert!(!dest.exists(), "a stop makes no MP3");
+
+        // Failed, or killed by a stop that came later: as it always was.
+        begin();
+        let ended = settle_conversion(&scratch, &dest, None, 1, "no such codec".into());
+        assert!(matches!(
+            ended,
+            Err(PipelineError::Ffmpeg { code: 1, ref tail }) if tail == "no such codec"
+        ));
+        assert!(!scratch.exists());
+        assert!(!dest.exists());
+
+        // Ended well: the scratch becomes the MP3.
+        begin();
+        settle_conversion(&scratch, &dest, None, 0, String::new()).unwrap();
+        assert!(!scratch.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"a few frames");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
