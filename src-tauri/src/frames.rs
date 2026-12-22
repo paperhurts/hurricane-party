@@ -1,6 +1,8 @@
-//! A companion from frames (#208, D165): a folder of `<state>-<n>.png` at any
-//! size, or an Aseprite sprite-sheet export with one tag per state, packed in
-//! the app the way `tools/sheet.ps1 -Centre mass` packs (D164):
+//! A companion from frames (#208, D165): a folder of `<state>-<n>.png`, or an
+//! Aseprite sprite-sheet export with one tag per state, packed in the app the
+//! way `tools/sheet.ps1 -Centre mass` packs (D164). A frame is any size its
+//! set leaves room for: an image has a ceiling (`painted::decode_named`), and
+//! a set comes to no more than `MAX_SET_PIXELS` between its frames (D207).
 //!
 //! - every pose is cut to its opaque box, and ONE factor sizes them all, so a
 //!   crouch stays smaller than a stand;
@@ -29,17 +31,26 @@ const MAX_FILE: u64 = 32 * 1024 * 1024;
 /// An image has a ceiling of its own (`painted::decode_named`), and a state
 /// holds 32 frames (D183), but seven states of 32 frames at that ceiling are
 /// 14 GB held, and as much again while they are packed: enough to freeze the
-/// player or end it, from a set a person was handed. A companion's cell is
-/// 64 px, 128 at 2x; this is every frame a set can hold drawn 500 px square,
-/// which is far past what a pack keeps of it.
-const MAX_SET_PIXELS: u64 = 64_000_000;
+/// player or end it, from a set a person was handed.
+///
+/// The number is sized from the sets this project's own recipe makes
+/// (`docs/companion-art.md`), not from the 64 px cell they are packed into:
+/// each pose is keyed to a 1024 px square by `tools/keyout.ps1`, and every
+/// frame a set can hold, seven states of 32, comes to about 235 megapixels
+/// at that size. So this takes every set the docs describe. At the very top
+/// it is about 1 GB of decoded frames held, and up to as much again while
+/// they are packed; and the 14 GB set is refused at its sixteenth frame,
+/// before any of it is decoded.
+const MAX_SET_PIXELS: u64 = 256_000_000;
 
 /// Count a frame against what its set may come to (D207).
 ///
-/// The invariant: a frame is counted before it is decoded, cut or looked at,
-/// from the size its file's header or its rectangle gives. So what the count
-/// bounds is the work as well as what is kept, and a set that is refused has
-/// cost nothing but the reading of its files.
+/// The invariant: the whole set is counted before any of it is decoded, cut
+/// or looked at, from the size each file's header gives (`from_folder`) or
+/// each rectangle of an export's data (`charge_tags`). So what the count
+/// bounds is the work as well as what is kept, and a set refused for what it
+/// comes to has cost the reading of the first 24 bytes of its frames' files,
+/// or of an export's data file, and no picture has been decoded for it.
 fn charge(spent: &mut u64, w: u32, h: u32) -> Result<(), String> {
     *spent = spent.saturating_add(w as u64 * h as u64);
     if *spent > MAX_SET_PIXELS {
@@ -250,6 +261,43 @@ pub fn is_aseprite(json: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The row of the state a tag is named for. A tag with any other name has
+/// none.
+fn row_of(tag: &Tag) -> Option<usize> {
+    STATES
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(tag.name.trim()))
+}
+
+/// The frames a tag runs over, first to last, when every one of them is a
+/// frame the data has.
+fn run_of<'a>(frames: &'a [AseFrame], tag: &Tag) -> Option<&'a [AseFrame]> {
+    if tag.from > tag.to {
+        return None;
+    }
+    frames.get(tag.from..=tag.to)
+}
+
+/// What an Aseprite export's frames come to between them, from its data
+/// alone (D207): every rectangle under a tag named for a state, drawn or
+/// not, and once for each such tag it is under, since each state keeps a
+/// copy of its own. A tag may run over every frame of the data, and each
+/// frame may say it is the whole sheet or more.
+///
+/// A tag that runs past the frames adds nothing here: it is refused in its
+/// own words when its turn comes (`from_aseprite`), as a rotated frame or
+/// one that lies outside the sheet is, if the set comes to little enough to
+/// be looked at.
+fn charge_tags(frames: &[AseFrame], tags: &[Tag]) -> Result<(), String> {
+    let mut spent = 0u64;
+    for tag in tags.iter().filter(|tag| row_of(tag).is_some()) {
+        for f in run_of(frames, tag).unwrap_or_default() {
+            charge(&mut spent, f.frame.w, f.frame.h)?;
+        }
+    }
+    Ok(())
+}
+
 /// An Aseprite sprite-sheet export: the data file, and the sheet it names
 /// beside it. Each tag named for a state gives that state its frames, in the
 /// tag's order (reversed for a reverse tag); a tag with any other name is left
@@ -258,6 +306,11 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let text = String::from_utf8(read(data)?).map_err(|_| "the Aseprite data is not text")?;
     let ase: AseData = serde_json::from_str(&text)
         .map_err(|e| format!("that is not Aseprite's sprite-sheet data: {e}"))?;
+    // The invariant: the export is added up from its data before its sheet
+    // is read or decoded, and before any frame is looked at or cut, as a
+    // folder is added up from its headers (D207). The loop further down
+    // counts poses, and no pixels.
+    charge_tags(&ase.frames.0, &ase.meta.frame_tags)?;
     // The sheet beside the data file, by its own name only: nothing is read
     // from anywhere else. With no name in the data, the one Aseprite would
     // have given it, the data file's name as a .png, if it is there.
@@ -287,27 +340,22 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let sheet = painted::decode_named(&read(&sheet_path)?, "the Aseprite sheet")?;
     let mut states: Vec<Poses> = STATES.iter().map(|_| Vec::new()).collect();
     let mut seen = [false; 7];
-    let mut spent = 0u64;
     for tag in &ase.meta.frame_tags {
-        let Some(row) = STATES
-            .iter()
-            .position(|s| s.eq_ignore_ascii_case(tag.name.trim()))
-        else {
+        let Some(row) = row_of(tag) else {
             continue;
         };
         if seen[row] {
             return Err(format!("two tags are named {}; one per state", STATES[row]));
         }
         seen[row] = true;
-        if tag.from > tag.to || tag.to >= ase.frames.0.len() {
+        let Some(run) = run_of(&ase.frames.0, tag) else {
             return Err(format!("the {} tag runs past the last frame", STATES[row]));
-        }
-        let mut order: Vec<usize> = (tag.from..=tag.to).collect();
+        };
+        let mut order: Vec<&AseFrame> = run.iter().collect();
         if tag.direction == "reverse" {
             order.reverse();
         }
-        for (k, &i) in order.iter().enumerate() {
-            let f = &ase.frames.0[i];
+        for (k, f) in order.into_iter().enumerate() {
             if f.rotated {
                 return Err("the sheet has rotated frames; export it without rotation".into());
             }
@@ -318,9 +366,6 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             if f.frame.w == 0 || f.frame.h == 0 {
                 continue;
             }
-            // Counted before it is looked at: a tag may run over every frame
-            // of the data, and each may be the whole sheet.
-            charge(&mut spent, f.frame.w, f.frame.h)?;
             if drawn(&sheet, &f.frame)? {
                 // The invariant: a state never holds more frames than it may
                 // keep (D183). Each kept frame is a copy of its rectangle, as
@@ -745,36 +790,48 @@ mod tests {
     fn a_set_of_frames_comes_to_no_more_than_its_pixels() {
         let mut spent = 0;
         assert!(
-            charge(&mut spent, 8000, 8000).is_ok(),
-            "64 megapixels exactly"
+            charge(&mut spent, 16000, 16000).is_ok(),
+            "256 megapixels exactly"
         );
         assert_eq!(spent, MAX_SET_PIXELS);
         assert!(charge(&mut spent, 1, 1)
             .unwrap_err()
-            .contains("64 megapixels"));
+            .contains("256 megapixels"));
         assert!(charge(&mut spent, u32::MAX, u32::MAX).is_err());
         let mut spent = u64::MAX - 10;
         assert!(charge(&mut spent, 4, 4).is_err(), "a full count stays full");
         assert_eq!(spent, u64::MAX);
+
+        // What the number is for: every frame a set can hold, keyed at the
+        // 1024 px the recipe in docs/companion-art.md keys a pose at, is a
+        // set that is taken.
+        let mut spent = 0;
+        for n in 0..STATES.len() * MAX_COLUMNS as usize {
+            assert!(
+                charge(&mut spent, 1024, 1024).is_ok(),
+                "frame {} of a set keyed at 1024 px",
+                n + 1
+            );
+        }
     }
 
     /// Seven states of 32 frames, each as big as one image may be, were
     /// 14 GB held. A folder is added up from its files' headers before any
-    /// frame is decoded: these four say 4096 px square and are nothing but
-    /// the saying of it, so a decoder that was handed one would refuse it in
-    /// other words.
+    /// frame is decoded: these sixteen say 4096 px square and are nothing
+    /// but the saying of it, so a decoder that was handed one would refuse
+    /// it in other words.
     #[test]
     fn a_folder_of_frames_is_added_up_before_any_of_it_is_decoded() {
         let dir = tmp("set-folder");
         put(&dir, "idle-0.png", &block(8, 8, 0, 0, 8, 8));
-        for n in 0..4 {
+        for n in 0..16 {
             fs::write(dir.join(format!("walk-{n}.png")), header_only(4096, 4096)).unwrap();
         }
         let refused = from_folder(&dir).err().unwrap_or_default();
-        assert!(refused.contains("64 megapixels"), "{refused}");
+        assert!(refused.contains("256 megapixels"), "{refused}");
 
-        // Three of them come to less, and only then is one opened.
-        fs::remove_file(dir.join("walk-3.png")).unwrap();
+        // Fifteen of them come to less, and only then is one opened.
+        fs::remove_file(dir.join("walk-15.png")).unwrap();
         let refused = from_folder(&dir).err().unwrap_or_default();
         assert!(refused.starts_with("walk-0.png"), "{refused}");
         assert!(!refused.contains("megapixels"), "{refused}");
@@ -787,34 +844,55 @@ mod tests {
     }
 
     /// An Aseprite tag may run over every frame of the data, and each frame
-    /// may be the whole sheet. Each is counted before it is looked at, so
-    /// sixty-two frames of an empty megapixel sheet are refused for what
-    /// they come to, where they used to be read through one after another
-    /// and then told nothing was drawn.
+    /// may say it is any size. The export is added up from its data before
+    /// its sheet is read or any frame looked at. These sets are over what a
+    /// set may come to only between their frames, by 256 pixels, and each
+    /// opens with a frame that would be refused in other words the moment
+    /// it was looked at: one hangs off the sheet, one is rotated.
     #[test]
-    fn an_aseprite_tag_is_counted_frame_by_frame_before_each_is_looked_at() {
+    fn an_aseprite_export_is_added_up_before_its_sheet_is_read_or_a_frame_looked_at() {
         let dir = tmp("set-ase");
-        put(&dir, "sheet.png", &block(1024, 1024, 0, 0, 0, 0));
-        let whole = serde_json::json!({ "frame": { "x": 0, "y": 0, "w": 1024, "h": 1024 } });
-        let data = |frames: usize| {
-            serde_json::json!({
-                "frames": vec![whole.clone(); frames],
-                "meta": { "image": "sheet.png", "frameTags": [{ "name": "idle", "from": 0, "to": frames - 1 }] },
-            })
-            .to_string()
-        };
-        let path = dir.join("many.json");
-        fs::write(&path, data(62)).unwrap();
-        let refused = from_aseprite(&path).err().unwrap_or_default();
-        assert!(refused.contains("64 megapixels"), "{refused}");
+        let hanging = serde_json::json!({ "frame": { "x": 60, "y": 0, "w": 16, "h": 16 } });
+        let mut rotated = frame(0);
+        rotated["rotated"] = serde_json::json!(true);
+        // Half of what a set may come to, as a rectangle and nothing more:
+        // the sheet is 64 x 16, and no picture this size is ever made.
+        let half = serde_json::json!({ "frame": { "x": 0, "y": 0, "w": 16000, "h": 8000 } });
+        let path = dir.join("set.json");
+        for (first, words) in [(hanging, "outside its sheet"), (rotated, "rotated frames")] {
+            let _ = fs::remove_file(dir.join("sheet.png"));
+            let data = |tags: serde_json::Value| {
+                serde_json::json!({
+                    "frames": [first, half, half],
+                    "meta": { "image": "sheet.png", "frameTags": tags },
+                })
+                .to_string()
+            };
+            // Over, between idle and walk, with one half under both: it is
+            // refused for that with no sheet beside it at all.
+            let over = data(serde_json::json!([
+                { "name": "idle", "from": 0, "to": 1 },
+                { "name": "walk", "from": 1, "to": 1 },
+            ]));
+            fs::write(&path, &over).unwrap();
+            let refused = from_aseprite(&path).err().unwrap_or_default();
+            assert!(refused.contains("256 megapixels"), "{words}: {refused}");
+            // And with its sheet there, before the first frame is looked at.
+            aseprite_sheet(&dir);
+            let refused = from_aseprite(&path).err().unwrap_or_default();
+            assert!(refused.contains("256 megapixels"), "{words}: {refused}");
 
-        // A few of them come to less, and are then looked at and found empty.
-        fs::write(&path, data(3)).unwrap();
-        let refused = from_aseprite(&path).err().unwrap_or_default();
-        assert!(
-            refused.contains("nothing is drawn in the idle tag"),
-            "{refused}"
-        );
+            // The same frames with the second half under a tag that names no
+            // state, which is left alone and counts for nothing: the set
+            // fits, and only then is the first frame looked at.
+            let under = data(serde_json::json!([
+                { "name": "idle", "from": 0, "to": 1 },
+                { "name": "wave", "from": 1, "to": 2 },
+            ]));
+            fs::write(&path, &under).unwrap();
+            let refused = from_aseprite(&path).err().unwrap_or_default();
+            assert!(refused.contains(words), "{refused}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
