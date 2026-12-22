@@ -64,7 +64,12 @@ describe("the radar readout never lets cached data look current (#85)", () => {
     expect(r.text).toBe("RADAR · KJAX · 14:39 EDT · age unknown · OFFLINE");
   });
 
-  it("never says just now or LIVE of a loop the clock is behind (D208)", () => {
+  // What this holds is the rule as built, a time more than the slack ahead
+  // of the clock. It does not hold that a slow clock is always caught: once
+  // such a clock is within the slack of the newest frame nothing counts as
+  // ahead of it, and the age is said again, short by as much as the clock is
+  // slow (D208 says when).
+  it("says age unknown, never just now or LIVE, when a time it has is more than the slack ahead of the clock (D208)", () => {
     const hours = 3600 * 1000;
     const frames = [{ time_ms: at - 2 * 60000, path: "a" }];
     // The clock reads three hours early and always has (two systems on one
