@@ -292,6 +292,11 @@ fn times_from(v: &serde_json::Value) -> Vec<i64> {
 /// is not fetched and nothing is dropped on its word (D208). It is judged by
 /// the list it came in and not by the clock, which may itself be wrong; a
 /// time alone in the list has nothing to be judged by and is the end.
+///
+/// It is no finer than that. A time ahead by no more than the loop's length
+/// is the end, and the cached frames more than that length behind it are
+/// dropped; two times ahead of the rest and that near each other are both
+/// followed.
 fn loop_end(available: &[i64]) -> Option<i64> {
     let mut times = available.to_vec();
     times.sort_unstable();

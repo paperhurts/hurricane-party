@@ -163,7 +163,7 @@ Someone glancing at this during a storm must not mistake a six-hour-old loop for
 - Past a staleness threshold, desaturate the backdrop and switch the age readout to `--warn`
 - Active alerts always render with their issue time, and go struck-through when the data behind them is stale
 - The theme never displays a "current conditions" claim of any kind
-- *As built* (D208): an age is said only when the clock can vouch for it. If the newest frame or the last fetch is timed ahead of the machine's clock, the clock is behind the loop or has been put back, and the readout says `age unknown` and STALE in `--warn`, never `just now` or LIVE
+- *As built* (D208): an age is said only when the clock can vouch for it. If the newest frame or the last fetch is timed ahead of the machine's clock, the clock is behind the loop or has been put back, and the readout says `age unknown` and STALE in `--warn` (OFFLINE when the last fetch failed), never `just now` or LIVE. A clock slow by less than the loop's age is not caught yet, and still understates it
 
 This is a music player, not a decision-support tool, and the interface should never let anyone confuse the two. A person deciding whether to move to an interior room should not be looking at your backdrop — and if they glance at it anyway, it must be immediately obvious how old it is.
 
