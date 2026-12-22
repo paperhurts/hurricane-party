@@ -231,7 +231,15 @@ pub struct Progress {
     pub failures: Vec<Failure>,
 }
 
-/// The progress of the latest prep run, if there has been one.
+/// The progress of the latest prep run, if there is one with anything left
+/// of it.
+///
+/// A run is its downloads, so the newest batch with no job left is no run to
+/// show (D212). Cancel drops a job's row (D117) and nothing drops a batch, so
+/// a run cancelled whole is a batch no job points at, and it used to be
+/// tallied as "0 of 0 saved". The run before it is not shown in its place,
+/// still downloading or not: that is one the person had moved past, and it
+/// was not shown from the moment of the newer press.
 pub fn latest(conn: &Connection) -> Result<Option<Progress>, DbError> {
     let batch: Option<(i64, bool, i64)> = conn
         .query_row(
@@ -326,6 +334,11 @@ pub fn latest(conn: &Connection) -> Result<Option<Progress>, DbError> {
             ("done", Some(b), _) | (_, _, Some(b)) | (_, Some(b), None) => p.expected += b,
             _ => p.unknown += 1,
         }
+    }
+    // Judged by the rows themselves, as counted above: what a run has saved
+    // or written says nothing about whether any of it is left.
+    if p.total == 0 {
+        return Ok(None);
     }
     Ok(Some(p))
 }
@@ -493,5 +506,75 @@ mod tests {
         )
         .unwrap();
         assert!(!precaching(&conn));
+    }
+
+    /// A run with nothing left of it is not a run to show, and the run before
+    /// it does not come back in its place (D212). Cancel drops a job's row
+    /// unless it finished (D117) and nothing drops a batch: cancelled in
+    /// part, a run is what is left of it; cancelled whole, it is a batch no
+    /// job points at, which used to read "0 of 0 saved".
+    #[test]
+    fn a_run_cancelled_whole_is_not_a_run_to_show() {
+        let conn = conn();
+        let press = |batch: i64, jobs: &[(i64, &str)]| {
+            conn.execute(
+                "INSERT INTO batches (id, want_video, created_at) VALUES (?1, 0, 42)",
+                [batch],
+            )
+            .unwrap();
+            for (id, status) in jobs {
+                job(&conn, *id, status, (0, None), Some(1_000));
+                conn.execute("UPDATE jobs SET batch_id = ?1 WHERE id = ?2", [batch, *id])
+                    .unwrap();
+            }
+        };
+        // What `jobs::cancel` does to a row.
+        let cancel = |id: i64| {
+            conn.execute("DELETE FROM jobs WHERE id = ?1 AND status != 'done'", [id])
+                .unwrap();
+        };
+        let shown = || latest(&conn).unwrap().map(|p| (p.id, p.total, p.done));
+
+        // An earlier run that is still downloading, and a run with one saved
+        // so far.
+        press(1, &[(1, "done"), (10, "queued")]);
+        press(2, &[(2, "done"), (3, "running"), (4, "paused")]);
+        assert_eq!(shown(), Some((2, 3, 1)));
+
+        // Cancelled in part: what finished is still its run, and all of it.
+        for id in [2, 3, 4] {
+            cancel(id);
+        }
+        assert_eq!(shown(), Some((2, 1, 1)));
+
+        // Cancelled whole, whatever each download was doing: no run, and not
+        // one from before it. Not the last, which still has what it saved,
+        // and not the first, which is still downloading: neither was shown
+        // from the moment of the newer press.
+        press(
+            3,
+            &[(5, "running"), (6, "queued"), (7, "paused"), (8, "failed")],
+        );
+        assert_eq!(shown(), Some((3, 4, 0)));
+        for id in [5, 6, 7] {
+            cancel(id);
+        }
+        assert_eq!(shown(), Some((3, 1, 0)));
+        cancel(8);
+        assert_eq!(latest(&conn).unwrap(), None);
+        let rows = |batch: i64| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM jobs WHERE batch_id = ?1",
+                [batch],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!((rows(1), rows(2), rows(3)), (2, 1, 0));
+        assert!(precaching(&conn), "the first run is still downloading");
+
+        // The next press is a run again.
+        press(4, &[(9, "queued")]);
+        assert_eq!(shown(), Some((4, 1, 0)));
     }
 }
