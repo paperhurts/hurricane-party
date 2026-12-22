@@ -12,12 +12,15 @@
 /** The part of a button's `click` event the rule reads. */
 export type Click = { readonly detail: number };
 
-/** A click as a window hears it, which can be kept from what is under it. */
+/**
+ * A click as a window hears it, which can be kept from what is under it; and
+ * the press of the mouse button before it, which carries the same count.
+ */
 export type Heard = Click & { stopPropagation(): void; preventDefault(): void };
 
-/** What the rule asks of a window: to hear its clicks before anything in it does. */
+/** What the rule asks of a window: to hear its presses and clicks before anything in it does. */
 export type Hears = {
-  addEventListener(type: "click" | "dblclick", hear: (click: Heard) => void, capture: boolean): void;
+  addEventListener(type: "mousedown" | "click" | "dblclick", hear: (click: Heard) => void, capture: boolean): void;
 };
 
 /**
@@ -56,28 +59,54 @@ export function firstPress(click: Click): boolean {
  * called without a click to judge, so a button cannot reach it round the
  * rule.
  *
- * And from a press taken until the next click that is a press of its own,
- * the window lets no click through to anything: the button the second click
- * of a double-click lands on need not be one of these. The row that was
- * cancelled may have been the last, and what rose under the pointer a
- * playlist row's ×, which asks nothing. So the window is heard here, in the
- * capture phase, before anything in it: `click`, and the `dblclick` that
- * follows a second click whatever became of that click. The one call does
- * both, so no action is behind the rule in a window that is not heard.
+ * And from a press taken until the count starts again, the window lets no
+ * click through to anything: the button the second click of a double-click
+ * lands on need not be one of these. The row that was cancelled may have been
+ * the last, and what rose under the pointer a playlist row's ×, which asks
+ * nothing. So the window is heard here, in the capture phase, before anything
+ * in it: `click`, and the `dblclick` that follows a second click whatever
+ * became of that click. The one call does both, so no action is behind the
+ * rule in a window that is not heard.
+ *
+ * The window knows the count has started again by the next click that is a
+ * press of its own, and by the next press of the mouse button that is one:
+ * `mousedown`, heard the same way. A press does not always give a click.
+ * Neither engine gives one when what was pressed is gone by the release, so
+ * a note that waited for a click stood for as long as the window heard none,
+ * and a double-click made an hour later, whose first press was such a one,
+ * was stopped. The press is only heard, never stopped.
  *
  * A double-click that no such action began is left alone: Dismiss down a
- * list of finished rows, a playlist's name renamed. What acts on the press of
- * the mouse and not on its click (a list box, which opens) is not stopped.
+ * list of finished rows, a playlist's name renamed. One is not, where the
+ * window hears nothing of its first press: a disabled button gives it
+ * neither a `mousedown` nor a `click`. If the last press this window did hear
+ * was one of these actions', however long before, the second click is
+ * stopped. Only a note that lapsed by time would close that, and the rule
+ * has no timer.
+ *
+ * What acts on the press of the mouse and not on its click is not stopped. A
+ * list box opens. And the keyboard's focus goes to what the second press fell
+ * on, where one click leaves it on nothing: Space or Enter straight after an
+ * accidental double-click presses that button.
  */
 export function firstPresses(win: Hears): <A extends unknown[], R>(act: (...args: A) => R) => (click: Click, ...args: A) => R | undefined {
-  // Whether an action behind the rule has run since the last click that was a
-  // press of its own. One for each window, and never for the whole app.
+  // Whether an action behind the rule has run since the count last started
+  // again. One for each window, and never for the whole app.
   let taken = false;
   const rest = (click: Heard) => {
     if (!taken) return;
     click.stopPropagation();
     click.preventDefault();
   };
+  // A press of its own starts the count again, whether or not a click comes
+  // of it. A later press of the multi-click does not, and is let through.
+  win.addEventListener(
+    "mousedown",
+    (down) => {
+      if (firstPress(down)) taken = false;
+    },
+    true,
+  );
   win.addEventListener(
     "click",
     (click) => {

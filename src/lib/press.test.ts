@@ -2,21 +2,31 @@ import { describe, expect, it } from "vitest";
 import { firstPress, firstPresses, type Heard, type Hears } from "./press";
 
 /**
- * A stand-in for a window: what the rule asked to hear, and a way to send a
- * click through it as the capture phase does, before whatever is under the
- * pointer. `reaches` is whether the click went on to that.
+ * A stand-in for a window: what the rule asked to hear, and a way to send an
+ * event through it as the capture phase does, before whatever is under the
+ * pointer. `reaches` is whether it went on to that.
+ *
+ * `press` is the press of the mouse button by itself, and `click` a click as
+ * an engine gives it: made with the mouse, the press first and then the
+ * click, with the same count on both; made from the keyboard (a count of 0),
+ * the click alone.
  */
 function standIn() {
   const heard: { type: string; hear: (click: Heard) => void; capture: boolean }[] = [];
   const win: Hears = { addEventListener: (type, hear, capture) => void heard.push({ type, hear, capture }) };
-  const through = (type: "click" | "dblclick", detail: number) => {
+  const through = (type: "mousedown" | "click" | "dblclick", detail: number) => {
     let stopped = false;
     let prevented = false;
     const click: Heard = { detail, stopPropagation: () => void (stopped = true), preventDefault: () => void (prevented = true) };
     for (const h of heard) if (h.type === type) h.hear(click);
     return { click, stopped, prevented, reaches: !stopped };
   };
-  return { win, heard, through };
+  const press = (detail: number) => through("mousedown", detail);
+  const click = (detail: number) => {
+    if (detail > 0) press(detail);
+    return through("click", detail);
+  };
+  return { win, heard, through, press, click };
 }
 
 /**
@@ -26,7 +36,7 @@ function standIn() {
  * else, named by what it would do.
  */
 function downloads() {
-  const { win, heard, through } = standIn();
+  const { win, heard, through, press, click } = standIn();
   const sent: [string, number][] = [];
   const reached: string[] = [];
   const action = firstPresses(win)((cmd: string, id: number) => {
@@ -34,13 +44,13 @@ function downloads() {
     return sent.length;
   });
   const button = (detail: number, cmd: string, id: number) => {
-    const { click, reaches } = through("click", detail);
-    return reaches ? action(click, cmd, id) : undefined;
+    const made = click(detail);
+    return made.reaches ? action(made.click, cmd, id) : undefined;
   };
   const other = (type: "click" | "dblclick", detail: number, what: string) => {
-    if (through(type, detail).reaches) reached.push(what);
+    if ((type === "click" ? click(detail) : through(type, detail)).reaches) reached.push(what);
   };
-  return { win, heard, through, sent, reached, action, button, other };
+  return { win, heard, through, press, click, sent, reached, action, button, other };
 }
 
 describe("a double-click is one press (D215)", () => {
@@ -132,9 +142,10 @@ describe("an action behind the rule", () => {
 });
 
 describe("the window, once a download button has taken a press", () => {
-  it("is heard before anything in it: click and dblclick, in the capture phase", () => {
+  it("is heard before anything in it: mousedown, click and dblclick, in the capture phase", () => {
     const { heard } = downloads();
     expect(heard.map((h) => [h.type, h.capture])).toEqual([
+      ["mousedown", true],
       ["click", true],
       ["dblclick", true],
     ]);
@@ -143,9 +154,9 @@ describe("the window, once a download button has taken a press", () => {
   it("lets the second click of a double-click on the last row's Cancel reach nothing", () => {
     // The row went, Downloads went with it, and the library rose under the
     // pointer: with a playlist open, the × that takes a track out of it.
-    const { sent, reached, through, button, other } = downloads();
+    const { sent, reached, click, button, other } = downloads();
     button(1, "cancel_job", 7);
-    const second = through("click", 2);
+    const second = click(2);
     expect([second.stopped, second.prevented]).toEqual([true, true]);
     other("click", 2, "take a track out of the playlist");
     other("dblclick", 2, "rename a playlist");
@@ -154,9 +165,9 @@ describe("the window, once a download button has taken a press", () => {
   });
 
   it("stops the dblclick that follows too, and keeps what it would have done from happening", () => {
-    const { through, button } = downloads();
+    const { through, click, button } = downloads();
     button(1, "cancel_job", 7);
-    through("click", 2);
+    click(2);
     const dbl = through("dblclick", 2);
     expect([dbl.stopped, dbl.prevented]).toEqual([true, true]);
   });
@@ -188,7 +199,53 @@ describe("the window, once a download button has taken a press", () => {
     expect(reached).toEqual(["play a track", "play a track", "rename a playlist"]);
   });
 
-  it("leaves alone a double-click that no download button began", () => {
+  it("starts again at a press from the keyboard, which has no press of the mouse in it", () => {
+    const { sent, reached, button, other } = downloads();
+    button(1, "cancel_job", 7);
+    // Enter on something else: a click with no count and no mousedown.
+    other("click", 0, "open a playlist");
+    other("click", 2, "play a track");
+    expect(sent).toEqual([["cancel_job", 7]]);
+    expect(reached).toEqual(["open a playlist", "play a track"]);
+  });
+
+  it("starts again at a press of the mouse that gives no click", () => {
+    // Long after a Pause was pressed: a download finishes while its Cancel is
+    // held, so the button pressed is gone by the release and no click comes
+    // of that press. The next one, made at once, is the second click of a
+    // double-click, on the Dismiss drawn there. No download button began it.
+    const { sent, reached, press, button, other } = downloads();
+    button(1, "pause_job", 7);
+    press(1);
+    other("click", 2, "dismiss a finished row");
+    other("dblclick", 2, "rename a playlist");
+    expect(sent).toEqual([["pause_job", 7]]);
+    expect(reached).toEqual(["dismiss a finished row", "rename a playlist"]);
+  });
+
+  it("does not start again at a later press of the multi-click, click or no click", () => {
+    const { sent, reached, press, button, other } = downloads();
+    button(1, "cancel_job", 7);
+    // The second press, on a button that is gone by its release: no click.
+    press(2);
+    other("click", 3, "take a track out of the playlist");
+    button(4, "cancel_job", 8);
+    expect(sent).toEqual([["cancel_job", 7]]);
+    expect(reached).toEqual([]);
+  });
+
+  it("hears the press and never stops it, the later press of a multi-click included", () => {
+    // What acts on the press and not on the click is not the rule's to stop:
+    // a list box opens, and the keyboard's focus moves.
+    const { press, button } = downloads();
+    const first = press(1);
+    expect([first.stopped, first.prevented]).toEqual([false, false]);
+    button(1, "cancel_job", 7);
+    const later = press(2);
+    expect([later.stopped, later.prevented]).toEqual([false, false]);
+  });
+
+  it("leaves alone a double-click that no download button began, each press of it heard", () => {
     // Dismiss down a list of finished rows, and a playlist's name renamed by
     // a double-click: nothing behind the rule took the first of these clicks.
     const { reached, other } = downloads();
@@ -209,15 +266,15 @@ describe("the window, once a download button has taken a press", () => {
   });
 
   it("lets through the press itself, and a press from the keyboard", () => {
-    const { through, button } = downloads();
-    expect(through("click", 1).reaches).toBe(true);
+    const { click, button } = downloads();
+    expect(click(1).reaches).toBe(true);
     button(1, "pause_job", 7);
     // Enter on the Resume drawn in its place: no count, so a press.
-    const key = through("click", 0);
+    const key = click(0);
     expect([key.stopped, key.prevented]).toEqual([false, false]);
   });
 
-  it("stops the rest of a multi-click after a press from the keyboard, until a click of its own", () => {
+  it("stops the rest of a multi-click after a press from the keyboard, until a press of its own", () => {
     const { sent, reached, button, other } = downloads();
     button(0, "pause_job", 7);
     other("click", 2, "take a track out of the playlist");
