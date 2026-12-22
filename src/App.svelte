@@ -10,7 +10,7 @@
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
-  import { doneLine, quietLine, type Report } from "./lib/integrity";
+  import { doneLine, offerShowing, quietLine, type Report } from "./lib/integrity";
   import { between, placeFor, type Place } from "./lib/rows";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
@@ -381,15 +381,22 @@
 
   /**
    * The quiet pass could not read a file (D205). Nothing is marked for a
-   * read that failed, so this line is where it is named, with any before it.
-   * A check a person asked for is not talked over, since it names them itself
-   * when it ends, and neither is an offer already up; the next launch says
-   * it again.
+   * read that failed, so this line is where the first three are named, and
+   * any past them counted. A check a person asked for is not talked over
+   * while it runs, since it says the same itself when it ends, and neither is
+   * an offer that is on the line now; the next launch says it again. An
+   * offer whose line has gone is not on screen, and holds nothing back.
    */
   function quietDone(r: Report) {
     const said = quietLine(r);
     if (!said || checking) return;
-    if (pendingDelete.length || pendingPrune || pendingAudio || swapOffer) return;
+    if (offerShowing(notice, pendingDelete.length > 0 || pendingPrune !== null, [pendingAudio?.notice, swapOffer?.notice])) return;
+    // With no notice up, a file to delete or rows to prune still held are
+    // an offer whose line went without it. Its button is drawn beside
+    // whatever the notice says, and this notice is not about it, so it goes
+    // rather than come back here.
+    pendingDelete = [];
+    pendingPrune = null;
     notice = said;
   }
 

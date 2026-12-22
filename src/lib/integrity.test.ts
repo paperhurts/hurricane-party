@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { doneLine, quietLine, type Unread } from "./integrity";
+import { doneLine, offerShowing, quietLine, type Unread } from "./integrity";
 
 describe("what Check files says when it is done", () => {
   it("says everything is as it was when every file was read and none failed", () => {
@@ -115,5 +115,39 @@ describe("what the quiet pass says", () => {
     expect(quietLine({ looked: 1, passed: 0, failed: 0, missing: 0, unread: 1, unread_files: [] })).toBe(
       "The check after launch could not read 1 file this time.",
     );
+  });
+});
+
+// The quiet pass leaves the notice line to an offer that is on it. An offer
+// is held until something clears it, and plenty replaces or empties the line
+// without doing so: a removed track's "Delete the file" outlived its notice
+// and went on silencing the quiet pass, which speaks a few times a launch.
+describe("whether an offer is on the notice line", () => {
+  const removed = "Removed \u201csong\u201d from the library. Its file is still at D:\\Music\\song.mp3";
+  const warned = "Queued 12 of 14. The download drive would be 91% full. Audio only would take 2 GB.";
+  const queued = "Queued 12 of 14 into \u201cStorm mix\u201d.";
+
+  it("is not, when there is no notice to draw it beside", () => {
+    expect(offerShowing(null, true, [])).toBe(false);
+    expect(offerShowing("", true, [])).toBe(false);
+    expect(offerShowing(null, false, [warned, undefined])).toBe(false);
+    expect(offerShowing(null, true, [warned, warned])).toBe(false);
+  });
+
+  it("is, for an offer drawn beside whatever the notice says", () => {
+    expect(offerShowing(removed, true, [])).toBe(true);
+    expect(offerShowing(queued, true, [undefined, undefined])).toBe(true);
+  });
+
+  it("is, for an offer made with its own words, only while the notice still says them", () => {
+    expect(offerShowing(warned, false, [warned, undefined])).toBe(true);
+    expect(offerShowing(warned, false, [undefined, warned])).toBe(true);
+    expect(offerShowing(queued, false, [warned, undefined])).toBe(false);
+    expect(offerShowing(queued, false, [warned, removed])).toBe(false);
+  });
+
+  it("is not, when no offer is held", () => {
+    expect(offerShowing(queued, false, [])).toBe(false);
+    expect(offerShowing(queued, false, [undefined, undefined])).toBe(false);
   });
 });

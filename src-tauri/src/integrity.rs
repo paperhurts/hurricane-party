@@ -23,11 +23,18 @@
 //!   - **not read** — the file is there and a read of it failed: a drive
 //!     pulled part way through, a share that dropped, another program holding
 //!     it. That says nothing about the file, so it marks nothing either, and
-//!     the next pass reads it again. It is named instead, with the reason the
-//!     system gave, in the line Check files ends on and by the quiet pass as
-//!     it finds it: a file that fails every read, a bad sector, is the damage
-//!     this check is for, and with no mark on its row the name is the only
-//!     thing that tells a person which file it is.
+//!     the next pass reads it again. The first three a pass fails to read,
+//!     in the order it takes them, are named instead, with the reason the
+//!     system gave, and the rest are counted: in the line Check files ends
+//!     on, and in a notice from the quiet pass. A file that fails every
+//!     read, a bad sector, is the damage this check is for, and with no mark
+//!     on its row that name is the only thing that tells a person which file
+//!     it is. Nothing is written for such a file, so the order among the
+//!     ones that keep failing does not change: while they do, the three a
+//!     pass names are the same three every time, and the others are found
+//!     only once those three are dealt with (removed, replaced, or readable
+//!     again). How the rest should be found is the owner's call, left open
+//!     in D205.
 //!
 //! The pass never touches a `.part` (D26): it reads only files that have a
 //! `media` row.
@@ -186,10 +193,13 @@ fn examine_through<R: Read + Seek>(
         Err(e) => not_read(e),
         // Invariant (D205): a file whose bytes are the ones fingerprinted
         // passes, whatever the tag reader makes of it. A fingerprint is only
-        // ever written for a file that opened and was long enough, or that a
-        // person accepted, and what the reader makes of a file follows from
-        // its bytes; so these bytes were found good, or taken as they are,
-        // and asking again could only take an Accept back.
+        // ever written for a file the reader opened and did not find short
+        // of the length recorded for it, or one it has no reader for, which
+        // is held to its bytes and nothing more, or one a person accepted;
+        // and what the reader makes of a file follows from its bytes. So
+        // these bytes were found good, or were never the reader's to judge,
+        // or were taken as they are, and asking again could only take an
+        // Accept back.
         Ok(got) if got == was => Outcome::Passed { sha256: got },
         // The bytes have changed. The reader says how, where it has
         // something against them.
@@ -448,7 +458,14 @@ fn record(conn: &Connection, id: i64, outcome: &Outcome) -> Result<(), DbError> 
 
 /// How many of the files a pass could not read its report names. The library
 /// shows them in one notice, each with its path and the system's reason, so
-/// the first few are named and the rest are counted.
+/// the first three in the pass's order are named and the rest are counted.
+///
+/// Which three is not chance. Nothing is written for a read that failed, so
+/// those rows keep their places while every row that passed moves behind
+/// them: for as long as the same files keep failing, the three a pass names
+/// are the same three every time, and a fourth is named only once one of
+/// those is dealt with. How the rest should be found is the owner's call,
+/// left open in D205.
 const UNREAD_NAMED: usize = 3;
 
 /// A file a pass could not read, for the line that names it.
@@ -468,10 +485,11 @@ pub struct Report {
     pub missing: usize,
     /// There, and a read of them failed: not checked, and not marked.
     pub unread: usize,
-    /// The first of those, by name. Nothing is written on a row for a read
-    /// that failed, so this is the one place a person can learn which file
-    /// it was (D205): the library shows them when a check ends, and as the
-    /// quiet pass finds them.
+    /// The first of those in the pass's order, by name, `UNREAD_NAMED` at
+    /// most. Nothing is written on a row for a read that failed, so this is
+    /// the one place a person can learn which file it was (D205): the
+    /// library shows them when a check ends, and in a notice from the quiet
+    /// pass. A file past those is counted in `unread` and named nowhere.
     pub unread_files: Vec<Unread>,
     /// True when it stopped on its budget with rows still to look at.
     pub more: bool,
@@ -486,10 +504,11 @@ impl Report {
     /// as it was over it, and it is not a failure, so no row is marked for a
     /// drive that was pulled.
     ///
-    /// Invariant (D205): and it is named here, where it is counted. A file
-    /// that fails every read is never marked, the release build has no
-    /// console and writes no log, so a count alone would leave a person
-    /// knowing that a file is going bad and not which.
+    /// Invariant (D205): and the first `UNREAD_NAMED` of them are named
+    /// here, where they are counted. A file that fails every read is never
+    /// marked, the release build has no console and writes no log, so a
+    /// count alone would leave a person knowing that a file is going bad and
+    /// not which. A count alone is what a file past those gets.
     fn count(&mut self, path: &Path, outcome: &Outcome) -> bool {
         self.looked += 1;
         match outcome {
@@ -520,6 +539,36 @@ pub enum Pace {
     Quiet,
     /// Everything, now, because a person asked (the day before a storm).
     Now,
+}
+
+/// A moment at which the quiet pass may send the library its report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Moment {
+    /// It has just counted a file it could not read.
+    Found,
+    /// It has returned.
+    Returned,
+}
+
+/// Whether the quiet pass sends its report at `moment` (`integrity:quiet`).
+///
+/// Each report sent replaces the library's notice line, and a pass that sent
+/// one for every file it could not read rewrote that line about four times
+/// a second for as long as a folder of them lasted, over whatever a person
+/// had just been told there. So it is sent only when it has something new
+/// to say.
+///
+/// As a file is found, while the names can still change: that is up to the
+/// last name the report keeps, and it is said then because the pass ends
+/// minutes later and the app may be shut by then. After that only the count
+/// moves, so that is sent once, when the pass returns, and only if it
+/// counted more than it named. That is `UNREAD_NAMED` reports and one more a
+/// launch at most, however many reads fail.
+fn quiet_says(report: &Report, moment: Moment) -> bool {
+    match moment {
+        Moment::Found => (1..=UNREAD_NAMED).contains(&report.unread),
+        Moment::Returned => report.unread > report.unread_files.len(),
+    }
 }
 
 /// Read the library back, each row once. Returns what it found.
@@ -574,14 +623,16 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
             if let Outcome::NotRead(why) = &outcome {
                 // For whoever is running a debug build beside a console.
                 eprintln!("integrity: row {} was not read: {why}", row.id);
-                // A person is told by the report, which names the file. A
-                // check they asked for shows it when it ends. The quiet pass
-                // marks what it finds and says nothing else, and this file
-                // has no mark (D205), so it is said now and not when the
-                // pass ends: that is minutes away, the app may be shut by
-                // then, and a file that fails every read keeps its place
-                // near the head of the order, so it is reached early.
-                if pace == Pace::Quiet {
+                // A person is told by the report, which names the first of
+                // these and counts the rest. A check they asked for shows it
+                // when it ends. The quiet pass marks what it finds and says
+                // nothing else, and this file has no mark (D205), so while
+                // the report still has a name to add it is said now and not
+                // when the pass ends: that is minutes away, the app may be
+                // shut by then, and a file that fails every read keeps its
+                // place near the head of the order, so it is reached early.
+                // Past the last name it is said once more, by `spawn`.
+                if pace == Pace::Quiet && quiet_says(&report, Moment::Found) {
                     let _ = app.emit("integrity:quiet", report.clone());
                 }
             }
@@ -623,12 +674,16 @@ fn busy(app: &AppHandle) -> bool {
 
 /// The quiet pass: after launch, never at it (D95), and it stops for the day
 /// when its budget is spent. It marks what it finds and otherwise says
-/// nothing, but for a file it could not read, which `sweep` sends to the
-/// library as it happens.
+/// nothing, but for the files it could not read: `sweep` sends the library
+/// its report as each of the first few is found, and it is sent once more
+/// from here when the pass counted more of them than it named.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(START_DELAY).await;
         let report = sweep(&app, Pace::Quiet).await;
+        if quiet_says(&report, Moment::Returned) {
+            let _ = app.emit("integrity:quiet", report.clone());
+        }
         if report.looked > 0 {
             eprintln!(
                 "integrity: looked at {} file(s), {} failed, {} not read{}",
@@ -1601,6 +1656,69 @@ mod tests {
         assert_eq!(sent["unread_files"][0]["why"], crc);
         assert_eq!(sent["unread_files"].as_array().unwrap().len(), UNREAD_NAMED);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the quiet pass sends the library over a pass that could not read
+    /// `unread` files, with one it could read after each: every report it
+    /// sends, in order. `quiet_says` is asked where `sweep` asks it, after a
+    /// file that was not read is counted, and where `spawn` asks it, when
+    /// the pass has returned.
+    fn quiet_reports(unread: usize) -> Vec<Report> {
+        let mut report = Report::default();
+        let mut sent = Vec::new();
+        for n in 1..=unread {
+            let film = PathBuf::from(format!("film {n}.mp4"));
+            report.count(&film, &Outcome::NotRead("the device is not ready".into()));
+            if quiet_says(&report, Moment::Found) {
+                sent.push(report.clone());
+            }
+            let song = PathBuf::from(format!("song {n}.mp3"));
+            report.count(
+                &song,
+                &Outcome::Passed {
+                    sha256: "aa".into(),
+                },
+            );
+        }
+        if quiet_says(&report, Moment::Returned) {
+            sent.push(report.clone());
+        }
+        sent
+    }
+
+    /// The quiet pass sent its whole report for every file it could not
+    /// read, a quarter second apart, and each one replaces the library's
+    /// notice line: a folder of 2,000 that refuse a read held that line for
+    /// more than eight minutes of every launch. It says so while there is a
+    /// name to add, and once more when it returns if there were more than
+    /// it named.
+    #[test]
+    fn the_quiet_pass_says_what_it_could_not_read_a_few_times_not_once_a_file() {
+        // Nothing unread, nothing said: not as it goes, and not at the end.
+        assert!(quiet_reports(0).is_empty());
+        assert!(!quiet_says(&Report::default(), Moment::Found));
+        assert!(!quiet_says(&Report::default(), Moment::Returned));
+
+        // Up to the last name the report keeps, each is said as it is found,
+        // and the end has nothing to add.
+        for unread in 1..=UNREAD_NAMED {
+            let sent = quiet_reports(unread);
+            let names: Vec<usize> = sent.iter().map(|r| r.unread_files.len()).collect();
+            assert_eq!(names, (1..=unread).collect::<Vec<_>>(), "{unread} unread");
+            assert_eq!(sent.last().unwrap().unread, unread);
+        }
+
+        // Past it only the count moves, and that is said once, at the end,
+        // however many there were.
+        for unread in [UNREAD_NAMED + 1, UNREAD_NAMED + 2, 2_000] {
+            let sent = quiet_reports(unread);
+            assert_eq!(sent.len(), UNREAD_NAMED + 1, "{unread} unread");
+            let counts: Vec<usize> = sent.iter().map(|r| r.unread).collect();
+            let mut said: Vec<usize> = (1..=UNREAD_NAMED).collect();
+            said.push(unread);
+            assert_eq!(counts, said, "the last one counts them all");
+            assert_eq!(sent.last().unwrap().unread_files.len(), UNREAD_NAMED);
+        }
     }
 
     /// The whole road, with a real file: a pass over a library where another
