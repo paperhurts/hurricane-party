@@ -2330,6 +2330,13 @@ pub fn run() {
             start_companion_template,
             write_companion_template_file
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        // D210: the one thing done on the way out; the exits themselves
+        // (D63, D87) are untouched.
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                jobs::before_exit(app);
+            }
+        });
 }

@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_shell::process::CommandChild;
 use tokio::sync::Notify;
@@ -70,16 +70,90 @@ fn row_to_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     })
 }
 
+/// What a claim waits for: the kills stops still owe, and the runs that have
+/// not returned. Nothing is claimed while a child a stop took has not been
+/// ended, and no job is claimed while a run of it has not returned (D206,
+/// D210); one lock holds both, so a claim reads them as they stood at one
+/// moment. Its lock is the innermost: taken under the registry's in `stop`
+/// and under the queue's in `claim`, and nothing is locked under it.
+#[derive(Default)]
+pub struct Holds {
+    held: Mutex<Held>,
+    /// Woken when the last kill a stop owed has returned.
+    settled: Condvar,
+}
+
+#[derive(Default)]
+struct Held {
+    /// The jobs whose run has not returned yet (#162, D206).
+    runs: HashSet<i64>,
+    /// The children stops have taken whose kill has not returned yet (D210).
+    /// Raised by the stop, on the thread that makes it, never by the task
+    /// that kills, so a claim or an exit that follows the press at once
+    /// already sees it.
+    ending: usize,
+}
+
+impl Holds {
+    fn run_starts(&self, id: i64) {
+        self.held.lock().unwrap().runs.insert(id);
+    }
+
+    fn run_returns(&self, id: i64) {
+        self.held.lock().unwrap().runs.remove(&id);
+    }
+
+    /// A stop has taken a child and owes its end.
+    fn child_taken(&self) {
+        self.held.lock().unwrap().ending += 1;
+    }
+
+    /// The kill of a child a stop took has returned.
+    fn child_ended(&self) {
+        let mut held = self.held.lock().unwrap();
+        held.ending = held.ending.saturating_sub(1);
+        if held.ending == 0 {
+            self.settled.notify_all();
+        }
+    }
+
+    /// `None` while a kill is owed; otherwise the jobs a claim passes over.
+    fn busy(&self) -> Option<HashSet<i64>> {
+        let held = self.held.lock().unwrap();
+        (held.ending == 0).then(|| held.runs.clone())
+    }
+
+    /// Whether a job is to be left as it is for now: a run of it has not
+    /// returned, or a kill is owed.
+    fn is_busy(&self, id: i64) -> bool {
+        let held = self.held.lock().unwrap();
+        held.ending > 0 || held.runs.contains(&id)
+    }
+
+    /// Wait until no kill is owed, for `limit` at most, and say whether
+    /// none is.
+    fn wait_for_stops(&self, limit: std::time::Duration) -> bool {
+        let held = self.held.lock().unwrap();
+        let (held, _) = self
+            .settled
+            .wait_timeout_while(held, limit, |h| h.ending > 0)
+            .unwrap();
+        held.ending == 0
+    }
+}
+
 /// Wakes the runner when work arrives or a slot frees, so the loop isn't a
 /// busy poll.
 pub struct RunnerHandle {
     pub notify: Arc<Notify>,
     pub active: Arc<AtomicUsize>,
-    /// The jobs whose run has not returned yet (#162). A paused job's row
-    /// says `paused` the moment Pause is pressed, but its run is still
-    /// unwinding the child it killed; changing what the job is before that
-    /// run has returned would race it.
-    pub in_flight: Arc<Mutex<HashSet<i64>>>,
+    /// The runs that have not returned yet (#162, D206) and the kills stops
+    /// still owe (D210). A paused job's row says `paused` the moment Pause
+    /// is pressed, but its run is still unwinding and the child the stop
+    /// took is still being ended: a job is not started again, or changed
+    /// into another kind, beside a run of it that has not returned, and no
+    /// job is started beside a tree that is still being ended.
+    pub in_flight: Arc<Holds>,
 }
 
 impl Default for RunnerHandle {
@@ -87,7 +161,7 @@ impl Default for RunnerHandle {
         Self {
             notify: Arc::new(Notify::new()),
             active: Arc::new(AtomicUsize::new(0)),
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            in_flight: Arc::new(Holds::default()),
         }
     }
 }
@@ -298,6 +372,23 @@ fn claim_next(
     }
 }
 
+/// The runner's claim: nothing while a stop still owes a kill, and otherwise
+/// `claim_next` past the jobs whose run has not returned (D206, D210).
+///
+/// Read with the queue's lock held, so a job queued or resumed after a stop
+/// is seen only by a claim that also sees what that stop still owes; that is
+/// what the window thread's wait for `taskkill` gave by accident, kept on
+/// purpose. Only the runner's loop adds a run, between one claim and the
+/// next, so no job starts a run behind a claim's back; and a claim that
+/// finds a kill owed, or a run not back, is brought round again by that
+/// kill's notify, or that run's.
+fn claim(conn: &Connection, default_root: &Path, holds: &Holds) -> Result<Claim, DbError> {
+    match holds.busy() {
+        Some(busy) => claim_next(conn, default_root, &busy),
+        None => Ok(Claim::Empty),
+    }
+}
+
 pub fn set_identity(
     conn: &Connection,
     id: i64,
@@ -493,18 +584,28 @@ pub(crate) fn register<C>(
 /// child first, a run between two stages registers its next child and reads
 /// a row nobody has written yet, in the time the kill of the last one takes,
 /// and then nothing is left that can stop it. `write` says which jobs it
-/// stopped; neither lock is held while the other is.
+/// stopped; the queue's lock and the registry's are never held together.
+///
+/// Each child is counted as owed (`taken`) in the same hold of the registry
+/// in which it is taken, so a run that finds its child gone (`register`'s
+/// `Err(None)`) is never back before the count says that child is still to
+/// be ended (D210).
 fn stop<C>(
     db: &Mutex<Connection>,
     running: &Mutex<std::collections::HashMap<i64, C>>,
     write: impl FnOnce(&Connection) -> Result<Vec<i64>, DbError>,
+    mut taken: impl FnMut(),
 ) -> Result<(Vec<i64>, Vec<C>), DbError> {
     let ids = {
         let conn = db.lock().unwrap();
         write(&conn)?
     };
     let mut registry = running.lock().unwrap();
-    let children = ids.iter().filter_map(|id| registry.remove(id)).collect();
+    let children = ids
+        .iter()
+        .filter_map(|id| registry.remove(id))
+        .inspect(|_| taken())
+        .collect();
     Ok((ids, children))
 }
 
@@ -517,18 +618,79 @@ pub(crate) fn kill(child: CommandChild) {
     let _ = child.kill();
 }
 
-/// Stop the jobs `write` names: `stop`, then the end of each child it took,
-/// with nothing locked. Returns how many jobs that was.
+/// End the children a stop took, each on a thread of its own, side by side
+/// (D210). Every child a stop took is ended exactly once, by the one task
+/// that owns it, exactly as `kill` ends it (the tree, then the child, D117),
+/// and is counted as ended (`ended`) when that kill has returned, however it
+/// returned.
+fn end_each<C: Send + 'static>(
+    children: Vec<C>,
+    kill: impl Fn(C) + Clone + Send + 'static,
+    ended: impl Fn() + Clone + Send + 'static,
+) {
+    for child in children {
+        let (kill, ended) = (kill.clone(), ended.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            // Dropped when the kill returns, and when it panics.
+            let _ended = Ended(ended);
+            kill(child);
+        });
+    }
+}
+
+/// Says a kill is over when it goes out of scope.
+struct Ended<F: Fn()>(F);
+
+impl<F: Fn()> Drop for Ended<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
+/// Stop the jobs `write` names. A stop never waits for a kill: it returns
+/// once the rows are written, the children taken and counted, and
+/// `jobs-changed` sent, and each child is ended on a thread of its own
+/// (D210). Returns how many jobs that was.
 fn stop_jobs(
     app: &AppHandle,
     write: impl FnOnce(&Connection) -> Result<Vec<i64>, DbError>,
 ) -> Result<usize, DbError> {
-    let (ids, children) = stop(&app.state::<Db>().0, &app.state::<Running>().0, write)?;
-    for child in children {
-        kill(child);
-    }
+    let runner = app.state::<RunnerHandle>();
+    let holds = runner.in_flight.clone();
+    let (ids, children) = stop(
+        &app.state::<Db>().0,
+        &app.state::<Running>().0,
+        write,
+        || holds.child_taken(),
+    )?;
+    // Before any kill is started: the rows read paused, or go, at once.
     let _ = app.emit("jobs-changed", ());
+    // The task that kills touches the count and the runner's wake and
+    // nothing else: no event, no row, no registry, so it is safe to run
+    // while the main thread waits for it on the way out (`before_exit`).
+    let notify = runner.notify.clone();
+    end_each(children, kill, move || {
+        holds.child_ended();
+        notify.notify_one();
+    });
     Ok(ids.len())
+}
+
+/// The longest an exit waits for the kills stops still owe (D210).
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// On the way out, from the run loop's `Exit` event (D210). An exit through
+/// the run loop does not end the process while a kill is owed, for five
+/// seconds at most, and with nothing owed it does not wait at all. It kills
+/// nothing and writes nothing: a download still running at a quit is left
+/// as it always was.
+pub fn before_exit(app: &AppHandle) {
+    let Some(runner) = app.try_state::<RunnerHandle>() else {
+        return;
+    };
+    if !runner.in_flight.wait_for_stops(EXIT_WAIT) {
+        eprintln!("quit with a stopped download's processes still being ended");
+    }
 }
 
 /// Pause: park the row and stop the child (D117), the row first (D206). The
@@ -695,18 +857,14 @@ fn leftovers(root: &Path, video_id: &str) -> Vec<Leftover> {
 }
 
 fn in_flight(app: &AppHandle, id: i64) -> bool {
-    app.state::<RunnerHandle>()
-        .in_flight
-        .lock()
-        .unwrap()
-        .contains(&id)
+    app.state::<RunnerHandle>().in_flight.is_busy(id)
 }
 
 /// Make a video download an audio one (#162, D138): the way out a storage
 /// warning offers. A running download is paused the way Pause pauses it, its
-/// run is let finish unwinding, and then it is switched and resumed, so two
-/// runs never write the same `.part` (D117). One that finished first stays a
-/// video, and says so.
+/// run is let finish unwinding and the kill its stop owes return (D210), and
+/// then it is switched and resumed, so two runs never write the same `.part`
+/// (D117). One that finished first stays a video, and says so.
 pub async fn make_audio(app: &AppHandle, id: i64) -> Result<AudioOnly, DbError> {
     let first = {
         let db = app.state::<Db>();
@@ -1048,16 +1206,11 @@ pub fn spawn_runner(app: AppHandle) {
             }
 
             let default_root = pipeline::default_root(&app).ok();
-            // Read before the claim and not after: only this loop adds to
-            // it, so a job cannot start a run in between, and one whose run
-            // returns in between is left for the next turn, which that
-            // run's own notify brings.
-            let busy = in_flight.lock().unwrap().clone();
             let claimed = {
                 let db = app.state::<Db>();
                 let conn = db.0.lock().unwrap();
                 match &default_root {
-                    Some(d) => claim_next(&conn, d, &busy).unwrap_or(Claim::Empty),
+                    Some(d) => claim(&conn, d, &in_flight).unwrap_or(Claim::Empty),
                     None => Claim::Empty,
                 }
             };
@@ -1076,7 +1229,7 @@ pub fn spawn_runner(app: AppHandle) {
                 Claim::Job(job) => {
                     let job = *job;
                     active.fetch_add(1, Ordering::SeqCst);
-                    in_flight.lock().unwrap().insert(job.id);
+                    in_flight.run_starts(job.id);
                     let app2 = app.clone();
                     let active2 = active.clone();
                     let notify2 = notify.clone();
@@ -1084,7 +1237,7 @@ pub fn spawn_runner(app: AppHandle) {
                     tauri::async_runtime::spawn(async move {
                         let id = job.id;
                         run_one(app2, job).await;
-                        in_flight2.lock().unwrap().remove(&id);
+                        in_flight2.run_returns(id);
                         active2.fetch_sub(1, Ordering::SeqCst);
                         notify2.notify_one(); // a slot freed
                     });
@@ -1105,6 +1258,9 @@ pub fn spawn_runner(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     fn job(conn: &Connection, id: i64, status: &str, want_video: bool, video_id: Option<&str>) {
         conn.execute(
@@ -1563,23 +1719,30 @@ mod tests {
         for cancel in [false, true] {
             let db = Mutex::new(fixture());
             let running: Mutex<std::collections::HashMap<i64, &str>> = Mutex::default();
+            let mut owed = 0;
             // The probe has ended and nothing is registered for job 2.
-            let (ids, taken) = stop(&db, &running, |conn| {
-                // The run, in the instant before its row changes: the
-                // download's child goes in, and the row still says running.
-                assert!(
-                    running.try_lock().is_ok(),
-                    "the registry is held while the row is written"
-                );
-                assert_eq!(register(&running, 2, "download", || holds(conn, 2)), Ok(()));
-                let sql = if cancel {
-                    "DELETE FROM jobs WHERE id = 2"
-                } else {
-                    "UPDATE jobs SET status = 'paused' WHERE id = 2"
-                };
-                conn.execute(sql, [])?;
-                Ok(vec![2])
-            })
+            let (ids, taken) = stop(
+                &db,
+                &running,
+                |conn| {
+                    // The run, in the instant before its row changes: the
+                    // download's child goes in, and the row still says
+                    // running.
+                    assert!(
+                        running.try_lock().is_ok(),
+                        "the registry is held while the row is written"
+                    );
+                    assert_eq!(register(&running, 2, "download", || holds(conn, 2)), Ok(()));
+                    let sql = if cancel {
+                        "DELETE FROM jobs WHERE id = 2"
+                    } else {
+                        "UPDATE jobs SET status = 'paused' WHERE id = 2"
+                    };
+                    conn.execute(sql, [])?;
+                    Ok(vec![2])
+                },
+                || owed += 1,
+            )
             .unwrap();
             assert_eq!(ids, [2]);
             assert_eq!(
@@ -1587,9 +1750,352 @@ mod tests {
                 ["download"],
                 "the child the run had just registered was left running"
             );
+            assert_eq!(owed, 1, "the child taken was not counted as owed (D210)");
             assert!(running.lock().unwrap().is_empty());
             assert!(!holds(&db.lock().unwrap(), 2));
         }
+    }
+
+    /// A gate a stand-in kill waits on, for ten seconds at most, so a test
+    /// that fails never leaves a thread waiting for good.
+    struct Gate {
+        open: Mutex<bool>,
+        moved: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Gate {
+                open: Mutex::new(false),
+                moved: Condvar::new(),
+            })
+        }
+
+        fn wait(&self) {
+            let open = self.open.lock().unwrap();
+            let _open = self
+                .moved
+                .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+                .unwrap();
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.moved.notify_all();
+        }
+    }
+
+    /// D210: a stop counts a child as owed in the very hold of the registry
+    /// in which it takes it, one for each child taken and none for a job
+    /// that had no child. Counted after the registry is let go, a run that
+    /// found its child gone could be back, and its job claimed, before the
+    /// count said anything; a job with no child counted would hold the queue
+    /// for a kill nobody is going to make.
+    #[test]
+    fn a_stop_counts_each_child_while_it_holds_the_registry() {
+        let db = Mutex::new(fixture());
+        // Job 2 of the import is downloading; so is a job of no list.
+        let running: Mutex<std::collections::HashMap<i64, &str>> =
+            Mutex::new(std::collections::HashMap::from([
+                (2, "download"),
+                (9, "another job's"),
+            ]));
+        let mut owed = 0;
+        // Pause all: job 1 was waiting, with no child, and job 2 running.
+        let (ids, children) = stop(
+            &db,
+            &running,
+            |conn| stop_rows(conn, Many::List(7), ListAction::Pause),
+            || {
+                assert!(
+                    running.try_lock().is_err(),
+                    "the registry was let go before the child was counted"
+                );
+                owed += 1;
+            },
+        )
+        .unwrap();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(children, ["download"]);
+        assert_eq!(
+            owed, 1,
+            "one for each child taken, none for a job with no child"
+        );
+        assert!(
+            running.lock().unwrap().contains_key(&9),
+            "a job the stop did not name lost its child"
+        );
+    }
+
+    /// D210: a stop does not wait for the kill. The child it took is owed
+    /// from the moment it is taken, on the thread that pressed; the kill
+    /// runs on another; and until that kill has returned nothing is to be
+    /// claimed and Audio only waits, though the stopped job's run is back.
+    #[test]
+    fn a_stop_does_not_wait_for_the_kill_and_nothing_is_claimed_until_it_is_done() {
+        let db = Mutex::new(fixture());
+        let running: Mutex<std::collections::HashMap<i64, &str>> = Mutex::default();
+        let in_flight = Arc::new(Holds::default());
+        // Job 2's run is in flight, with its download's child registered.
+        in_flight.run_starts(2);
+        assert_eq!(
+            register(&running, 2, "download", || holds(&db.lock().unwrap(), 2)),
+            Ok(())
+        );
+
+        let (_, children) = stop(
+            &db,
+            &running,
+            |conn| pause_row(conn, 2),
+            || in_flight.child_taken(),
+        )
+        .unwrap();
+        assert_eq!(children, ["download"]);
+        // Owed already, before any task that kills exists.
+        assert!(
+            !in_flight.wait_for_stops(Duration::ZERO),
+            "nothing was owed for the child the stop took"
+        );
+
+        let gate = Gate::new();
+        let pressed = thread::current().id();
+        let (inline_tx, inline_rx) = mpsc::channel();
+        let (kill_waits, counts) = (gate.clone(), in_flight.clone());
+        end_each(
+            children,
+            move |_child: &str| {
+                // A kill made on the thread that pressed says so and returns,
+                // so the test fails here and does not sit on its own gate.
+                if thread::current().id() == pressed {
+                    let _ = inline_tx.send(());
+                    return;
+                }
+                kill_waits.wait();
+            },
+            move || counts.child_ended(),
+        );
+        assert!(
+            inline_rx.try_recv().is_err(),
+            "the kill ran on the thread that pressed Pause"
+        );
+        // The run is back before the kill has returned, as it can be: the
+        // child is gone before the call that ends its tree is over.
+        in_flight.run_returns(2);
+        assert!(
+            in_flight.busy().is_none(),
+            "a claim was open while a kill was owed"
+        );
+        assert!(
+            in_flight.is_busy(2),
+            "Audio only would not wait for the kill"
+        );
+        assert!(!in_flight.wait_for_stops(Duration::from_millis(50)));
+
+        gate.open();
+        assert!(
+            in_flight.wait_for_stops(Duration::from_secs(5)),
+            "the kill returned and was never counted as ended"
+        );
+        assert_eq!(in_flight.busy(), Some(HashSet::new()));
+        assert!(!in_flight.is_busy(2));
+    }
+
+    /// D210: the case the count is for. A Pause that lands in the moment a
+    /// run reads its row takes the child, and the run is back at once with
+    /// that child not yet dead (`register`'s `Err(None)`). A Resume then
+    /// reads `queued`, and no run of the job is in flight: only what the
+    /// stop still owes keeps a second run off the first one's `.part`.
+    #[test]
+    fn a_run_that_finds_its_child_taken_leaves_nothing_to_claim() {
+        let db = Mutex::new(fixture());
+        let running: Mutex<std::collections::HashMap<i64, &str>> = Mutex::default();
+        let in_flight = Holds::default();
+        in_flight.run_starts(2);
+        let mut taken = Vec::new();
+        let pause_lands = || {
+            let (_, children) = stop(
+                &db,
+                &running,
+                |conn| pause_row(conn, 2),
+                || in_flight.child_taken(),
+            )
+            .unwrap();
+            taken = children;
+            holds(&db.lock().unwrap(), 2)
+        };
+        assert_eq!(register(&running, 2, "download", pause_lands), Err(None));
+        assert_eq!(taken, ["download"]);
+        // The run is back at once.
+        in_flight.run_returns(2);
+        // Resume.
+        db.lock()
+            .unwrap()
+            .execute("UPDATE jobs SET status = 'queued' WHERE id = 2", [])
+            .unwrap();
+        assert!(
+            in_flight.busy().is_none(),
+            "the run is back, its child is not dead, and the job can be claimed"
+        );
+        in_flight.child_ended();
+        assert_eq!(in_flight.busy(), Some(HashSet::new()));
+    }
+
+    /// D210: the runner claims nothing while a stop still owes a kill, not
+    /// the stopped job resumed in that time and not the same video queued
+    /// again as a new job; when the kill has returned it claims as before,
+    /// still passing over a job whose run is not back (D206).
+    #[test]
+    fn nothing_is_claimed_while_a_stop_still_owes_a_kill() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        let here = std::env::temp_dir();
+        for id in [1, 2] {
+            conn.execute(
+                "INSERT INTO jobs (id, url, status, stage, created_at, updated_at, download_root)
+                 VALUES (?1, 'https://youtu.be/x', 'queued', 'download', ?1, ?1, ?2)",
+                params![id, here.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let in_flight = Holds::default();
+        // A stop took a child and its kill has not returned. Job 1 is the
+        // stopped job, resumed; job 2 is the same video queued again.
+        in_flight.child_taken();
+        assert!(
+            matches!(claim(&conn, &here, &in_flight).unwrap(), Claim::Empty),
+            "a job was claimed while a kill was owed"
+        );
+        for id in [1, 2] {
+            assert_eq!(status(&conn, id).as_deref(), Some("queued"), "job {id}");
+        }
+        // The kill has returned: the oldest goes.
+        in_flight.child_ended();
+        match claim(&conn, &here, &in_flight).unwrap() {
+            Claim::Job(j) => assert_eq!(j.id, 1),
+            _ => panic!("the kill returned, and nothing was claimed"),
+        }
+        // A run that is not back is still passed over, and claimed once it
+        // is.
+        in_flight.run_starts(2);
+        assert!(
+            matches!(claim(&conn, &here, &in_flight).unwrap(), Claim::Empty),
+            "a job was claimed while its run had not returned"
+        );
+        assert_eq!(status(&conn, 2).as_deref(), Some("queued"));
+        in_flight.run_returns(2);
+        match claim(&conn, &here, &in_flight).unwrap() {
+            Claim::Job(j) => assert_eq!(j.id, 2),
+            _ => panic!("the run returned, and the job was not claimed"),
+        }
+    }
+
+    /// D210: the children of one stop are ended side by side, each by a
+    /// task of its own and none on the thread that pressed: all four kills
+    /// are under way before any has returned, and none is counted as ended
+    /// until it has.
+    #[test]
+    fn four_kills_run_side_by_side() {
+        let gate = Gate::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (ended_tx, ended_rx) = mpsc::channel();
+        let kill_waits = gate.clone();
+        let pressed = thread::current().id();
+        end_each(
+            vec![1, 2, 3, 4],
+            move |child: i32| {
+                let here = thread::current().id() == pressed;
+                let _ = started_tx.send((child, here));
+                if !here {
+                    kill_waits.wait();
+                }
+            },
+            move || {
+                let _ = ended_tx.send(());
+            },
+        );
+        let mut started = Vec::new();
+        for _ in 0..4 {
+            let (child, here) = started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("a kill waited for the one before it");
+            assert!(!here, "the kill ran on the thread that pressed Pause");
+            started.push(child);
+        }
+        started.sort_unstable();
+        assert_eq!(started, [1, 2, 3, 4]);
+        assert!(
+            ended_rx.try_recv().is_err(),
+            "a kill was counted as ended before it returned"
+        );
+        gate.open();
+        for _ in 0..4 {
+            ended_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a kill returned and was never counted as ended");
+        }
+        assert!(
+            ended_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "a child was counted as ended twice"
+        );
+    }
+
+    /// D210: a kill that panics is still counted as ended, so neither the
+    /// queue nor an exit is held for a kill that will never return.
+    #[test]
+    fn a_kill_that_panics_is_still_counted_as_ended() {
+        let in_flight = Arc::new(Holds::default());
+        in_flight.child_taken();
+        let counts = in_flight.clone();
+        end_each(
+            vec![()],
+            |_child: ()| panic!("the kill fell over (this panic is the test's own)"),
+            move || counts.child_ended(),
+        );
+        assert!(
+            in_flight.wait_for_stops(Duration::from_secs(5)),
+            "a kill that panicked left its child owed for good"
+        );
+    }
+
+    /// D210: what an exit waits for (`before_exit`). With nothing owed it
+    /// does not wait; with kills owed it waits for the last of them, is
+    /// woken as that one returns, and gives up at its limit.
+    #[test]
+    fn an_exit_waits_for_what_a_stop_owes_and_no_longer() {
+        let in_flight = Arc::new(Holds::default());
+        let begun = Instant::now();
+        assert!(in_flight.wait_for_stops(EXIT_WAIT));
+        assert!(
+            begun.elapsed() < Duration::from_secs(1),
+            "nothing was owed, and the exit waited"
+        );
+
+        in_flight.child_taken();
+        in_flight.child_taken();
+        let begun = Instant::now();
+        assert!(!in_flight.wait_for_stops(Duration::from_millis(50)));
+        assert!(
+            begun.elapsed() >= Duration::from_millis(50),
+            "two kills were owed, and the exit did not wait its limit"
+        );
+        in_flight.child_ended();
+        assert!(
+            !in_flight.wait_for_stops(Duration::from_millis(50)),
+            "one of two is not all"
+        );
+
+        let last = in_flight.clone();
+        let ender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            last.child_ended();
+        });
+        let begun = Instant::now();
+        assert!(in_flight.wait_for_stops(EXIT_WAIT));
+        assert!(
+            begun.elapsed() < Duration::from_secs(2),
+            "the exit was not woken when the last kill returned"
+        );
+        ender.join().unwrap();
     }
 
     /// A stop names a job, and so takes its child, only when it stopped it.
