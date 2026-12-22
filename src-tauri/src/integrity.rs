@@ -23,7 +23,11 @@
 //!   - **not read** — the file is there and a read of it failed: a drive
 //!     pulled part way through, a share that dropped, another program holding
 //!     it. That says nothing about the file, so it marks nothing either, and
-//!     the next pass reads it again.
+//!     the next pass reads it again. It is named instead, with the reason the
+//!     system gave, in the line Check files ends on and by the quiet pass as
+//!     it finds it: a file that fails every read, a bad sector, is the damage
+//!     this check is for, and with no mark on its row the name is the only
+//!     thing that tells a person which file it is.
 //!
 //! The pass never touches a `.part` (D26): it reads only files that have a
 //! `media` row.
@@ -401,7 +405,12 @@ impl Pass {
 /// charging it the size the library has for it spent the whole of every
 /// launch's budget on a film that had been moved away. A file a read failed
 /// on is not written down either (D205), so it is charged nothing for the
-/// same reason.
+/// same reason: charged, a film that fails late would end every launch's
+/// pass where it stands, with nothing behind it ever looked at.
+///
+/// What that costs, and D205 says so: the bytes before the failure were read
+/// and are not counted, so while such a file stands the quiet pass reads it
+/// up to the failure at every launch, over and above its budget.
 fn bytes_read(outcome: &Outcome, size: i64) -> u64 {
     match outcome {
         Outcome::Missing | Outcome::NotRead(_) => 0,
@@ -437,6 +446,19 @@ fn record(conn: &Connection, id: i64, outcome: &Outcome) -> Result<(), DbError> 
     Ok(())
 }
 
+/// How many of the files a pass could not read its report names. The library
+/// shows them in one notice, each with its path and the system's reason, so
+/// the first few are named and the rest are counted.
+const UNREAD_NAMED: usize = 3;
+
+/// A file a pass could not read, for the line that names it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Unread {
+    pub path: String,
+    /// What the system said when the read failed.
+    pub why: String,
+}
+
 /// What a pass did.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Report {
@@ -446,23 +468,42 @@ pub struct Report {
     pub missing: usize,
     /// There, and a read of them failed: not checked, and not marked.
     pub unread: usize,
+    /// The first of those, by name. Nothing is written on a row for a read
+    /// that failed, so this is the one place a person can learn which file
+    /// it was (D205): the library shows them when a check ends, and as the
+    /// quiet pass finds them.
+    pub unread_files: Vec<Unread>,
     /// True when it stopped on its budget with rows still to look at.
     pub more: bool,
 }
 
 impl Report {
-    /// Count one look, and say whether it found a failure to show.
+    /// Count one look at the file at `path`, and say whether it found a
+    /// failure to show.
     ///
     /// Invariant (D205): a file a read failed on is counted on its own. It is
     /// not a pass, so the line Check files ends on cannot say everything is
     /// as it was over it, and it is not a failure, so no row is marked for a
     /// drive that was pulled.
-    fn count(&mut self, outcome: &Outcome) -> bool {
+    ///
+    /// Invariant (D205): and it is named here, where it is counted. A file
+    /// that fails every read is never marked, the release build has no
+    /// console and writes no log, so a count alone would leave a person
+    /// knowing that a file is going bad and not which.
+    fn count(&mut self, path: &Path, outcome: &Outcome) -> bool {
         self.looked += 1;
         match outcome {
             Outcome::Passed { .. } => self.passed += 1,
             Outcome::Missing => self.missing += 1,
-            Outcome::NotRead(_) => self.unread += 1,
+            Outcome::NotRead(why) => {
+                self.unread += 1;
+                if self.unread_files.len() < UNREAD_NAMED {
+                    self.unread_files.push(Unread {
+                        path: path.to_string_lossy().into_owned(),
+                        why: why.clone(),
+                    });
+                }
+            }
             Outcome::Changed | Outcome::Unreadable(_) => {
                 self.failed += 1;
                 return true;
@@ -529,9 +570,20 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
             .await
             .unwrap_or(Outcome::Unreadable("the check itself failed".into()));
             read += bytes_read(&outcome, row.size);
-            let failed = report.count(&outcome);
+            let failed = report.count(&row.path, &outcome);
             if let Outcome::NotRead(why) = &outcome {
+                // For whoever is running a debug build beside a console.
                 eprintln!("integrity: row {} was not read: {why}", row.id);
+                // A person is told by the report, which names the file. A
+                // check they asked for shows it when it ends. The quiet pass
+                // marks what it finds and says nothing else, and this file
+                // has no mark (D205), so it is said now and not when the
+                // pass ends: that is minutes away, the app may be shut by
+                // then, and a file that fails every read keeps its place
+                // near the head of the order, so it is reached early.
+                if pace == Pace::Quiet {
+                    let _ = app.emit("integrity:quiet", report.clone());
+                }
             }
             {
                 let state = app.state::<Db>();
@@ -570,16 +622,19 @@ fn busy(app: &AppHandle) -> bool {
 }
 
 /// The quiet pass: after launch, never at it (D95), and it stops for the day
-/// when its budget is spent.
+/// when its budget is spent. It marks what it finds and otherwise says
+/// nothing, but for a file it could not read, which `sweep` sends to the
+/// library as it happens.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(START_DELAY).await;
         let report = sweep(&app, Pace::Quiet).await;
         if report.looked > 0 {
             eprintln!(
-                "integrity: looked at {} file(s), {} failed{}",
+                "integrity: looked at {} file(s), {} failed, {} not read{}",
                 report.looked,
                 report.failed,
+                report.unread,
                 if report.more {
                     ", more next launch"
                 } else {
@@ -1045,6 +1100,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `accept`, for a test that is about something else. It stands where the
+    /// file is read and asks for the database with `try_lock`, so if Accept
+    /// ever kept the database for the read again the test fails there. Called
+    /// through `accept` itself it would reach the second lock with the first
+    /// still held and wait on it for ever, and the run would hang where it
+    /// should fail.
+    fn take(db: &Db, id: i64) -> Result<(), DbError> {
+        accept_with(db, id, |path| {
+            assert!(
+                db.0.try_lock().is_ok(),
+                "the database is held while the file is read"
+            );
+            hash_file(path)
+        })
+    }
+
     /// What each result writes: a pass moves the row on, a failure is kept on
     /// it with its reason, and accepting takes the file as it now is.
     #[test]
@@ -1065,7 +1136,7 @@ mod tests {
             assert!(failed[0].path.ends_with("song.mp3"));
         }
 
-        accept(&db, 1).unwrap();
+        take(&db, 1).unwrap();
         let conn = db.0.lock().unwrap();
         assert!(failures(&conn).unwrap().is_empty());
         let (sha, integrity): (Option<String>, Option<String>) = conn
@@ -1104,21 +1175,57 @@ mod tests {
     }
 
     /// One pass over the library the way `sweep` makes it, without the app:
-    /// each row looked at as it is handed out, and what it came to written
-    /// down. Returns what is marked afterwards, as (id, reason).
-    fn check(db: &Db) -> Vec<(i64, String)> {
+    /// each row looked at as it is handed out, its file read through `open`,
+    /// and what it came to counted and written down. Returns the report.
+    ///
+    /// Bounded the way `walk` is. A pass that takes more lots than the
+    /// library has, or hands out more rows than it holds, is the fault of a
+    /// pass that never ends, and a test that waited on one would hang the run
+    /// where it should fail it.
+    fn pass_through<R: Read + Seek>(db: &Db, open: impl Fn(&Path) -> std::io::Result<R>) -> Report {
+        let held: i64 =
+            db.0.lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0))
+                .unwrap();
         let mut pass = Pass::begin(&db.0.lock().unwrap()).unwrap();
+        let mut report = Report::default();
+        let mut lots = 0;
         loop {
             let rows = {
                 let conn = db.0.lock().unwrap();
                 pass.next(&conn, BATCH).unwrap()
             };
             let Some(rows) = rows else { break };
+            lots += 1;
+            assert!(
+                lots <= held / BATCH as i64 + 1,
+                "lot {lots} of a library of {held} rows: the pass would never end"
+            );
             for row in rows {
-                let outcome = examine(&row.path, row.sha256.as_deref(), row.duration_s);
+                let outcome = examine_through(
+                    &row.path,
+                    &open,
+                    row.sha256.as_deref(),
+                    row.duration_s,
+                    None,
+                );
+                report.count(&row.path, &outcome);
+                assert!(
+                    report.looked as i64 <= held,
+                    "the pass handed out row {} again: it would never end",
+                    row.id
+                );
                 record(&db.0.lock().unwrap(), row.id, &outcome).unwrap();
             }
         }
+        report
+    }
+
+    /// A pass over the real files. Returns what is marked afterwards, as
+    /// (id, reason).
+    fn check(db: &Db) -> Vec<(i64, String)> {
+        pass_through(db, |path| std::fs::File::open(path));
         let conn = db.0.lock().unwrap();
         failures(&conn)
             .unwrap()
@@ -1188,8 +1295,8 @@ mod tests {
         // A marked row is left alone, so another pass changes nothing.
         assert_eq!(check(&db), [short, shut.clone()]);
 
-        accept(&db, 1).unwrap();
-        accept(&db, 2).unwrap();
+        take(&db, 1).unwrap();
+        take(&db, 2).unwrap();
         // The pass after the press, and the one after that.
         assert_eq!(check(&db), []);
         assert_eq!(check(&db), []);
@@ -1404,9 +1511,14 @@ mod tests {
         let next: Vec<i64> = Pass::begin(&conn).unwrap().rest.collect();
         assert_eq!(next, [2, 1], "both are taken again, in the order they had");
 
+        let film = dir.join("film.wav");
+        let named = vec![Unread {
+            path: film.to_string_lossy().into_owned(),
+            why: "the device is not ready".into(),
+        }];
         let mut report = Report::default();
         assert!(
-            !report.count(&not_read),
+            !report.count(&film, &not_read),
             "there is nothing to show on a row"
         );
         assert_eq!(
@@ -1414,16 +1526,25 @@ mod tests {
             Report {
                 looked: 1,
                 unread: 1,
+                unread_files: named.clone(),
                 ..Report::default()
             }
         );
-        // One of each of the others, to see none of them lands in its place.
-        assert!(!report.count(&Outcome::Passed {
-            sha256: "aa".into()
-        }));
-        assert!(!report.count(&Outcome::Missing));
-        assert!(report.count(&Outcome::Changed));
-        assert!(report.count(&Outcome::Unreadable("it will not open any more".into())));
+        // One of each of the others, to see none of them lands in its place,
+        // or is named as a file that was not read.
+        let other = dir.join("other.wav");
+        assert!(!report.count(
+            &other,
+            &Outcome::Passed {
+                sha256: "aa".into()
+            }
+        ));
+        assert!(!report.count(&other, &Outcome::Missing));
+        assert!(report.count(&other, &Outcome::Changed));
+        assert!(report.count(
+            &other,
+            &Outcome::Unreadable("it will not open any more".into())
+        ));
         assert_eq!(
             report,
             Report {
@@ -1432,9 +1553,102 @@ mod tests {
                 failed: 2,
                 missing: 1,
                 unread: 1,
+                unread_files: named,
                 more: false
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that fails every read, a bad sector under it, is never marked
+    /// (D205), and the release build has no console and no log. So the report
+    /// carries which files were not read and why, for the line that ends a
+    /// check and for the quiet pass: a count alone would tell a person that a
+    /// file is going bad and not which. The first few are named and the rest
+    /// counted, since the library shows them in one notice.
+    #[test]
+    fn a_file_that_was_not_read_is_named_in_the_report() {
+        let dir = scratch("named");
+        let mut report = Report::default();
+        let crc = "Data error (cyclic redundancy check). (os error 23)";
+        for n in 1..=UNREAD_NAMED + 2 {
+            report.count(
+                &dir.join(format!("film {n}.mp4")),
+                &Outcome::NotRead(crc.into()),
+            );
+        }
+        assert_eq!(report.unread, UNREAD_NAMED + 2, "every one is counted");
+        let names: Vec<&str> = report
+            .unread_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        let first: Vec<String> = (1..=UNREAD_NAMED)
+            .map(|n| {
+                dir.join(format!("film {n}.mp4"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, first, "the first of them are named, in order");
+        assert!(report.unread_files.iter().all(|f| f.why == crc));
+
+        // As the library is sent it: `doneLine` and `quietLine` in
+        // src/lib/integrity.ts read these names.
+        let sent = serde_json::to_value(&report).unwrap();
+        assert_eq!(sent["unread"], UNREAD_NAMED + 2);
+        assert_eq!(sent["unread_files"][0]["path"], first[0].as_str());
+        assert_eq!(sent["unread_files"][0]["why"], crc);
+        assert_eq!(sent["unread_files"].as_array().unwrap().len(), UNREAD_NAMED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole road, with a real file: a pass over a library where another
+    /// program holds one file. The row is left as it was, the other file is
+    /// checked, and what comes out names the held file with what the system
+    /// said about it.
+    #[test]
+    fn a_pass_names_the_file_it_could_not_read_and_checks_the_rest() {
+        let dir = scratch("pass-names");
+        let db = Db(Mutex::new(library(&dir)));
+        std::fs::write(dir.join("held.wav"), wav(2.0, 1)).unwrap();
+        std::fs::write(dir.join("free.wav"), wav(2.0, 2)).unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "held.wav", None, None);
+            row(&conn, 2, 1, "free.wav", None, None);
+        }
+        let before = written(&db.0.lock().unwrap());
+        let held = dir.join("held.wav");
+        let in_use = "it is being used by another process";
+        let report = pass_through(&db, |path| {
+            if path == held {
+                Err(std::io::Error::other(in_use))
+            } else {
+                std::fs::File::open(path)
+            }
+        });
+        assert_eq!(
+            (report.looked, report.passed, report.unread, report.failed),
+            (2, 1, 1, 0)
+        );
+        assert_eq!(
+            report.unread_files,
+            [Unread {
+                path: held.to_string_lossy().into_owned(),
+                why: in_use.into()
+            }]
+        );
+        {
+            let conn = db.0.lock().unwrap();
+            assert_eq!(written(&conn)[0], before[0], "the held row is untouched");
+            assert!(failures(&conn).unwrap().is_empty(), "and nothing is marked");
+        }
+
+        // Let go, the next pass reads it and has nothing to name.
+        let report = pass_through(&db, |path| std::fs::File::open(path));
+        assert_eq!((report.passed, report.unread), (2, 0));
+        assert!(report.unread_files.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

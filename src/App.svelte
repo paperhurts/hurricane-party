@@ -10,7 +10,7 @@
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
-  import { doneLine, type Report } from "./lib/integrity";
+  import { doneLine, quietLine, type Report } from "./lib/integrity";
   import { between, placeFor, type Place } from "./lib/rows";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
@@ -379,6 +379,20 @@
     }
   }
 
+  /**
+   * The quiet pass could not read a file (D205). Nothing is marked for a
+   * read that failed, so this line is where it is named, with any before it.
+   * A check a person asked for is not talked over, since it names them itself
+   * when it ends, and neither is an offer already up; the next launch says
+   * it again.
+   */
+  function quietDone(r: Report) {
+    const said = quietLine(r);
+    if (!said || checking) return;
+    if (pendingDelete.length || pendingPrune || pendingAudio || swapOffer) return;
+    notice = said;
+  }
+
   /** Check every file now, for the day before a storm. */
   async function checkNow() {
     checking = true;
@@ -583,6 +597,9 @@
         // a pass does not look at those files again.
         notice = doneLine(e.payload, failures.length);
       }),
+      // The quiet pass after launch speaks through its marks, except for a
+      // file it could not read, which has none (D205).
+      listen<Report>("integrity:quiet", (e) => quietDone(e.payload)),
       // A root's watch saw files leave (#111): counted and offered, the way
       // a click on the root offers it, never dropped.
       listen<{ root_id: number; root: string; missing: number }>("library-watched", (e) => watchedGone(e.payload)),
