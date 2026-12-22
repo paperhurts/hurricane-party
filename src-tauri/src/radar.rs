@@ -284,18 +284,45 @@ fn times_from(v: &serde_json::Value) -> Vec<i64> {
     t
 }
 
+/// Where the loop ends: the newest time the service lists, passing over any
+/// that stands more than the loop's length ahead of the time before it.
+///
+/// The invariant: one time cannot put every other frame out of the loop. A
+/// time that far ahead of the rest of the list would do exactly that, so it
+/// is not fetched and nothing is dropped on its word (D208). It is judged by
+/// the list it came in and not by the clock, which may itself be wrong; a
+/// time alone in the list has nothing to be judged by and is the end.
+fn loop_end(available: &[i64]) -> Option<i64> {
+    let mut times = available.to_vec();
+    times.sort_unstable();
+    times.dedup();
+    while let [.., before, last] = times[..] {
+        if last.saturating_sub(before) <= WINDOW_MS {
+            break;
+        }
+        times.pop();
+    }
+    times.last().copied()
+}
+
 /// Which of the service's frames to fetch: the newest first, each at least
 /// `SPACING_MS` from every frame kept or cached, within `WINDOW_MS` of the
-/// newest, no more than `CACHE_FRAMES` in all. Oldest first.
+/// loop's end, no more than `CACHE_FRAMES` in all. Oldest first.
 fn pick_frames(available: &[i64], cached: &[i64]) -> Vec<i64> {
-    let Some(newest) = available.iter().chain(cached).max().copied() else {
+    // The end is the service's to say, never the cache's: a frame cached
+    // ahead of everything listed cannot hold the listed ones back.
+    let Some(end) = loop_end(available) else {
         return Vec::new();
     };
-    let start = newest - WINDOW_MS;
+    let start = end.saturating_sub(WINDOW_MS);
     let mut kept: Vec<i64> = cached.iter().copied().filter(|t| *t >= start).collect();
     let mut fetch = Vec::new();
-    for &t in available.iter().rev().filter(|t| **t >= start) {
-        if kept.iter().all(|k| (k - t).abs() >= SPACING_MS) {
+    for &t in available
+        .iter()
+        .rev()
+        .filter(|t| (start..=end).contains(*t))
+    {
+        if kept.iter().all(|k| k.abs_diff(t) >= SPACING_MS as u64) {
             kept.push(t);
             fetch.push(t);
         }
@@ -308,17 +335,18 @@ fn pick_frames(available: &[i64], cached: &[i64]) -> Vec<i64> {
     fetch
 }
 
-/// Which cached frames have fallen out of the loop.
-fn stale_frames(cached: &[i64]) -> Vec<i64> {
-    let Some(newest) = cached.iter().max().copied() else {
-        return Vec::new();
-    };
+/// Which cached frames have fallen out of the loop that ends at `end`
+/// ([`loop_end`], the same end the fetch was picked by): those more than its
+/// length behind it, and those past its newest `CACHE_FRAMES`. The cache's
+/// own newest frame is never what the others are measured against.
+fn stale_frames(cached: &[i64], end: i64) -> Vec<i64> {
+    let start = end.saturating_sub(WINDOW_MS);
     let mut by_age: Vec<i64> = cached.to_vec();
     by_age.sort_unstable_by(|a, b| b.cmp(a));
     by_age
         .iter()
         .enumerate()
-        .filter(|(i, t)| *i >= CACHE_FRAMES || **t < newest - WINDOW_MS)
+        .filter(|(i, t)| *i >= CACHE_FRAMES || **t < start)
         .map(|(_, t)| *t)
         .collect()
 }
@@ -395,9 +423,23 @@ impl Recolour {
 
     /// A frame from the service, redrawn: the same size, transparent where
     /// there is nothing to show, the ramp's colour everywhere else.
-    fn frame(&mut self, png_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    ///
+    /// The invariant: a frame is `size`, the size that was asked for, or it
+    /// is refused on its header, before anything is decoded. What a picture
+    /// says of itself never sizes a buffer here (D208).
+    fn frame(&mut self, png_bytes: &[u8], size: (u32, u32)) -> Result<Vec<u8>, String> {
         let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
         dec.set_transformations(png::Transformations::normalize_to_color8());
+        let claimed = dec
+            .read_header_info()
+            .map_err(|e| format!("not a picture: {e}"))?
+            .size();
+        if claimed != size {
+            return Err(format!(
+                "the radar service sent a picture {} x {}, not the {} x {} asked for",
+                claimed.0, claimed.1, size.0, size.1
+            ));
+        }
         let mut reader = dec.read_info().map_err(|e| format!("not a picture: {e}"))?;
         let mut buf = vec![0; reader.output_buffer_size().ok_or("picture too large")?];
         let info = reader
@@ -408,12 +450,11 @@ impl Recolour {
             png::ColorType::Rgb => 3,
             other => return Err(format!("unexpected picture format {other:?}")),
         };
-        let (w, h) = (info.width, info.height);
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        for (i, px) in buf[..(w * h) as usize * channels]
-            .chunks_exact(channels)
-            .enumerate()
-        {
+        // In usize, and of the size checked above: the decoder holds a
+        // picture's first frame to the size its header gives.
+        let pixels = size.0 as usize * size.1 as usize;
+        let mut out = vec![0u8; pixels * 4];
+        for (i, px) in buf.chunks_exact(channels).take(pixels).enumerate() {
             if channels == 4 && px[3] == 0 {
                 continue;
             }
@@ -427,7 +468,7 @@ impl Recolour {
         }
         let mut png_out = Vec::new();
         {
-            let mut enc = png::Encoder::new(&mut png_out, w, h);
+            let mut enc = png::Encoder::new(&mut png_out, size.0, size.1);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
             let mut wr = enc.write_header().map_err(|e| e.to_string())?;
@@ -658,14 +699,18 @@ async fn refresh(app: &AppHandle, centre: &Centre) -> Result<(), String> {
         if !bytes.starts_with(b"\x89PNG") {
             return Err("the radar service sent something other than a picture".into());
         }
-        let out = recolour.frame(&bytes)?;
+        let out = recolour.frame(&bytes, (FRAME_W, FRAME_H))?;
         let tmp = dir.join(format!("{t}.part"));
         std::fs::write(&tmp, out).map_err(|e| format!("could not save a radar frame: {e}"))?;
         std::fs::rename(&tmp, dir.join(format!("{t}.png")))
             .map_err(|e| format!("could not save a radar frame: {e}"))?;
     }
-    for t in stale_frames(&cached_times(&dir)) {
-        let _ = std::fs::remove_file(dir.join(format!("{t}.png")));
+    // Measured against what the service lists now. When it lists nothing,
+    // nothing has fallen out of the loop.
+    if let Some(end) = loop_end(&available) {
+        for t in stale_frames(&cached_times(&dir), end) {
+            let _ = std::fs::remove_file(dir.join(format!("{t}.png")));
+        }
     }
     Ok(())
 }
@@ -830,14 +875,75 @@ mod tests {
     fn frames_past_the_loop_are_dropped() {
         let m = 60_000;
         let cached: Vec<i64> = (0..30).map(|i| i * 10 * m).collect();
-        let gone = stale_frames(&cached);
         let newest = *cached.last().unwrap();
+        let gone = stale_frames(&cached, newest);
         for t in &cached {
             let kept = !gone.contains(t);
             let rank = cached.iter().filter(|x| *x > t).count();
             assert_eq!(kept, rank < CACHE_FRAMES && *t >= newest - WINDOW_MS, "{t}");
         }
-        assert!(stale_frames(&[]).is_empty());
+        assert!(stale_frames(&[], newest).is_empty());
+    }
+
+    #[test]
+    fn one_time_ahead_of_the_rest_neither_empties_the_loop_nor_pins_it() {
+        let m = 60_000;
+        let now: i64 = 1_789_316_528_000;
+        // A full loop cached, a frame every ten minutes up to ten minutes
+        // ago, and the service listing its two hours, the newest just out.
+        let cached: Vec<i64> = (1..=24).rev().map(|i| now - i * 10 * m).collect();
+        let listed: Vec<i64> = (0..18).rev().map(|i| now - i * 7 * m).collect();
+        let honest = pick_frames(&listed, &cached);
+        assert_eq!(honest, vec![now]);
+        let mut after = cached.clone();
+        after.extend(&honest);
+
+        // The same list with one more row, stamped ahead of the real ones.
+        for ahead in [WINDOW_MS + 1, 6 * 60 * m, 365 * 24 * 60 * m] {
+            let stray = now + ahead;
+            let mut with_stray = listed.clone();
+            with_stray.push(stray);
+            assert_eq!(loop_end(&with_stray), Some(now), "{ahead}");
+            // It is not fetched, and what is fetched is what would be
+            // without it.
+            assert_eq!(pick_frames(&with_stray, &cached), honest, "{ahead}");
+            // Nothing is dropped on its word: only the one frame the real
+            // newest pushed out of the loop.
+            assert_eq!(
+                stale_frames(&after, loop_end(&with_stray).unwrap()),
+                vec![now - 240 * m],
+                "{ahead}"
+            );
+        }
+
+        // A stray already in the cache, saved before this rule and the real
+        // frames dropped for it: the list still says where the loop ends, so
+        // the real ones are fetched again and kept.
+        let stray = now + 6 * 60 * m;
+        let refill = pick_frames(&listed, &[stray]);
+        assert_eq!(refill.len(), 9, "every other one of the 18 listed");
+        assert_eq!(refill.last(), Some(&now));
+        let mut refilled = vec![stray];
+        refilled.extend(&refill);
+        assert!(stale_frames(&refilled, now).is_empty());
+
+        // A time alone in the list has nothing to be judged by; one exactly
+        // the loop's length ahead is still in a loop with the one before it;
+        // and two strays, each alone, are both passed over.
+        assert_eq!(loop_end(&[stray]), Some(stray));
+        assert_eq!(loop_end(&[now, now + WINDOW_MS]), Some(now + WINDOW_MS));
+        assert_eq!(
+            loop_end(&[now - 7 * m, now, stray, stray + WINDOW_MS + 1]),
+            Some(now)
+        );
+        assert_eq!(loop_end(&[]), None);
+        // Nothing listed: nothing to fetch, whatever is cached.
+        assert!(pick_frames(&[], &cached).is_empty());
+        // A time no clock ever read is still only arithmetic: the timer
+        // that runs this must not die of it.
+        assert_eq!(loop_end(&[i64::MIN, i64::MAX]), Some(i64::MIN));
+        assert_eq!(pick_frames(&[i64::MIN, i64::MAX], &[now]), vec![i64::MIN]);
+        assert!(stale_frames(&[now], i64::MIN).is_empty());
     }
 
     #[test]
@@ -878,7 +984,7 @@ mod tests {
                 .unwrap();
         }
         let mut r = Recolour::new();
-        let out = r.frame(&src).unwrap();
+        let out = r.frame(&src, (3, 1)).unwrap();
         let mut dec = png::Decoder::new(std::io::Cursor::new(out));
         dec.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = dec.read_info().unwrap();
@@ -893,7 +999,79 @@ mod tests {
         );
         assert!(buf[7] > 150);
         assert_eq!(buf[11], 0, "light returns are left out");
-        assert!(r.frame(b"not a png").is_err());
+        assert!(r.frame(b"not a png", (3, 1)).is_err());
+    }
+
+    /// A PNG that is only its header: the signature and an IHDR that says
+    /// `w` x `h`, eight-bit RGBA, with no picture after it.
+    fn header_only(w: u32, h: u32) -> Vec<u8> {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for b in bytes {
+                c ^= u32::from(*b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([8, 6, 0, 0, 0]);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(13u32.to_be_bytes());
+        png.extend(&ihdr);
+        png.extend(crc(&ihdr).to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn a_frame_that_is_not_the_size_asked_for_is_refused_on_its_header() {
+        let asked = (FRAME_W, FRAME_H);
+        let mut r = Recolour::new();
+        // Only a header, one pixel too wide. It is refused for its size,
+        // which nothing but the header gives: so before a buffer is made on
+        // the header's word, and before there is anything to decode.
+        let e = r.frame(&header_only(551, 1044), asked).unwrap_err();
+        assert!(
+            e.contains("551 x 1044, not the 550 x 1044 asked for"),
+            "{e}"
+        );
+        // The same for a header that claims 40 GB of pixels, and for the
+        // one whose byte count wraps a u32 to nothing.
+        for (w, h) in [(100_000, 100_000), (32_768, 32_768), (1044, 550)] {
+            let e = r.frame(&header_only(w, h), asked).unwrap_err();
+            assert!(e.contains("not the 550 x 1044 asked for"), "{w} x {h}: {e}");
+        }
+        // A whole picture of another size is refused the same way.
+        let mut small = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut small, 3, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0; 12]).unwrap();
+        }
+        let e = r.frame(&small, asked).unwrap_err();
+        assert!(e.contains("3 x 1, not the 550 x 1044 asked for"), "{e}");
+        // And one the size that was asked for is redrawn at that size.
+        let mut whole = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut whole, FRAME_W, FRAME_H);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![0; (FRAME_W * FRAME_H * 4) as usize])
+                .unwrap();
+        }
+        let out = r.frame(&whole, asked).unwrap();
+        let dec = png::Decoder::new(std::io::Cursor::new(out));
+        assert_eq!(dec.read_info().unwrap().info().size(), asked);
     }
 
     #[test]
@@ -932,7 +1110,7 @@ mod tests {
             let picked = pick_frames(&times, &[]);
             let newest = *picked.last().unwrap();
             let bytes = egress::get(&frame_url(&site, newest)).await.unwrap();
-            let out = Recolour::new().frame(&bytes).unwrap();
+            let out = Recolour::new().frame(&bytes, (FRAME_W, FRAME_H)).unwrap();
             let dir = std::env::temp_dir().join("hp-radar-live");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("source.png"), &bytes).unwrap();
@@ -944,7 +1122,7 @@ mod tests {
                     let b = egress::get(&frame_url(&site, *t)).await.unwrap();
                     std::fs::write(
                         Path::new(&loop_dir).join(format!("{t}.png")),
-                        r.frame(&b).unwrap(),
+                        r.frame(&b, (FRAME_W, FRAME_H)).unwrap(),
                     )
                     .unwrap();
                 }
