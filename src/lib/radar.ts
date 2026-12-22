@@ -6,7 +6,8 @@
 // The safety rule from theme.md is this module's whole reason to be pure and
 // tested: cached weather must never look current. The age is always in the
 // words, and past the staleness line, or when the last fetch failed, the
-// words and the backdrop say so.
+// words and the backdrop say so. Where the clock cannot vouch for an age,
+// the words say that in its place, and the loop is not called live (D208).
 
 import tokens from "../../design/tokens.json";
 import type { WindowName } from "./skin";
@@ -47,8 +48,18 @@ export type RadarStatus = {
 /** How old the newest frame may be before it is stale: the tokens'. */
 export const STALE_MS = tokens.themes.cone.radar.staleAfterSeconds * 1000;
 
-/** `live` is fresh and refreshing; `stale` is past the line; `offline` is the
- * last fetch failing, whatever the age; `none` is nothing to show. */
+/** How far ahead of this machine's clock a time may be and still be taken at
+ * its word. A window reads the clock every twenty seconds and a clock is set
+ * right by a little now and then, so a little is nothing; past it the clock
+ * is behind, or has been put back, and an age read off it would be too young. */
+export const CLOCK_SLACK_MS = 5 * 60000;
+
+/** What stands where the age would, when the age cannot be told (D208). */
+export const AGE_UNKNOWN = "age unknown";
+
+/** `live` is fresh and refreshing; `stale` is past the line, or of an age
+ * the clock cannot vouch for; `offline` is the last fetch failing, whatever
+ * the age; `none` is nothing to show. */
 export type RadarState = "live" | "stale" | "offline" | "none";
 
 export type Readout = {
@@ -88,21 +99,31 @@ export function readout(status: RadarStatus | null, now: number, timeZone?: stri
     return { state: "none", text: "RADAR · PICK YOUR RADAR IN THE LIBRARY", short: "NO RADAR", warn: false };
   }
   const id = status.centre.label;
-  const failed = !!status.last_error && (status.last_attempt_ms ?? 0) >= (status.last_ok_ms ?? 0);
+  // The last fetch failed if it left an error, which every success clears
+  // (`radar.rs`). Never by which of two stamps is the later: a clock put
+  // back since the last success reverses them, and OFFLINE went unsaid.
+  const failed = !!status.last_error;
   const newest = status.frames.length ? status.frames[status.frames.length - 1].time_ms : null;
   if (newest === null) {
     const why = failed ? "OFFLINE" : status.last_attempt_ms ? "NO RAIN DATA YET" : "FETCHING";
     return { state: failed ? "offline" : "none", text: `RADAR · ${id} · NO DATA · ${why}`, short: "NO DATA", warn: failed };
   }
+  // The invariant: an age is said, and a loop is LIVE, only when the clock
+  // can vouch for it (D208). Every time here was in the past when it was
+  // written down, the frame's by the service and the fetches' by this
+  // machine. So one that is ahead of the clock means the clock is behind
+  // the loop or has gone backwards, and the age read off it, "just now",
+  // would be the youngest there is for a loop that may be days old.
+  const ahead = [newest, status.last_ok_ms, status.last_attempt_ms].some((t) => t != null && t - now > CLOCK_SLACK_MS);
   const old = now - newest;
-  const stale = old > STALE_MS;
+  const stale = ahead || old > STALE_MS;
   const state: RadarState = failed ? "offline" : stale ? "stale" : "live";
   const label = failed ? "OFFLINE" : stale ? "STALE" : "LIVE";
-  const a = age(old);
+  const a = ahead ? AGE_UNKNOWN : age(old);
   return {
     state,
     text: `RADAR · ${id} · ${clock(newest, timeZone)} · ${a} · ${label}`,
-    short: a === "just now" ? "NOW" : a.replace(" old", "").replace(" ", "").toUpperCase() + " OLD",
+    short: ahead ? "AGE ?" : a === "just now" ? "NOW" : a.replace(" old", "").replace(" ", "").toUpperCase() + " OLD",
     warn: state !== "live",
   };
 }
@@ -134,7 +155,9 @@ export function issued(alert: RadarAlert, timeZone?: string): string {
   return Number.isFinite(t) ? `issued ${clock(t, timeZone)}` : "";
 }
 
-/** Whether the alerts are too old to be read as current. */
+/** Whether the alerts are too old to be read as current, or were fetched at
+ * a time ahead of the clock, where how old they are cannot be told. */
 export function alertsStale(status: RadarStatus | null, now: number): boolean {
-  return !status?.alerts_ms || now - status.alerts_ms > STALE_MS;
+  const at = status?.alerts_ms;
+  return !at || now - at > STALE_MS || at - now > CLOCK_SLACK_MS;
 }
