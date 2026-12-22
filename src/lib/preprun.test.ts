@@ -57,10 +57,18 @@ describe("the line a press is answered with is said only while it is true (D212)
     expect(saving(pressed, run(7, { running: 1, paused: 12 }), null)).toBe(LINE);
   });
 
-  it("goes when the last download lands or fails, and is back for a retry", () => {
+  it("goes when the last download lands or fails", () => {
     expect(saving(pressed, run(7, { done: 13 }), null)).toBeNull();
     expect(saving(pressed, run(7, { done: 11, failed: 2 }), null)).toBeNull();
+  });
+
+  it("is back while a failed one is tried again, with the number the press gave it", () => {
+    // Retry 2 failed: it counts the 13 of the press, not the 2 on their way.
     expect(saving(pressed, run(7, { done: 11, queued: 2 }), null)).toBe(LINE);
+    // One of the two retried from the library, the other left failed.
+    expect(saving(pressed, run(7, { done: 11, running: 1, failed: 1 }), null)).toBe(LINE);
+    // Tried again and failed again: gone again.
+    expect(saving(pressed, run(7, { done: 11, failed: 2 }), null)).toBeNull();
   });
 
   it("goes when the run is cancelled whole: there is no run", () => {

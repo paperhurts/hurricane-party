@@ -33,11 +33,13 @@ export function flight(run: Run | null): number {
  * It is said only of the run the press started, while that run is on show
  * here, still has every download the press queued, and has some of them in
  * flight. So it goes when the run is paused whole and comes back when it is
- * resumed; it goes when the last download lands or fails; it goes for good
- * when any of the run is cancelled, since Cancel drops the row (D117) and
- * the run is no longer the one the line counted; and it goes with the run
- * when a person hides that here. A window opened again has pressed nothing,
- * and says nothing.
+ * resumed; it goes when the last download lands or fails, and comes back,
+ * with the number the press gave it, while a failed one is tried again (a
+ * retried run is a run under way, and nothing here tells the two apart); it
+ * goes for good when any of the run is cancelled, since Cancel drops the row
+ * (D117) and the run is no longer the one the line counted; and it goes with
+ * the run when a person hides that here. A window opened again has pressed
+ * nothing, and says nothing.
  *
  * What the window says of a cancelled run instead, if anything, is not
  * decided here: this only ever takes the line away.

@@ -237,8 +237,9 @@ pub struct Progress {
 /// A run is its downloads, so the newest batch with no job left is no run to
 /// show (D212). Cancel drops a job's row (D117) and nothing drops a batch, so
 /// a run cancelled whole is a batch no job points at, and it used to be
-/// tallied as "0 of 0 saved". The run before it is not shown in its place:
-/// that is one the person had moved past.
+/// tallied as "0 of 0 saved". The run before it is not shown in its place,
+/// still downloading or not: that is one the person had moved past, and it
+/// was not shown from the moment of the newer press.
 pub fn latest(conn: &Connection) -> Result<Option<Progress>, DbError> {
     let batch: Option<(i64, bool, i64)> = conn
         .query_row(
@@ -530,8 +531,9 @@ mod tests {
         };
         let shown = || latest(&conn).unwrap().map(|p| (p.id, p.total, p.done));
 
-        // An earlier run that finished, and a run with one saved so far.
-        press(1, &[(1, "done")]);
+        // An earlier run that is still downloading, and a run with one saved
+        // so far.
+        press(1, &[(1, "done"), (10, "queued")]);
         press(2, &[(2, "done"), (3, "running"), (4, "paused")]);
         assert_eq!(shown(), Some((2, 3, 1)));
 
@@ -542,7 +544,9 @@ mod tests {
         assert_eq!(shown(), Some((2, 1, 1)));
 
         // Cancelled whole, whatever each download was doing: no run, and not
-        // the one before it, which still has its rows.
+        // one from before it. Not the last, which still has what it saved,
+        // and not the first, which is still downloading: neither was shown
+        // from the moment of the newer press.
         press(
             3,
             &[(5, "running"), (6, "queued"), (7, "paused"), (8, "failed")],
@@ -562,7 +566,8 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!((rows(1), rows(2), rows(3)), (1, 1, 0));
+        assert_eq!((rows(1), rows(2), rows(3)), (2, 1, 0));
+        assert!(precaching(&conn), "the first run is still downloading");
 
         // The next press is a run again.
         press(4, &[(9, "queued")]);
