@@ -9,7 +9,7 @@
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import Classic from "./Classic.svelte";
-  import { between, placeFor, rowKey } from "../lib/rows";
+  import { addPlan, between, placeFor, rowKey } from "../lib/rows";
 
   /** `item`: the row's own id in a hand list (#252, D197), which may hold a track twice. */
   type Item = {
@@ -169,6 +169,11 @@
   // wants in this list. Tracks already in the list are left alone. The
   // library hears library-changed and re-broadcasts the queue.
   async function addFolder() {
+    // The list ADD was pressed on, held from the press. The dialog and the
+    // scan can be long, and the queue is another list by the end of them if
+    // a row of one was played meanwhile (D120): read after, the folder went
+    // into whichever list that was. Named like REM's and a drag's (D197).
+    const pressed = $state.snapshot(queue);
     const picked = await openDialog({ directory: true, multiple: false, title: "Add a music folder" });
     if (typeof picked !== "string") return;
     try {
@@ -176,24 +181,27 @@
         "add_local_folder",
         { path: picked },
       );
-      let put = 0;
       // A smart playlist takes in whatever its rule matches, so the folder
       // goes to the library and the list fills itself (#165).
-      if (handList && queue.listId != null) {
-        const have = new Set(queue.items.map((t) => t.id));
-        for (const mediaId of r.ids) {
-          if (have.has(mediaId)) continue;
-          await invoke("add_to_playlist", { playlistId: queue.listId, mediaId });
-          put++;
+      const plan = addPlan(pressed, queue, r.ids);
+      let put = 0;
+      if (plan) {
+        try {
+          for (const mediaId of plan.put) {
+            await invoke("add_to_playlist", { playlistId: plan.listId, mediaId });
+            put++;
+          }
+        } finally {
+          // Said even when one of them failed: the rows before it are in.
+          if (put) await emit("library-changed");
         }
-        if (put) await emit("library-changed");
       }
       say(
         r.found === 0
           ? "No audio or video files in that folder."
-          : handList
-            ? `${put} put in ${queue.name}` +
-              (r.ids.length - put > 0 ? `, ${r.ids.length - put} already there` : "") +
+          : plan
+            ? `${put} put in ${plan.name}` +
+              (plan.already > 0 ? `, ${plan.already} already there` : "") +
               (r.added ? `, ${r.added} new to the library` : "")
             : `${r.added} added to the library, ${r.updated} already known`,
       );

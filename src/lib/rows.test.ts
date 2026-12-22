@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { between, placeFor, rowKey } from "./rows";
+import { addPlan, between, placeFor, rowKey, type Drawn } from "./rows";
 
 describe("a row is named by itself (#252)", () => {
   it("tells two copies of one track apart", () => {
@@ -47,5 +47,30 @@ describe("putting a list in order with rows hidden (D143)", () => {
     // A dropped above C, its next showing row: where it already is.
     const { above, below } = between(shown, 1);
     expect(placeFor(1, above, below)).toBeNull();
+  });
+});
+
+describe("ADD puts a folder in the list it was pressed on (D197)", () => {
+  const storm: Drawn = { listId: 7, name: "Storm songs", items: [{ id: 1 }, { id: 2 }] };
+  const other: Drawn = { listId: 9, name: "Dinner", items: [{ id: 3 }] };
+  const library: Drawn = { listId: null, name: "", items: [{ id: 1 }, { id: 2 }, { id: 3 }] };
+
+  it("names that list when the queue is another by the time the scan ends", () => {
+    // ADD on Storm songs; a row of Dinner played while the folder scanned.
+    expect(addPlan(storm, other, [2, 3, 4])).toEqual({ listId: 7, name: "Storm songs", put: [3, 4], already: 1 });
+    // Or the queue went back to the library, which has no list to name.
+    expect(addPlan(storm, library, [2, 3, 4])).toEqual({ listId: 7, name: "Storm songs", put: [3, 4], already: 1 });
+  });
+
+  it("leaves alone what the list holds as last drawn, while the window still shows it", () => {
+    // Track 4 went in by hand while the folder scanned.
+    const later: Drawn = { listId: 7, name: "Storm songs", items: [{ id: 1 }, { id: 2 }, { id: 4 }] };
+    expect(addPlan(storm, later, [2, 3, 4])).toEqual({ listId: 7, name: "Storm songs", put: [3], already: 2 });
+  });
+
+  it("puts nothing in a list when the press was on the library or a smart playlist (#165)", () => {
+    // Even if a hand list is the queue by the end: it is not the one pressed on.
+    expect(addPlan(library, storm, [4])).toBeNull();
+    expect(addPlan({ ...storm, smart: true }, storm, [4])).toBeNull();
   });
 });
