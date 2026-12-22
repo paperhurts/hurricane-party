@@ -43,7 +43,7 @@ function downloads() {
   return { win, heard, through, sent, reached, action, button, other };
 }
 
-describe("a double-click is one press (D210)", () => {
+describe("a double-click is one press (D215)", () => {
   it("takes a click made by itself", () => {
     expect(firstPress({ detail: 1 })).toBe(true);
   });

@@ -1,11 +1,11 @@
-// A double-click is one press (D210). A stop does not hold the windows while
-// the download is ended, so the list is redrawn between the two clicks of a
-// double-click and the second lands on what the first one drew: the Resume
-// where Pause was, the Cancel of the row that moved up, or, when the row that
-// went was the last one in the list, whatever part of the window rose into
-// its place. So a button that acts on downloads takes the first click and
-// drops the rest, and once one has taken a click its window lets no later
-// click of that multi-click reach anything. Both halves come from
+// A double-click is one press (D215). A stop does not hold the windows while
+// the download is ended (D210), so the list is redrawn between the two clicks
+// of a double-click and the second lands on what the first one drew: the
+// Resume where Pause was, the Cancel of the row that moved up, or, when the
+// row that went was the last one in the list, whatever part of the window
+// rose into its place. So a button that acts on downloads takes the first
+// click and drops the rest, and once one has taken a click its window lets no
+// later click of that multi-click reach anything. Both halves come from
 // `firstPresses`, made once for a window: an action is made behind the rule
 // by what it gives back, and is handed the click that asked for it.
 

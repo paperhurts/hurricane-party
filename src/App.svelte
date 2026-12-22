@@ -824,7 +824,7 @@
     }
   }
 
-  // A double-click is one press (D210). An action made with `onPress` is
+  // A double-click is one press (D215). An action made with `onPress` is
   // handed the click that asked for it and is run for the first click of a
   // multi-click and no later one; and once one has run, this window lets no
   // later click of that multi-click reach anything, whatever has been drawn
@@ -834,7 +834,7 @@
 
   /**
    * Make downloads audio only: the way out a warning offers, or a job's own
-   * button. Not run for the second click of a double-click (D210, `onPress`):
+   * button. Not run for the second click of a double-click (D215, `onPress`):
    * on a running row that click found the download the first had just paused,
    * switched it where it stood, and left the first nothing to resume.
    */
@@ -1072,16 +1072,16 @@
   // gets one line that does the same to all of them at once: a Pause button
   // that flickers past while each 40-second job runs is not a way to stop 40.
   //
-  // A double-click is one press (D210). A stop does not wait for the download
-  // to be ended, so the list is redrawn between the two clicks and the second
-  // lands on what the first one drew: the Resume where Pause was, the Cancel
-  // of the row that moved up, or, when the row that went was the last, the
-  // library that rose into its place. Each action here is made with `onPress`:
-  // it is handed the click that asked for it, is not run for the second or a
-  // later click of a multi-click, and once it has run the window lets no later
-  // click of that multi-click reach anything else either. Clearing a finished
-  // row is not one of them: it loses nothing, and Dismiss pressed quickly down
-  // a list of finished rows is how they are cleared.
+  // A double-click is one press (D215). A stop does not wait for the download
+  // to be ended (D210), so the list is redrawn between the two clicks and the
+  // second lands on what the first one drew: the Resume where Pause was, the
+  // Cancel of the row that moved up, or, when the row that went was the last,
+  // the library that rose into its place. Each action here is made with
+  // `onPress`: it is handed the click that asked for it, is not run for the
+  // second or a later click of a multi-click, and once it has run the window
+  // lets no later click of that multi-click reach anything else either.
+  // Clearing a finished row is not one of them: it loses nothing, and Dismiss
+  // pressed quickly down a list of finished rows is how they are cleared.
   /** Clear finished downloads from the list before their five minutes are up. */
   async function dismissJobs(ids: number[]) {
     try {

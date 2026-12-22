@@ -135,15 +135,15 @@
     }
   }
 
-  // A double-click is one press (D210): an action made with `onPress` is run
+  // A double-click is one press (D215): an action made with `onPress` is run
   // for the first click of a multi-click and no later one, and once it has
   // run this window lets no later click of that multi-click reach anything.
   const onPress = firstPresses(window);
 
   /**
    * Pause, resume or retry the run's downloads. Not run for the second click
-   * of a double-click (D210, `onPress`): the Pause does not wait for the
-   * downloads to be ended, so by then Resume is drawn where Pause was.
+   * of a double-click (D215, `onPress`): the Pause does not wait for the
+   * downloads to be ended (D210), so by then Resume is drawn where Pause was.
    */
   const act = onPress(async (action: "pause" | "resume" | "retry") => {
     if (!progress) return;
