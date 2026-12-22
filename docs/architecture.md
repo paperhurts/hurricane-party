@@ -157,7 +157,7 @@ CREATE TABLE jobs (
                 CHECK (stage IN ('probe','download','extract','verify')),
   title         TEXT,                 -- from the probe, so the row reads before it lands
   video_id      TEXT,                 -- the source's id, the [id] in the file name
-  outtmpl       TEXT,                 -- resolved output path, so --continue finds the .part
+  outtmpl       TEXT,                 -- the file this job's own download wrote, once it is whole (D26, D204)
 
   progress      REAL NOT NULL DEFAULT 0,
   bytes_done    INTEGER NOT NULL DEFAULT 0,
@@ -316,6 +316,8 @@ On launch: `UPDATE jobs SET status='queued' WHERE status='running'` — recover 
 | `verify` | Re-hash |
 
 **Never delete `.part` files on startup.** A 2 GB video interrupted at 90% is the case this whole property exists for, and a well-meaning "clean up temp files on launch" pass silently converts resume into restart.
+
+*As built:* the recovery is read from what is on disk, not from `stage`, which only drives what the row shows (`pipeline::import_job`): a finished MP3 is done, a whole source is extracted again, a `.part` is carried on with `--continue` and found by the `[id]` in its name. `outtmpl` is the file a job's own download wrote, written once yt-dlp has finished it. It is what lets the run after a kill clear that source and its cover away, and what stops a job from deleting a file it only found (D204).
 
 ---
 
