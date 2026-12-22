@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { handedBack, levelOf, playAsks, playHeld, playRefusal, playStep, videoState, wearLevel } from "./player";
+import {
+  canPlay,
+  handedBack,
+  hasBegun,
+  levelOf,
+  looked,
+  playAsks,
+  playHeld,
+  playRefusal,
+  playStep,
+  trackSays,
+  videoState,
+  wearLevel,
+  type Handed,
+} from "./player";
 
 describe("a play() that was overtaken is not a failure", () => {
   // What the engine rejects with, checked in Edge: the name is the rule, the
@@ -86,6 +100,139 @@ describe("what the library does with a track Main handed back (D209)", () => {
   it("has Main let go of a track whose row has gone, rather than answer nothing", () => {
     expect(handedBack(7, [other], [other], null)).toEqual({ letGo: 7 });
     expect(handedBack(7, [], [], 8)).toEqual({ letGo: 7 });
+  });
+});
+
+// What an element reads at each moment the engine has something to say, in
+// the order Edge says it. `readyState` is 0 with nothing opened, 1 with the
+// file's metadata, 3 and up once it can play.
+type Moment = { event: string; paused: boolean; failed: boolean; readyState: number };
+
+/**
+ * Main, as far as these rules go: it holds track `held`, its element was
+ * handed that track's file, and at every moment it looks at the element and
+ * says what `trackSays` says, or nothing. Returns everything it said.
+ */
+function said(held: number, moments: Moment[], stopped = false): string[] {
+  let handed: Handed | null = { id: held, begun: false };
+  const out: string[] = [];
+  for (const m of moments) {
+    handed = looked(handed, m.readyState);
+    const word = trackSays(held, stopped, m.paused, m.failed, handed);
+    if (word) out.push(word);
+  }
+  return out;
+}
+
+describe("Main says a track is playing once its element has begun to play it (D214)", () => {
+  // Measured on the pipe: a row whose file had been renamed away, double
+  // clicked. `play` comes when play is asked for, before the file is opened;
+  // `error` 19 ms later.
+  const wontOpen: Moment[] = [
+    { event: "play", paused: false, failed: false, readyState: 0 },
+    { event: "waiting", paused: false, failed: false, readyState: 0 },
+    { event: "error", paused: false, failed: true, readyState: 0 },
+    { event: "pause", paused: true, failed: true, readyState: 0 },
+  ];
+  const opens: Moment[] = [
+    { event: "play", paused: false, failed: false, readyState: 0 },
+    { event: "waiting", paused: false, failed: false, readyState: 0 },
+    { event: "loadedmetadata", paused: false, failed: false, readyState: 1 },
+    { event: "canplay", paused: false, failed: false, readyState: 4 },
+    { event: "playing", paused: false, failed: false, readyState: 4 },
+    { event: "timeupdate", paused: false, failed: false, readyState: 4 },
+  ];
+
+  it("never says playing for a track that will not open", () => {
+    expect(said(7, wontOpen)).not.toContain("playing");
+    expect(said(7, wontOpen)).toEqual(["paused", "paused"]);
+  });
+
+  it("says nothing while the element is opening the track, then playing the moment it can play", () => {
+    expect(said(7, opens)).toEqual(["playing", "playing", "playing"]);
+    // Not paused first: that would put a pause into every change of track.
+    expect(trackSays(7, false, false, false, { id: 7, begun: false })).toBeNull();
+  });
+
+  it("does not rest on the order the engine speaks in", () => {
+    // An element that never opens its file never reads as able to play it.
+    // Whatever else it reads, at whatever event, in whatever order (`error`
+    // before the `play` that was asked for, the engine pausing the element
+    // before it reports the failure), nothing Main says is playing.
+    const reads: Moment[] = [];
+    for (const paused of [false, true])
+      for (const failed of [false, true])
+        for (const readyState of [0, 1, 2]) reads.push({ event: "any", paused, failed, readyState });
+    for (const first of reads)
+      for (const second of reads)
+        for (const third of reads) expect(said(7, [first, second, third])).not.toContain("playing");
+    // And one that opens is heard at `playing` before `canplay`, or with
+    // neither, at the first tick of its clock.
+    expect(said(7, [opens[0], opens[4], opens[3]])).toEqual(["playing", "playing"]);
+    expect(said(7, [opens[0], opens[5]])).toEqual(["playing"]);
+  });
+
+  it("is playing at once on a resume: the element has begun the track already", () => {
+    const begun: Handed = { id: 7, begun: true };
+    expect(trackSays(7, false, true, false, begun)).toBe("paused");
+    // Asked to play again, before the engine has said anything more.
+    expect(trackSays(7, false, false, false, begun)).toBe("playing");
+  });
+
+  it("stays playing through a seek or a stall, where the element's readiness drops mid-song", () => {
+    const seek: Moment[] = [
+      ...opens,
+      { event: "seeking", paused: false, failed: false, readyState: 1 },
+      { event: "timeupdate", paused: false, failed: false, readyState: 1 },
+      { event: "playing", paused: false, failed: false, readyState: 4 },
+    ];
+    expect(said(7, seek)).toEqual(["playing", "playing", "playing", "playing", "playing", "playing"]);
+  });
+
+  it("is paused, not playing, for a track that fails after it began", () => {
+    expect(trackSays(7, false, false, true, { id: 7, begun: true })).toBe("paused");
+  });
+
+  it("knows a track that failed before it began from one that failed mid-song", () => {
+    // The first never said playing, so Main says of it that it would not
+    // open, and it takes the channel on that. The second took the channel
+    // when it played, and a video that has it since keeps it.
+    expect(hasBegun(7, looked({ id: 7, begun: false }, 0))).toBe(false);
+    expect(hasBegun(7, looked(looked({ id: 7, begun: false }, 4), 0))).toBe(true);
+  });
+
+  it("is stopped with nothing held, or stopped by the person, whatever the element reads", () => {
+    expect(trackSays(null, true, true, false, null)).toBe("stopped");
+    expect(trackSays(null, false, false, false, { id: 7, begun: true })).toBe("stopped");
+    expect(trackSays(7, true, false, false, { id: 7, begun: true })).toBe("stopped");
+    expect(said(7, opens, true)).toEqual(opens.map(() => "stopped"));
+  });
+
+  it("says nothing of a track while the element still holds the one before it", () => {
+    // Between taking a track and handing its file over, the element is
+    // still playing the last one: that is not this track playing.
+    const last: Handed = { id: 6, begun: true };
+    expect(hasBegun(7, last)).toBe(false);
+    expect(trackSays(7, false, false, false, last)).toBeNull();
+    expect(trackSays(7, false, false, false, null)).toBeNull();
+    // A pause is a pause, whichever file the element holds.
+    expect(trackSays(7, false, true, false, last)).toBe("paused");
+  });
+
+  it("begins a track only on the element's word that it can play", () => {
+    expect(canPlay(0)).toBe(false);
+    expect(canPlay(1)).toBe(false);
+    expect(canPlay(2)).toBe(false);
+    expect(canPlay(3)).toBe(true);
+    expect(canPlay(4)).toBe(true);
+    expect(looked({ id: 7, begun: false }, 2)).toEqual({ id: 7, begun: false });
+    expect(looked({ id: 7, begun: false }, 3)).toEqual({ id: 7, begun: true });
+    // Begun stays begun, and an element handed nothing has begun nothing.
+    expect(looked({ id: 7, begun: true }, 0)).toEqual({ id: 7, begun: true });
+    expect(looked(null, 4)).toBeNull();
+    expect(hasBegun(null, null)).toBe(false);
+    expect(hasBegun(7, { id: 7, begun: false })).toBe(false);
+    expect(hasBegun(7, { id: 7, begun: true })).toBe(true);
   });
 });
 

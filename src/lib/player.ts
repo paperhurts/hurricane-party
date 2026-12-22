@@ -2,7 +2,8 @@
 // <audio>, the video window with its <video>. An element says less than it
 // seems to. On one that failed to open, `play()` is refused with no event; a
 // `play()` that a newer load or a pause overtook rejects just as a real
-// refusal does; and one built anew starts at full volume. The windows read
+// refusal does; its `play` event says it was asked to play, before it has
+// opened anything; and one built anew starts at full volume. The windows read
 // and drive their element through these, so the rules can be tested without
 // one. A track that failed to open is handed to the library (`playAsks`), and
 // what the library does with it is here beside that (`handedBack`), the one
@@ -89,6 +90,72 @@ export function playRefusal(e: unknown, failed: boolean): string | null {
   const said = typeof e === "object" && e !== null ? (e as { name?: unknown; message?: unknown }) : null;
   if (said?.name === "AbortError") return null;
   return `Couldn't play: ${said?.message ?? String(e)}`;
+}
+
+/**
+ * `HTMLMediaElement.HAVE_FUTURE_DATA`: the element has opened its source and
+ * has the data to play on from where it is. It is where an engine fires
+ * `canplay`, and `playing` for an element that was asked to play.
+ */
+const HAVE_FUTURE_DATA = 3;
+
+/** Whether an element says it can play what it holds. */
+export function canPlay(readyState: number): boolean {
+  return readyState >= HAVE_FUTURE_DATA;
+}
+
+/**
+ * The track whose file Main's element was last handed, and whether the
+ * element has begun to play it.
+ */
+export type Handed = { id: number; begun: boolean };
+
+/**
+ * `handed`, after a look at the element. A track has begun once the element
+ * says it can play it, and stays begun for as long as the element holds that
+ * file: a seek or a stall drops `readyState` in the middle of a song, and the
+ * song is not paused by it. Only the element's own word begins it, read here
+ * from `readyState` whatever event prompted the look, so nothing rests on the
+ * order an engine fires `play`, `canplay`, `playing` and `error` in.
+ */
+export function looked(handed: Handed | null, readyState: number): Handed | null {
+  if (!handed || handed.begun || !canPlay(readyState)) return handed;
+  return { id: handed.id, begun: true };
+}
+
+/** Whether the element has begun to play the track Main holds. */
+export function hasBegun(held: number | null, handed: Handed | null): boolean {
+  return held !== null && handed?.id === held && handed.begun;
+}
+
+/**
+ * What Main says of the track it holds, to the channel, to the other windows
+ * and on its own display; or null, for nothing yet (D214).
+ *
+ * A track is playing once the element has begun to play it, never because it
+ * was asked to. The element's `play` event is the asking: it comes before the
+ * file is opened, so said then, a file that had moved was playing for an
+ * instant, to every client of the channel, until the element's error took it
+ * back. While the element is still opening the track it was asked to play,
+ * the answer is null: the channel and Main's display are told nothing new.
+ * Not playing, which it may never be, and not paused either, which would put
+ * a pause into every change of track for a file that opens. What they said
+ * last stands until the element says which it is. The other windows are told
+ * which track Main holds at once, and that it is playing only on "playing".
+ *
+ * `held` is the id of the track Main holds, `paused` and `failed` are the
+ * element's own, and `handed` is what the element was handed (`looked`).
+ */
+export function trackSays(
+  held: number | null,
+  stopped: boolean,
+  paused: boolean,
+  failed: boolean,
+  handed: Handed | null,
+): PlayState | null {
+  if (held === null || stopped) return "stopped";
+  if (paused || failed) return "paused";
+  return hasBegun(held, handed) ? "playing" : null;
 }
 
 /**

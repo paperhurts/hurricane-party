@@ -5,7 +5,16 @@
   // is playing. Transport arriving from the control pipe lands here too.
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "../lib/media";
-  import { playAsks, playRefusal, playStep } from "../lib/player";
+  import {
+    hasBegun,
+    looked,
+    playAsks,
+    playRefusal,
+    playStep,
+    trackSays,
+    type Handed,
+    type PlayState,
+  } from "../lib/player";
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import Classic from "./Classic.svelte";
   import SpectrumBars from "./SpectrumBars.svelte";
@@ -86,10 +95,16 @@
   }
 
   let track = $state<Track | null>(null);
-  // `playing` follows the element; `stopped` is the transport's own state,
-  // because a paused track and a stopped one both have the element paused.
+  // `playing` follows the element, once it has begun to play the track and
+  // not when it is asked to (`heard`, D214); `stopped` is the transport's own
+  // state, because a paused track and a stopped one both have the element
+  // paused.
   let playing = $state(false);
   let stopped = $state(true);
+  // The track whose file the element was last handed, and whether the
+  // element has begun to play it (`looked`). Not `track`: between taking a
+  // track and handing its file over, the element still holds the last one.
+  let handed: Handed | null = null;
   let pos = $state(0);
   let dur = $state(0);
   let vol = $state(1);
@@ -181,6 +196,8 @@
     if (t.raise) invoke("wm_raise", { label: "main" }).catch(() => {});
     ensureGraph();
     audio.src = await mediaSrc(t.path);
+    // The element holds this track's file from here, and has not begun it.
+    handed = { id: t.id, begun: false };
     // One transport (D69): starting a track pauses a video that is playing.
     // Nothing resumes it; the video window stays on its paused frame.
     emitTo("video", "hp://pause").catch(() => {});
@@ -278,16 +295,57 @@
     remote ? remoteCmd("seek", frac * (remote.duration_s ?? 0)) : seekTo(frac);
   const uiVolume = (frac: number) => (remote ? remoteCmd("volume", frac) : setVol(frac));
 
-  /** Tell every window what is playing, so the library's and the playlist's rows can light up. */
-  function tell() {
-    emit("player:now", { id: track?.id ?? null, playing }).catch(() => {});
+  /**
+   * What Main says of its track right now, or null while the element is
+   * still opening it (`trackSays`, D214). Everything Main says of playing,
+   * to the channel (`push`), to the other windows (`tell`) and on its own
+   * display (`heard`), is this, so none of them says a track is playing
+   * before its element has begun to play it.
+   */
+  function says(): PlayState | null {
+    handed = looked(handed, audio.readyState);
+    return trackSays(track?.id ?? null, stopped, audio.paused, !!audio.error, handed);
   }
 
-  /** Mirror into Rust so the control channel answers `status` truthfully. */
-  function push() {
+  /**
+   * The element has something to say about playing: it was asked to, it
+   * can, it is. Take its word as it stands now, show it and pass it on. A
+   * track resumed has begun, and is playing the moment it is asked; one just
+   * handed over is playing when the element has opened it. Until then the
+   * display and the channel stay as they were, so one that will not open is
+   * never playing, and one that opens is never paused on its way in.
+   */
+  function heard() {
+    const state = says();
+    if (state) {
+      playing = state === "playing";
+      push();
+    }
+    tell();
+  }
+
+  /**
+   * Tell every window which track Main holds, and whether it is playing, so
+   * the library's and the playlist's rows can light up. The track is told at
+   * once, playing or not: the EQ window brings that track's own EQ (#121),
+   * and should have it before the sound starts.
+   */
+  function tell() {
+    emit("player:now", { id: track?.id ?? null, playing: says() === "playing" }).catch(() => {});
+  }
+
+  /**
+   * Mirror into Rust so the control channel answers `status` truthfully.
+   * `unopened` goes with the report of a track that failed before it began:
+   * it never said playing, which is what takes the channel from a video
+   * (D69), so it is said outright (D214).
+   */
+  function push(unopened = false) {
+    const state = says();
+    if (!state) return;
     invoke("report_state", {
       state: {
-        state: !track || stopped ? "stopped" : audio.paused ? "paused" : "playing",
+        state,
         kind: "audio",
         media_id: track?.id ?? null,
         title: track?.title ?? null,
@@ -296,6 +354,7 @@
         pos_s: pos,
         volume: vol,
       },
+      unopened,
     }).catch(() => {});
   }
 
@@ -314,11 +373,13 @@
     // An element that failed is paused here, not left to the engine. Nothing
     // in the spec pauses it: Edge does, for an element in the document, a
     // moment after this event, and one outside a document stays `paused ===
-    // false` for good. The toggle and `push` below both read `paused`, so
-    // left as it was a failed track would toggle to a silent pause where it
-    // should be tried again, and be reported as playing.
+    // false` for good. The toggle reads `paused`, so left as it was a failed
+    // track would toggle to a silent pause where it should be tried again.
     audio.pause();
-    push();
+    // A track that failed before it began was started all the same: a video
+    // was paused for it (D69) and Play on it is the retry (D209), so it has
+    // the channel, as it would have by playing (D214).
+    push(!hasBegun(track.id, handed));
     tell();
     // The library is where the click came from and where the row is; it
     // shows the same words with the way out beside them (#78).
@@ -347,6 +408,7 @@
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
+    handed = null;
     track = null;
     error = null;
     missing = false;
@@ -705,15 +767,17 @@
   crossorigin="anonymous"
   hidden
   onplay={() => {
-    playing = true;
     // One transport (D69), on the element's own event so it holds for
     // every way of starting: this window's button, the pipe, a key. The
     // library's row click already did this; this window's play did not,
     // and a video kept running under a resumed track.
     emitTo("video", "hp://pause").catch(() => {});
-    push();
-    tell();
+    // `play` is the asking, and comes before a file just handed over has
+    // been opened. Whether the track is playing is the element's to say.
+    heard();
   }}
+  onplaying={heard}
+  oncanplay={heard}
   onpause={() => {
     playing = false;
     // Pause, stop, ended, unload: every way of going quiet ends here, so
@@ -729,7 +793,10 @@
   }}
   ontimeupdate={() => {
     pos = audio.currentTime;
-    push();
+    // A tick of the clock while nothing has said playing may be the first
+    // the element says of it: an engine owes no order to its events.
+    if (playing) push();
+    else heard();
   }}
   ondurationchange={() => {
     if (Number.isFinite(audio.duration)) dur = audio.duration;
