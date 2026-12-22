@@ -5,6 +5,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { applyTheme, isWearable } from "./lib/theme";
   import { headline, plan, remaining, type Line, type Picks, type Read, type ReadState } from "./lib/prep";
+  import { pressed } from "./lib/press";
   import { pressure, sayPressure, size, used, type StorageStatus } from "./lib/storage";
   import type { RadarSite, RadarStatus } from "./lib/radar";
   import pockets from "./assets/capybara-seagull-pockets.png";
@@ -134,7 +135,12 @@
     }
   }
 
-  async function act(action: "pause" | "resume" | "retry") {
+  /**
+   * Pause, resume or retry the run's downloads. Not run for the second click
+   * of a double-click (D210, `pressed`): the Pause does not wait for the
+   * downloads to be ended, so by then Resume is drawn where Pause was.
+   */
+  const act = pressed(async (action: "pause" | "resume" | "retry") => {
     if (!progress) return;
     try {
       await invoke<number>("prep_act", { batchId: progress.id, action });
@@ -142,7 +148,7 @@
     } catch (e) {
       error = String(e);
     }
-  }
+  });
 
   function hide() {
     if (!progress) return;
@@ -371,17 +377,17 @@
              pushed either way, and the counts say these are two actions
              rather than one toggle (the owner's call, 2026-09-16). -->
         {#if progress.running + progress.queued + progress.offline}
-          <button class="mini" onclick={() => act("pause")} title="Stop these, and keep what has downloaded">
+          <button class="mini" onclick={(e) => act(e, "pause")} title="Stop these, and keep what has downloaded">
             Pause {progress.running + progress.queued + progress.offline}
           </button>
         {/if}
         {#if progress.paused}
-          <button class="mini" onclick={() => act("resume")} title="Carry on from where they stopped">
+          <button class="mini" onclick={(e) => act(e, "resume")} title="Carry on from where they stopped">
             Resume {progress.paused}
           </button>
         {/if}
         {#if progress.failed}
-          <button class="mini" onclick={() => act("retry")} title="Try the ones that failed again">
+          <button class="mini" onclick={(e) => act(e, "retry")} title="Try the ones that failed again">
             Retry {progress.failed} failed
           </button>
         {/if}

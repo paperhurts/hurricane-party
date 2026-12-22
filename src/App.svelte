@@ -11,6 +11,7 @@
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
   import { between, placeFor, type Place } from "./lib/rows";
+  import { pressed } from "./lib/press";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
   // riding the warning flag. The art is the one place a literal colour is
@@ -823,8 +824,13 @@
     }
   }
 
-  /** Make downloads audio only: the way out a warning offers, or a job's own button. */
-  async function makeAudio(ids: number[]) {
+  /**
+   * Make downloads audio only: the way out a warning offers, or a job's own
+   * button. Not run for the second click of a double-click (D210, `pressed`):
+   * on a running row that click found the download the first had just paused,
+   * switched it where it stood, and left the first nothing to resume.
+   */
+  const makeAudio = pressed(async (ids: number[]) => {
     type Switched = { id: number; outcome: string; leftovers: { path: string; bytes: number }[] };
     pendingAudio = null;
     try {
@@ -853,7 +859,7 @@
     } catch (e) {
       error = String(e);
     }
-  }
+  });
 
   function editCeiling() {
     ceilingGb = storage?.ceiling ? Math.round(storage.ceiling / 1024 ** 3) : null;
@@ -1057,6 +1063,15 @@
   // Cancel drops the job. An import of a playlist is many jobs, so it also
   // gets one line that does the same to all of them at once: a Pause button
   // that flickers past while each 40-second job runs is not a way to stop 40.
+  //
+  // A double-click is one press (D210). A stop does not wait for the download
+  // to be ended, so the list is redrawn between the two clicks and the second
+  // lands on what the first one drew: the Resume where Pause was, the Cancel
+  // of the row that moved up. Each action here is made with `pressed`: it is
+  // handed the click that asked for it, and is not run for the second or a
+  // later click of a multi-click. Clearing a finished row is not one of them:
+  // it loses nothing, and Dismiss pressed quickly down a list of finished rows
+  // is how they are cleared.
   /** Clear finished downloads from the list before their five minutes are up. */
   async function dismissJobs(ids: number[]) {
     try {
@@ -1067,14 +1082,14 @@
     }
   }
 
-  async function jobAction(cmd: "pause_job" | "resume_job" | "cancel_job" | "retry_job", id: number) {
+  const jobAction = pressed(async (cmd: "pause_job" | "resume_job" | "cancel_job" | "retry_job", id: number) => {
     try {
       await invoke(cmd, { id });
     } catch (e) {
       error = String(e);
     }
     refreshJobs();
-  }
+  });
 
   type Import = {
     id: number;
@@ -1102,7 +1117,9 @@
     return [...by.values()].filter((g) => g.left > 0 && g.left + g.done >= 2);
   });
 
-  async function importAction(g: Import, action: "pause" | "resume" | "cancel") {
+  // The rule comes before the question, so a double-click on Cancel the rest
+  // asks once.
+  const importAction = pressed(async (g: Import, action: "pause" | "resume" | "cancel") => {
     if (action === "cancel") {
       const yes = await ask(
         `Cancel the ${g.left} unfinished ${g.left === 1 ? "download" : "downloads"} of "${g.name}"?\n\n` +
@@ -1119,7 +1136,7 @@
       error = String(e);
     }
     refreshJobs();
-  }
+  });
 
   async function newList() {
     const name = prompt("Playlist name")?.trim();
@@ -1804,7 +1821,7 @@
         </button>
       {/if}
       {#if pendingAudio && pendingAudio.notice === notice}
-        <button class="mini" onclick={() => makeAudio(pendingAudio!.ids)} title="Switch to audio only, even one already downloading">
+        <button class="mini" onclick={(e) => makeAudio(e, pendingAudio!.ids)} title="Switch to audio only, even one already downloading">
           {pendingAudio.ids.length === 1 ? "Make it audio only" : "Make them audio only"}
         </button>
       {/if}
@@ -1862,12 +1879,12 @@
               .join(" · ")}
           </span>
           {#if g.running || g.queued}
-            <button class="mini" onclick={() => importAction(g, "pause")}>Pause all</button>
+            <button class="mini" onclick={(e) => importAction(e, g, "pause")}>Pause all</button>
           {/if}
           {#if g.paused}
-            <button class="mini" onclick={() => importAction(g, "resume")}>Resume all</button>
+            <button class="mini" onclick={(e) => importAction(e, g, "resume")}>Resume all</button>
           {/if}
-          <button class="mini ghost" onclick={() => importAction(g, "cancel")}>Cancel the rest</button>
+          <button class="mini ghost" onclick={(e) => importAction(e, g, "cancel")}>Cancel the rest</button>
         </div>
       {/each}
       {#each jobs as j (j.id)}
@@ -1884,22 +1901,22 @@
               {/if}
             {/if}
             {#if j.want_video && j.status !== "done"}
-              <button class="mini" onclick={() => makeAudio([j.id])} title="Download it as audio only instead: a fraction of the space">Audio only</button>
+              <button class="mini" onclick={(e) => makeAudio(e, [j.id])} title="Download it as audio only instead: a fraction of the space">Audio only</button>
             {/if}
             {#if j.status === "failed"}
-              <button class="mini" onclick={() => jobAction("retry_job", j.id)}>Retry</button>
-              <button class="mini ghost" onclick={() => jobAction("cancel_job", j.id)} title="Take it off the list">Dismiss</button>
+              <button class="mini" onclick={(e) => jobAction(e, "retry_job", j.id)}>Retry</button>
+              <button class="mini ghost" onclick={(e) => jobAction(e, "cancel_job", j.id)} title="Take it off the list">Dismiss</button>
             {/if}
             {#if j.status === "queued" || j.status === "running"}
-              <button class="mini" onclick={() => jobAction("pause_job", j.id)} title="Stop, and keep what has downloaded">Pause</button>
-              <button class="mini ghost" onclick={() => jobAction("cancel_job", j.id)} title="Stop, and take it off the list">Cancel</button>
+              <button class="mini" onclick={(e) => jobAction(e, "pause_job", j.id)} title="Stop, and keep what has downloaded">Pause</button>
+              <button class="mini ghost" onclick={(e) => jobAction(e, "cancel_job", j.id)} title="Stop, and take it off the list">Cancel</button>
             {/if}
             {#if j.status === "done"}
               <button class="mini ghost" onclick={() => dismissJobs([j.id])} title="Clear it from this list; the track stays in the library">Dismiss</button>
             {/if}
             {#if j.status === "paused"}
-              <button class="mini" onclick={() => jobAction("resume_job", j.id)} title="Carry on from where it stopped">Resume</button>
-              <button class="mini ghost" onclick={() => jobAction("cancel_job", j.id)} title="Take it off the list">Cancel</button>
+              <button class="mini" onclick={(e) => jobAction(e, "resume_job", j.id)} title="Carry on from where it stopped">Resume</button>
+              <button class="mini ghost" onclick={(e) => jobAction(e, "cancel_job", j.id)} title="Take it off the list">Cancel</button>
             {/if}
           </div>
           {#if j.status === "running"}
