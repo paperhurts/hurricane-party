@@ -869,10 +869,14 @@ pub fn apply_to_list(
 ///
 /// None when the job was stopped in its last moment, after its last child
 /// had gone, when there was nothing to kill: a paused or cancelled job is
-/// not filed in the library or its list, and not marked done. Its file stays
-/// where it is, as a `.part` does, and a Resume finds it finished (D26). The
-/// caller holds the lock from the question to the last write, so no stop
-/// lands between them. Returns the track's id when it landed.
+/// not recorded by its run, not filed in its list, and not marked done. Its
+/// file stays where it is, as a `.part` does. A paused job's row keeps the
+/// folder watch off that file (`watch::unfinished_ids`), and a Resume finds
+/// it finished (D26). A cancelled job has no row, so the watch takes the
+/// file into the library at its next look, as it would one a person put
+/// there (D137), in no list: Cancel deletes nothing (D83, D204). The caller
+/// holds the lock from the question to the last write, so no stop lands
+/// between them. Returns the track's id when it landed.
 fn land(
     conn: &Connection,
     job: &Job,
@@ -1624,11 +1628,13 @@ mod tests {
     }
 
     /// D206: a job stopped in its last moment, when its file was whole and
-    /// there was nothing left to kill, is still a stopped job: its track is
-    /// not put in the library or in its list, and it is not marked done. A
-    /// job still running lands in all three.
+    /// there was nothing left to kill, is still a stopped job: its run does
+    /// not put its track in the library or in its list, and does not mark it
+    /// done. A job still running lands in all three. What the folder watch
+    /// then makes of the file a cancelled job left is the watch's, and under
+    /// test there (`a_paused_downloads_file_waits_and_a_cancelled_ones_comes_in`).
     #[test]
-    fn a_stopped_job_lands_nowhere_and_a_running_one_lands_whole() {
+    fn a_stopped_job_is_not_landed_by_its_run_and_a_running_one_lands_whole() {
         // Never made: recording a track touches no disk.
         let root = std::env::temp_dir().join("hp-206-land");
         let track = pipeline::Track {

@@ -433,7 +433,9 @@ fn look(
 
     // What the library has already, and which downloads are under way, in
     // one hold of the lock: `record_media` runs before a job is marked done,
-    // so a download's file is either still its job's or already a row.
+    // so a download's file is either still its job's or already a row. A
+    // cancelled download has no job: a media file it left is read here as
+    // one a person put in the folder would be (D204, D206).
     let (known, unfinished) = {
         let conn = db.0.lock().unwrap();
         let mut st =
@@ -658,6 +660,41 @@ mod tests {
 
         assert!(carries_id("Song [abc123].webm", &["abc123".into()]));
         assert!(!carries_id("Song abc123.webm", &["abc123".into()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D206, D204: a download stopped with a whole file on disk. Paused, its
+    /// row keeps the file out of the library until a Resume lands it.
+    /// Cancelled, the row is gone and nothing answers for the file, so it
+    /// comes in as any file in the folder does: Cancel deletes nothing.
+    #[test]
+    fn a_paused_downloads_file_waits_and_a_cancelled_ones_comes_in() {
+        let dir = scratch("stopped");
+        let db = library(&dir);
+        std::fs::create_dir(dir.join("youtube")).unwrap();
+        std::fs::write(dir.join("youtube").join("Song [abc123].mp3"), b"x").unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO jobs (id, url, status, video_id, created_at, updated_at)
+                 VALUES (1, 'https://youtu.be/abc123', 'paused', 'abc123', 0, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let seen = look(&db, 1, &dir, &paths(&["youtube"]), &free).unwrap();
+        assert_eq!(seen.added, 0, "a paused download's file");
+        assert!(titles(&db).is_empty());
+
+        // What Cancel does to the row (`jobs::cancel_row`).
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute("DELETE FROM jobs WHERE id = 1 AND status != 'done'", [])
+                .unwrap();
+        }
+        let seen = look(&db, 1, &dir, &paths(&["youtube"]), &free).unwrap();
+        assert_eq!(seen.added, 1, "a cancelled download's file");
+        assert_eq!(titles(&db), ["Song [abc123]"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
