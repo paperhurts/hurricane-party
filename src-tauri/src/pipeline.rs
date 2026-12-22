@@ -38,6 +38,11 @@ pub enum PipelineError {
     BadUrl(String),
     #[error("{0}")]
     Io(String),
+    /// The job was paused or cancelled, and its run found that out between
+    /// two of its children (D206). Not a failure, and never written to the
+    /// row as one: a row that has been stopped takes no ending from its run.
+    #[error("the download was stopped")]
+    Stopped,
 }
 
 /// What a yt-dlp failure says to a person (D112). A failure we recognise leads
@@ -199,7 +204,12 @@ fn with_db<T>(app: &AppHandle, f: impl FnOnce(&rusqlite::Connection) -> T) -> Op
 /// window move.
 fn emit(app: &AppHandle, job_id: Option<i64>, p: Progress) {
     if let Some(id) = job_id {
-        with_db(app, |conn| crate::jobs::set_progress(conn, id, &p).ok());
+        // A write the row refuses is said, not dropped (D206): every job's
+        // last report was refused from the day the queue shipped, and
+        // nothing showed it.
+        if let Some(Err(e)) = with_db(app, |conn| crate::jobs::set_progress(conn, id, &p)) {
+            eprintln!("job {id}: its {} progress was not written: {e}", p.stage);
+        }
     }
     let _ = app.emit("job-progress", p);
 }
@@ -752,17 +762,7 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
     let out = dir.join("cookies.reading.txt");
     let _ = std::fs::remove_file(&out);
 
-    let args: Vec<String> = vec![
-        "--cookies-from-browser".into(),
-        source.spec.clone(),
-        "--cookies".into(),
-        out.to_string_lossy().into_owned(),
-        "--simulate".into(),
-        "--skip-download".into(),
-        "--no-warnings".into(),
-        "--".into(),
-        "https://cookies.invalid/".into(),
-    ];
+    let args = cookie_read_args(&source.spec, &out);
     let (mut rx, _child) = app
         .shell()
         .sidecar("yt-dlp")
@@ -807,6 +807,25 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
             .filter(|l| *l != source.label)
             .collect(),
     })
+}
+
+/// The cookie read's arguments, split out so their shape can be tested
+/// without an app. `IGNORE_CONFIG` and `NO_PLUGIN_DIRS` lead them, as they
+/// lead every other call: this is the call that opens a browser's cookies.
+fn cookie_read_args(spec: &str, out: &Path) -> Vec<String> {
+    vec![
+        IGNORE_CONFIG.into(),
+        NO_PLUGIN_DIRS.into(),
+        "--cookies-from-browser".into(),
+        spec.into(),
+        "--cookies".into(),
+        out.to_string_lossy().into_owned(),
+        "--simulate".into(),
+        "--skip-download".into(),
+        "--no-warnings".into(),
+        "--".into(),
+        "https://cookies.invalid/".into(),
+    ]
 }
 
 /// Put a fresh read where yt-dlp will use it, unless that loses a sign-in
@@ -905,6 +924,43 @@ pub fn cookies_file(app: &AppHandle) -> Option<PathBuf> {
     (p.is_absolute() && p.is_file()).then_some(p)
 }
 
+/// yt-dlp takes its options from what the app passes it and from nowhere
+/// else (D206): this is the first argument of every call, the cookie read
+/// included. Options only: the plugin folders are `NO_PLUGIN_DIRS`' to shut.
+///
+/// Without it yt-dlp also reads a `yt-dlp.conf` in the folder the app was
+/// started from, one beside its own exe, and the person's own under their
+/// profile. So what a person keeps there for their own yt-dlp was applied to
+/// every download here: `--embed-thumbnail`, say, which `download_media`
+/// leaves out because it fails an audio job after its download. And a file
+/// planted beside the app could carry the `--exec` that `validate_url` and
+/// the `--` terminator keep out of argv.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-21) with a config
+/// holding `--verbose` in each of the three places and the probe's own
+/// arguments: each is loaded (`Home config`, `Portable config`, `User
+/// config` in the debug output) without this, and none with it.
+const IGNORE_CONFIG: &str = "--ignore-config";
+
+/// yt-dlp loads no plugins (D206): the second argument of every call,
+/// beside `IGNORE_CONFIG`, which does not cover this.
+///
+/// yt-dlp imports every package it finds in its plugin folders and runs it:
+/// a `yt-dlp-plugins` folder beside its own exe, and the person's own under
+/// their profile. So a folder planted beside the app was the door
+/// `IGNORE_CONFIG` shuts, one over, and as Python rather than one option;
+/// and an extractor a person installed for their own yt-dlp was applied to
+/// every download here.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-21) with
+/// `--ignore-config` first: a module under `%APPDATA%\yt-dlp\plugins`, and
+/// one under `yt-dlp-plugins` beside a copy of the exe, each ran its code on
+/// the probe's arguments and on the cookie read's (with no browser named,
+/// so none was opened), and neither ran with this. A probe of a YouTube
+/// video came back with the same formats with it and without: the bundled
+/// deno and yt-dlp's own solver are not plugins.
+const NO_PLUGIN_DIRS: &str = "--no-plugin-dirs";
+
 /// Args every yt-dlp invocation needs, plus the person's cookies when they
 /// have set some (D112).
 fn ytdlp_base(app: &AppHandle) -> Vec<String> {
@@ -933,12 +989,20 @@ fn ytdlp_args_for(app: &AppHandle, playlists: bool) -> Vec<String> {
 /// video it was queued for, so its file keeps the `[id]` a resume depends on
 /// (D49), and a pasted `watch?v=…&list=…` never turns into forty downloads
 /// nobody asked for.
+///
+/// `IGNORE_CONFIG` and `NO_PLUGIN_DIRS` come first, on every call.
 fn ytdlp_args(cookies: Option<&Path>, playlists: bool, deno: Option<&Path>) -> Vec<String> {
     let runtime = match deno {
         Some(p) => format!("deno:{}", p.to_string_lossy()),
         None => "deno".into(),
     };
-    let mut args: Vec<String> = vec!["--js-runtimes".into(), runtime, "--no-warnings".into()];
+    let mut args: Vec<String> = vec![
+        IGNORE_CONFIG.into(),
+        NO_PLUGIN_DIRS.into(),
+        "--js-runtimes".into(),
+        runtime,
+        "--no-warnings".into(),
+    ];
     if !playlists {
         args.push("--no-playlist".into());
     }
@@ -1042,25 +1106,52 @@ pub(crate) fn validate_url(raw: &str) -> Result<String> {
     }
 }
 
-/// Phase 1 — probe. No download. Cheap enough to run on paste.
+/// Whether a job's run may start its next child (D206): not once its row
+/// has been paused or cancelled. Asked at the head of every stage, so a stop
+/// that landed while the job had no child to kill, after its claim, or
+/// between two stages, starts nothing more. A probe made for no job (a
+/// pasted link) has no row and nothing to ask.
+fn goes_on(app: &AppHandle, job_id: Option<i64>) -> Result<()> {
+    let Some(id) = job_id else {
+        return Ok(());
+    };
+    match with_db(app, |conn| crate::jobs::holds(conn, id)) {
+        Some(true) => Ok(()),
+        _ => Err(PipelineError::Stopped),
+    }
+}
+
 /// Hand a job's current child to the runner's registry, so Pause and Cancel
 /// can stop it (D117). Each stage replaces the last: probe, download, extract.
+///
+/// The row is read again once the child is registered (D206,
+/// `jobs::register`): a stop that came between the stage's first look and
+/// here found no child of this stage to kill, so the stage ends the child
+/// itself and stops.
 fn track_child(
     app: &AppHandle,
     job_id: Option<i64>,
     child: tauri_plugin_shell::process::CommandChild,
-) {
-    if let Some(id) = job_id {
-        app.state::<crate::jobs::Running>()
-            .0
-            .lock()
-            .unwrap()
-            .insert(id, child);
+) -> Result<()> {
+    let Some(id) = job_id else {
+        return Ok(());
+    };
+    let running = app.state::<crate::jobs::Running>();
+    match crate::jobs::register(&running.0, id, child, || goes_on(app, job_id).is_ok()) {
+        Ok(()) => Ok(()),
+        Err(child) => {
+            if let Some(child) = child {
+                crate::jobs::kill(child);
+            }
+            Err(PipelineError::Stopped)
+        }
     }
 }
 
+/// Phase 1 — probe. No download. Cheap enough to run on paste.
 pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Probed> {
     let url = &validate_url(url)?;
+    goes_on(app, job_id)?;
     emit(
         app,
         job_id,
@@ -1092,7 +1183,7 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    track_child(app, job_id, child)?;
 
     let mut json = String::new();
     let mut tail = Tail::new();
@@ -1467,6 +1558,10 @@ async fn download_media(
     want_video: bool,
     root: &Path,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
+    // The probe has ended and its child with it: a Pause or a Cancel since
+    // then had nothing to kill (D206).
+    goes_on(app, job_id)?;
+
     // Grouped by extractor, flat within it (D49).
     //
     // architecture.md's template also nested by `%(uploader)s`, which was
@@ -1530,7 +1625,7 @@ async fn download_media(
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    track_child(app, job_id, child)?;
 
     let mut tail = Tail::new();
     let mut code = 0;
@@ -1804,6 +1899,10 @@ fn own_source(mine: Option<&Path>, found: &Path, root: &Path) -> Option<PathBuf>
 /// and the transcode's scratch. `source` is [`own_source`]'s answer. A job
 /// with none fetched nothing, and deletes nothing (D204).
 ///
+/// That is the whole list (`INTERMEDIATES`, `SIDECARS`). An `.info.json`
+/// under the source's name was on it until D206 and stays now: the app's
+/// yt-dlp no longer reads the config that could make it write one.
+///
 /// It used to sweep every file beside the result that shared its name and
 /// had one of thirteen extensions, whoever had put it there. A person's own
 /// download of the same video, in a folder they had chosen, went with it.
@@ -1846,9 +1945,19 @@ const INTERMEDIATES: [&str; 7] = ["webm", "m4a", "opus", "ogg", "oga", "aac", "w
 
 /// What a download leaves beside its file under the same name: the cover
 /// yt-dlp writes for `--write-thumbnail --convert-thumbnails jpg`, before
-/// and after the conversion; an `.info.json`, which the app never asks for
-/// but a person's own yt-dlp config can; and `extract_mp3`'s scratch.
-const SIDECARS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "info.json", "part.mp3"];
+/// and after the conversion; and `extract_mp3`'s scratch.
+///
+/// Not an `.info.json` (D206). yt-dlp writes one only when it is asked to.
+/// The app never asks, and the person's own yt-dlp config that could ask is
+/// no longer read (`IGNORE_CONFIG`). So one lying beside a download is not
+/// this job's: it is a person's own, or what a download made before D206
+/// under such a config left, and either way it stays.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-22) with the audio
+/// download's own arguments, on a local file by `--enable-file-urls`, and a
+/// config holding `--write-info-json`: one is written without
+/// `IGNORE_CONFIG`, none with it, and none where there is no config at all.
+const SIDECARS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "part.mp3"];
 
 /// Audio/video containers only. Excludes the `.jpg` thumbnail, `.info.json`,
 /// subtitle sidecars, and `.part` files.
@@ -1904,6 +2013,9 @@ async fn extract_mp3(
     if dest == src {
         return Ok(dest); // already an mp3
     }
+    // The download has ended, or was found whole, and no child is running:
+    // a Pause or a Cancel since then had nothing to kill (D206).
+    goes_on(app, job_id)?;
 
     // Write to a scratch name and rename only on success. A killed ffmpeg
     // otherwise leaves a truncated file with the finished name, and the resume
@@ -1996,8 +2108,12 @@ async fn extract_mp3(
         .args(args)
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start ffmpeg: {e}")))?;
-    // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    // Pause and Cancel stop this child (D117). A stop that came as ffmpeg
+    // was starting ends it too (D206), here or in the stop's own hands, and
+    // the run does not leave on the spot: it waits below until ffmpeg has
+    // gone, as it does for one stopped later, so that the scratch is no
+    // longer open in ffmpeg when it is removed.
+    let stopped = track_child(app, job_id, child).err();
 
     let mut tail = Tail::new();
     let mut code = 0;
@@ -2010,19 +2126,39 @@ async fn extract_mp3(
             _ => {}
         }
     }
-    if code != 0 {
-        let _ = std::fs::remove_file(&scratch);
-        return Err(PipelineError::Ffmpeg {
-            code,
-            tail: tail.text(),
-        });
-    }
+    settle_conversion(&scratch, &dest, stopped, code, tail.text())?;
+    Ok(dest)
+}
 
+/// What becomes of a conversion's scratch once ffmpeg has gone: the finished
+/// name when it ended well, and nothing at all otherwise.
+///
+/// `stopped` is a run that was paused or cancelled as ffmpeg started and
+/// ended the child itself (`track_child`, D206). Its scratch goes the way a
+/// failed conversion's does, and however ffmpeg ended: a stop that a short
+/// conversion outran is still a stop, and makes no MP3. Left behind, a
+/// cancelled job's `Song [id].part.mp3` has no row to keep the folder watch
+/// off it (D137), and the library takes a file for a track by its last
+/// extension.
+fn settle_conversion(
+    scratch: &Path,
+    dest: &Path,
+    stopped: Option<PipelineError>,
+    code: i32,
+    tail: String,
+) -> Result<()> {
+    if let Some(stop) = stopped {
+        let _ = std::fs::remove_file(scratch);
+        return Err(stop);
+    }
+    if code != 0 {
+        let _ = std::fs::remove_file(scratch);
+        return Err(PipelineError::Ffmpeg { code, tail });
+    }
     // Atomic on the same volume: after this the name either doesn't exist or
     // refers to a complete file. Never both.
-    std::fs::rename(&scratch, &dest)
-        .map_err(|e| PipelineError::Io(format!("couldn't finalise {}: {e}", dest.display())))?;
-    Ok(dest)
+    std::fs::rename(scratch, dest)
+        .map_err(|e| PipelineError::Io(format!("couldn't finalise {}: {e}", dest.display())))
 }
 
 /// The whole job: probe, fetch, extract, hand back something playable.
@@ -2273,6 +2409,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// D206: a conversion stopped as ffmpeg starts takes its scratch with
+    /// it, as one that failed does, and makes no MP3 even when ffmpeg got
+    /// to the end before the kill reached it. The scratch matters after a
+    /// Cancel: the library claims a file by its last extension, and a
+    /// cancelled job has no row to keep the folder watch off it (D137).
+    #[test]
+    fn a_stopped_conversion_leaves_no_scratch_and_makes_no_mp3() {
+        let tmp = std::env::temp_dir().join("hp-settle-conversion-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let scratch = tmp.join("Song [abc123].part.mp3");
+        let dest = tmp.join("Song [abc123].mp3");
+        let begin = || std::fs::write(&scratch, b"a few frames").unwrap();
+
+        begin();
+        assert!(
+            crate::localimport::claims(&scratch),
+            "which is what the library would make of one left behind"
+        );
+
+        // Stopped, and ffmpeg killed.
+        let ended = settle_conversion(
+            &scratch,
+            &dest,
+            Some(PipelineError::Stopped),
+            1,
+            String::new(),
+        );
+        assert!(matches!(ended, Err(PipelineError::Stopped)));
+        assert!(!scratch.exists(), "the scratch of a stopped conversion");
+        assert!(!dest.exists());
+
+        // Stopped, and ffmpeg ended well before the kill reached it.
+        begin();
+        let ended = settle_conversion(
+            &scratch,
+            &dest,
+            Some(PipelineError::Stopped),
+            0,
+            String::new(),
+        );
+        assert!(matches!(ended, Err(PipelineError::Stopped)));
+        assert!(!scratch.exists());
+        assert!(!dest.exists(), "a stop makes no MP3");
+
+        // Failed, or killed by a stop that came later: as it always was.
+        begin();
+        let ended = settle_conversion(&scratch, &dest, None, 1, "no such codec".into());
+        assert!(matches!(
+            ended,
+            Err(PipelineError::Ffmpeg { code: 1, ref tail }) if tail == "no such codec"
+        ));
+        assert!(!scratch.exists());
+        assert!(!dest.exists());
+
+        // Ended well: the scratch becomes the MP3.
+        begin();
+        settle_conversion(&scratch, &dest, None, 0, String::new()).unwrap();
+        assert!(!scratch.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"a few frames");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Cleanup has to run on every path to a finished file, not just the one
     /// that did the extracting: the resume path can arrive at a converted file
     /// without extracting, and the video path never extracts at all.
@@ -2385,41 +2584,40 @@ mod tests {
 
     /// The resume D26 is for: the job fetched its source, was killed, and
     /// comes back. It finds its own file, by the name its row kept, and
-    /// clears it away as it always did, with the cover and the `.info.json`
-    /// yt-dlp left beside it, at whichever point it was killed. Another
-    /// media file of the same name in that folder stays: the job wrote one,
-    /// and deletes one.
+    /// clears it away as it always did, with the cover yt-dlp left beside
+    /// it, at whichever point it was killed. Another media file of the same
+    /// name in that folder stays: the job wrote one, and deletes one. So
+    /// does an `.info.json` of that name: the app's yt-dlp is never asked
+    /// for one and reads no config that could ask (D206), so it is not this
+    /// download's to clear.
     #[test]
     fn a_job_clears_away_the_file_its_own_download_wrote_and_no_other() {
         let (root, ours, _) = a_chosen_folder("resume");
         let wrote = ours.join("Song [zzz999].webm");
-        let beside = [
-            ours.join("Song [zzz999].jpg"),
-            ours.join("Song [zzz999].info.json"),
-        ];
-        let cover = &beside[0];
+        let cover = ours.join("Song [zzz999].jpg");
+        let info = ours.join("Song [zzz999].info.json");
         let other = ours.join("Song [zzz999].opus");
 
         // Killed between the download and the conversion: the source is found.
-        for f in [&wrote, &beside[0], &beside[1], &other] {
+        for f in [&wrote, &cover, &info, &other] {
             std::fs::write(f, b"x").unwrap();
         }
         let mp3 = make_audio_from(&wrote, Some(&wrote), &root);
         assert!(mp3.exists());
         assert!(!wrote.exists(), "its source goes");
-        for f in &beside {
-            assert!(!f.exists(), "and {} with it", f.display());
-        }
+        assert!(!cover.exists(), "and its cover with it");
         assert!(other.exists(), "the .opus was not the file it wrote");
+        assert!(info.exists(), "nor was the .info.json its download's");
 
         // Killed after the conversion, before clearing up: the MP3 is found,
         // and the source is still known by the name beside it.
         std::fs::write(&wrote, b"x").unwrap();
-        std::fs::write(cover, b"x").unwrap();
+        std::fs::write(&cover, b"x").unwrap();
         tidy_own(&mp3, own_source(Some(&wrote), &mp3, &root).as_deref());
         assert!(mp3.exists());
         assert!(!wrote.exists() && !cover.exists());
         assert!(other.exists());
+        assert!(info.exists(), "at whichever point it was killed");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2718,6 +2916,27 @@ mod tests {
     #[test]
     fn terminator_is_added_per_call_site_not_in_base() {
         assert!(!ytdlp_args(None, false, None).contains(&"--".to_string()));
+    }
+
+    /// D206: yt-dlp takes its options from the app and loads no plugins.
+    /// Every call's arguments begin with the two flags that say so, the
+    /// config files first and the plugin folders second, which the first
+    /// does not cover: a probe, a list probe and a download, with cookies
+    /// and without, and the cookie read, which builds its own.
+    #[test]
+    fn every_yt_dlp_call_ignores_a_config_and_the_plugins_of_the_persons_own() {
+        let leads = ["--ignore-config", "--no-plugin-dirs"];
+        for playlists in [false, true] {
+            for cookies in [None, Some(Path::new(r"C:\keys\cookies.txt"))] {
+                assert_eq!(ytdlp_args(cookies, playlists, None)[..2], leads);
+            }
+        }
+        let read = cookie_read_args("firefox", Path::new(r"C:\data\cookies.reading.txt"));
+        assert_eq!(read[..2], leads);
+        // The rest of the read is what it was: the store it was asked for,
+        // and the address that reaches nobody, last, after the terminator.
+        assert_eq!(read[2..4], ["--cookies-from-browser", "firefox"]);
+        assert_eq!(read[read.len() - 2..], ["--", "https://cookies.invalid/"]);
     }
 
     /// The progress template is pipe-delimited and parsed positionally — never
