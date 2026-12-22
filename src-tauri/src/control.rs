@@ -728,12 +728,19 @@ mod tests {
         assert!(m.active_video);
     }
 
-    /// D214: only the ask takes the channel. A track that fails after the
-    /// person has gone on to a video takes nothing back by failing, however
-    /// late the failure lands, and neither does one they stopped first.
+    /// D214: only the ask takes the channel, and this is the mirror's half
+    /// of that. A plain "paused" or "stopped" from the track takes nothing
+    /// from a video that has the channel (D69), so a track that fails after
+    /// the person has gone on to a video takes nothing back, however late
+    /// the failure lands, for as long as Main reports a failure as a plain
+    /// "paused". That it does is Main's wiring (`onError` in
+    /// `src/windows/Main.svelte`), which no test in this crate can see: this
+    /// one passes whatever Main sends with a failure.
     #[test]
-    fn a_failure_that_lands_late_takes_nothing_from_a_video_started_since() {
+    fn a_plain_paused_from_the_track_takes_nothing_from_a_video_started_since() {
         let mut m = Mirror::default();
+        // The track is started with nothing else playing: the ask is not
+        // taken in, since the track has the channel already.
         m.absorb(says("audio", "paused", Some(3)), true);
         // Still opening when the person clicks a video: the track is paused
         // for it (D69), and the video plays.
@@ -741,7 +748,8 @@ mod tests {
         m.absorb(says("video", "playing", Some(2)), false);
         // The person pauses the video. Play is the video's to resume.
         m.absorb(says("video", "paused", Some(2)), false);
-        // Seconds later the track's file fails to open.
+        // Seconds later the track's file fails to open, which Main reports
+        // as a plain "paused".
         m.absorb(says("audio", "paused", Some(3)), false);
         assert!(m.active_video);
         assert_eq!(m.current().media_id, Some(2));
@@ -766,9 +774,11 @@ mod tests {
     }
 
     /// D214, on the wire. From one playing track to the next the channel
-    /// says no pause; from a video to a track it says the pause the video
-    /// was put in, as from a track to a video it always has; and a track
-    /// that will not open is never playing, wherever it was started from.
+    /// says no pause; from a video to a track that has to be opened it says
+    /// the pause the video was put in, as from a track to a video it always
+    /// has; to a track that had begun, resumed, it says none, as before; and
+    /// a track that will not open is never playing, wherever it was started
+    /// from.
     #[test]
     fn what_a_client_hears_when_a_track_is_started() {
         // A track playing, and another started that opens: Main says
@@ -871,6 +881,49 @@ mod tests {
                 ]
             ),
             ["now audio Some(1)", "playing"]
+        );
+
+        // A video playing, and the track Main holds, paused for it, played
+        // again. It had begun, so it is playing as it is asked, and Main has
+        // no ask to report: the track is named and no state changes, as
+        // before D214. Main sends that playing along with the pause it asks
+        // of the video, so the video's own pause comes after it, from the
+        // side that no longer has the channel, and is not heard.
+        let resumed = |m: &mut Mirror| {
+            heard(
+                m,
+                &[
+                    ("audio", "playing", Some(1), false),
+                    ("audio", "paused", Some(1), false),
+                    ("video", "playing", Some(9), false),
+                ],
+            );
+        };
+        let mut m = Mirror::default();
+        resumed(&mut m);
+        assert_eq!(
+            heard(
+                &mut m,
+                &[
+                    ("audio", "playing", Some(1), false),
+                    ("video", "paused", Some(9), false),
+                ]
+            ),
+            ["now audio Some(1)"]
+        );
+        // Were the video's pause to reach the mirror first, it would be
+        // heard, as it is for a track that has to be opened.
+        let mut m = Mirror::default();
+        resumed(&mut m);
+        assert_eq!(
+            heard(
+                &mut m,
+                &[
+                    ("video", "paused", Some(9), false),
+                    ("audio", "playing", Some(1), false),
+                ]
+            ),
+            ["paused", "now audio Some(1)", "playing"]
         );
     }
 
