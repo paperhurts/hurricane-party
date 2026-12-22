@@ -22,6 +22,17 @@
 //!   `Found` and `upsert` a scan uses. So a download keeps the title and
 //!   artist the pipeline gave it, and a file retagged in place waits for a
 //!   click on its root, as it did before.
+//! - **A file a person removed and kept stays out** (D213). A removal that
+//!   keeps the file records where it is and its size (`library::remove`), and
+//!   a file with no row and a removal on record at its size is left as a
+//!   row's is. A row outranks the record, so a click on the root, Add folder
+//!   and the URL again bring the track back as they did. Another size at
+//!   that path is another file and comes in. The record is dropped once the
+//!   file is gone from a root that is there, at a look that heard something
+//!   leave and at a click on the root (`library::forget_gone`), so the same
+//!   file put back later is a file that appears. Both ask about now: a file
+//!   that left with nobody listening and is back at its size before either
+//!   still has its record, and stays out as any removed file does.
 //! - **Present roots only** (D28). A root that is not there is an unplugged
 //!   drive: its watch ends, its rows stay, and it is watched again when it is
 //!   back. When Windows asks for the drive, the watch lets go of it, and the
@@ -435,12 +446,14 @@ fn look(
     // one hold of the lock: `record_media` runs before a job is marked done,
     // so a download's file is either still its job's or already a row. A
     // cancelled download has no job: a media file it left is read here as
-    // one a person put in the folder would be (D204, D206).
-    let (known, unfinished) = {
+    // one a person put in the folder would be (D204, D206), unless it is a
+    // file a person removed and kept (D213).
+    let (known, removed, unfinished) = {
         let conn = db.0.lock().unwrap();
         let mut st =
             conn.prepare("SELECT filesize FROM media WHERE root_id = ?1 AND relpath = ?2")?;
         let mut known: HashMap<PathBuf, Option<i64>> = HashMap::new();
+        let mut removed: HashMap<PathBuf, i64> = HashMap::new();
         for f in &files {
             let Ok(rel) = f.strip_prefix(root) else {
                 continue;
@@ -450,11 +463,22 @@ fn look(
                     r.get::<_, Option<i64>>(0)
                 })
                 .optional()?;
-            if let Some(size) = size {
-                known.insert(rel.to_path_buf(), size);
+            match size {
+                Some(size) => {
+                    known.insert(rel.to_path_buf(), size);
+                }
+                // The record is asked for only where there is no row, so
+                // whatever writes a row (a scan, a download, a changed size)
+                // brings a track back without knowing the record is there.
+                None => {
+                    let was = crate::library::removed_size(&conn, root_id, &rel.to_string_lossy())?;
+                    if let Some(was) = was {
+                        removed.insert(rel.to_path_buf(), was);
+                    }
+                }
             }
         }
-        (known, unfinished_ids(&conn)?)
+        (known, removed, unfinished_ids(&conn)?)
     };
 
     // Tags are read with the lock let go: a folder of new files is a read of
@@ -473,6 +497,18 @@ fn look(
         };
         let size = std::fs::metadata(f).ok().map(|m| m.len() as i64);
         if size.is_some() && known.get(rel) == Some(&size) {
+            continue;
+        }
+        // A file with no row and a removal on record at its size is neither
+        // read nor held, whichever path brought the look here: its own, its
+        // folder's or the whole root's (D213). Nor is one whose size cannot
+        // be read, as when it has left since the look began: read now it
+        // would be a row again, for a file that is gone. The look that hears
+        // it leave forgets the removal.
+        if removed
+            .get(rel)
+            .is_some_and(|was| size.is_none_or(|size| size == *was))
+        {
             continue;
         }
         if in_use(f) {
@@ -495,6 +531,10 @@ fn look(
     }
     if gone {
         seen.missing = Some(crate::library::missing(&tx, root_id)?.len());
+        // Something left, or may have: a removal whose file is gone from
+        // this root is forgotten, so that file put back later is a file
+        // that appears (D213).
+        crate::library::forget_gone(&tx, root_id)?;
     }
     tx.commit()?;
     Ok(seen)
@@ -724,6 +764,241 @@ mod tests {
         let seen = look(&db, 1, &dir, &paths(&[""]), &free).unwrap();
         assert_eq!(seen.added, 1);
         assert_eq!(seen.missing, Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The partial download left beside the tracks in `four_removed`.
+    fn leftover() -> PathBuf {
+        Path::new("youtube").join("Leftover [zz].webm.part")
+    }
+
+    /// Every removal on record: relpath and size.
+    fn removals(db: &Db) -> Vec<(String, i64)> {
+        let conn = db.0.lock().unwrap();
+        let mut st = conn
+            .prepare("SELECT relpath, filesize FROM removed ORDER BY relpath")
+            .unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    /// The hand test of 2026-12-22 up to the fault (D213): four downloads one
+    /// folder below their root (D49), each its own size, with a partial
+    /// download beside them; all four in the library, then removed as a
+    /// checked selection with their files kept (D83, D84). Returns the root,
+    /// the library and the four files, relative to the root.
+    fn four_removed(name: &str) -> (PathBuf, Db, Vec<PathBuf>) {
+        let dir = scratch(name);
+        let db = library(&dir);
+        std::fs::create_dir(dir.join("youtube")).unwrap();
+        let rels: Vec<PathBuf> = (0..4)
+            .map(|i| Path::new("youtube").join(format!("Song {i} [id{i}].mp3")))
+            .collect();
+        for (i, rel) in rels.iter().enumerate() {
+            std::fs::write(dir.join(rel), vec![b'x'; 10 + i]).unwrap();
+        }
+        std::fs::write(dir.join(leftover()), b"p").unwrap();
+        let seen = look(&db, 1, &dir, &paths(&["youtube"]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (4, 0));
+        {
+            let mut conn = db.0.lock().unwrap();
+            let ids: Vec<i64> = conn
+                .prepare("SELECT id FROM media ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(
+                crate::library::remove_many(&mut conn, &ids).unwrap().len(),
+                4
+            );
+        }
+        assert!(titles(&db).is_empty());
+        // Remembered where the watch will look for them, at the size on disk.
+        let want: Vec<(String, i64)> = rels
+            .iter()
+            .enumerate()
+            .map(|(i, rel)| (rel.to_string_lossy().to_string(), 10 + i as i64))
+            .collect();
+        assert_eq!(removals(&db), want);
+        (dir, db, rels)
+    }
+
+    /// D213, the fault as it was seen: the partial download beside four
+    /// removed tracks is deleted, and the four stay out. By each way a look
+    /// comes to a removed file: the deleted file's own path, the folder
+    /// (which Windows reports once it is next listed, and which brought all
+    /// four back), a removed file's own path while another program has it
+    /// open, and the whole root after an overflow. Not read, and not held
+    /// either: a held file is looked at again every second.
+    #[test]
+    fn a_removed_tracks_file_stays_out_whatever_changes_beside_it() {
+        let (dir, db, rels) = four_removed("removed-stays-out");
+        std::fs::remove_file(dir.join(leftover())).unwrap();
+
+        let closed: &dyn Fn(&Path) -> bool = &free;
+        let open: &dyn Fn(&Path) -> bool = &|_| true;
+        for (way, changed, in_use) in [
+            ("the deleted file's own path", leftover(), closed),
+            ("the folder", PathBuf::from("youtube"), closed),
+            ("a removed file's own path, open", rels[0].clone(), open),
+            ("an overflow", PathBuf::new(), closed),
+        ] {
+            let seen = look(&db, 1, &dir, &BTreeSet::from([changed]), in_use).unwrap();
+            assert_eq!((seen.added, seen.updated), (0, 0), "{way}");
+            assert!(seen.held.is_empty(), "{way}: {:?}", seen.held);
+            assert!(titles(&db).is_empty(), "{way}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213 keeps out the one file, not its folder: what lands beside a
+    /// removed track comes in as it always did (D137), alone.
+    #[test]
+    fn a_file_that_lands_beside_a_removed_one_still_comes_in() {
+        let (dir, db, _) = four_removed("removed-new-beside");
+        std::fs::write(dir.join("youtube").join("New Arrival.mp3"), b"n").unwrap();
+        let seen = look(&db, 1, &dir, &paths(&["youtube"]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (1, 0));
+        assert_eq!(titles(&db), ["New Arrival"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213: a removed file is told by its path and its size, as a row's is.
+    /// Another size at that path is another file, and comes in.
+    #[test]
+    fn a_removed_file_at_another_size_is_another_file() {
+        let (dir, db, rels) = four_removed("removed-other-size");
+        std::fs::write(dir.join(&rels[1]), vec![b'x'; 99]).unwrap();
+        let seen = look(&db, 1, &dir, &paths(&["youtube"]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (1, 0));
+        assert_eq!(titles(&db), ["Song 1 [id1]"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213: the look that hears a removed file leave forgets the removal,
+    /// so the same file put back later is a file that appears (D137). There
+    /// is no row to count as missing: it was removed.
+    #[test]
+    fn a_removed_file_that_left_and_came_back_is_a_file_that_appeared() {
+        let (dir, db, rels) = four_removed("removed-left-and-back");
+        let rel = rels[2].clone();
+        let name = rel.to_string_lossy().to_string();
+        std::fs::remove_file(dir.join(&rel)).unwrap();
+
+        let seen = look(&db, 1, &dir, &BTreeSet::from([rel.clone()]), &free).unwrap();
+        assert_eq!(seen.missing, Some(0));
+        let left = removals(&db);
+        assert_eq!(left.len(), 3, "the three still on disk stay on record");
+        assert!(left.iter().all(|(r, _)| *r != name), "{left:?}");
+
+        // The same bytes, back where they were.
+        std::fs::write(dir.join(&rel), vec![b'x'; 12]).unwrap();
+        let seen = look(&db, 1, &dir, &BTreeSet::from([rel]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (1, 0));
+        assert_eq!(titles(&db), ["Song 2 [id2]"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213: the record is not read where there is a row. A removed track's
+    /// row is back by some other hand (a click on its root, the URL again)
+    /// and is stale: it says 11 bytes where the file, and the removal still
+    /// on record under it, say 10. The row decides, so the file is read
+    /// again as any row's changed file is.
+    #[test]
+    fn a_row_outranks_a_removal() {
+        let (dir, db, rels) = four_removed("removed-row-outranks");
+        let rel = rels[0].clone();
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media (root_id, relpath, kind, title, filesize, added_at)
+                 VALUES (1, ?1, 'audio', 'Back by another hand', 11, 0)",
+                [rel.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let seen = look(&db, 1, &dir, &BTreeSet::from([rel]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (0, 1));
+        assert_eq!(titles(&db), ["Song 0 [id0]"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213: a removed file that leaves while a look is under way is not a
+    /// row again. The look had walked its folder and found it; by the time
+    /// its turn comes its size cannot be read, so it matches no record's
+    /// size, and read from its name alone it would be a row for a file that
+    /// is gone. The new file beside it is looked at first, and that is when
+    /// the removed one is deleted here. The look that then hears it leave
+    /// forgets the removal.
+    #[test]
+    fn a_removed_file_that_leaves_during_a_look_is_not_a_row() {
+        let (dir, db, rels) = four_removed("removed-leaves-mid-look");
+        std::fs::write(dir.join("youtube").join("A New One.mp3"), b"n").unwrap();
+        let leaving = dir.join(&rels[0]);
+        let seen = look(&db, 1, &dir, &paths(&["youtube"]), &|_| {
+            let _ = std::fs::remove_file(&leaving);
+            false
+        })
+        .unwrap();
+        assert!(!leaving.exists());
+        assert_eq!((seen.added, seen.updated), (1, 0));
+        assert_eq!(titles(&db), ["A New One"]);
+        // Nothing was heard leaving, so nothing is forgotten yet.
+        assert_eq!(seen.missing, None);
+        assert_eq!(removals(&db).len(), 4);
+
+        let seen = look(&db, 1, &dir, &BTreeSet::from([rels[0].clone()]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (0, 0));
+        assert_eq!(removals(&db).len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213's cost for a leaving nobody heard (the app closed, the drive
+    /// out): forgetting asks whether the file is there now, not whether it
+    /// ever left. Two removed files leave with no look. One is back at its
+    /// size before anything is heard leaving the root: it still has its
+    /// record, and stays out through what is heard leaving afterwards, by
+    /// its folder and by an overflow. The other is still away when something
+    /// is heard leaving: its removal is forgotten, and put back it is a file
+    /// that appears.
+    #[test]
+    fn a_removed_file_back_before_anything_is_heard_leaving_stays_out() {
+        let (dir, db, rels) = four_removed("removed-left-unheard");
+        let (back, away) = (rels[2].clone(), rels[3].clone());
+        std::fs::remove_file(dir.join(&back)).unwrap();
+        std::fs::remove_file(dir.join(&away)).unwrap();
+
+        // The same bytes, back where they were, and heard arriving.
+        std::fs::write(dir.join(&back), vec![b'x'; 12]).unwrap();
+        let seen = look(&db, 1, &dir, &BTreeSet::from([back.clone()]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated, seen.missing), (0, 0, None));
+        assert_eq!(removals(&db).len(), 4);
+
+        // Something else is heard leaving the root.
+        std::fs::remove_file(dir.join(leftover())).unwrap();
+        let seen = look(&db, 1, &dir, &BTreeSet::from([leftover()]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (0, 0));
+        let on_record: Vec<String> = removals(&db).into_iter().map(|(rel, _)| rel).collect();
+        assert_eq!(on_record.len(), 3, "{on_record:?}");
+        assert!(on_record.contains(&back.to_string_lossy().to_string()));
+        assert!(!on_record.contains(&away.to_string_lossy().to_string()));
+
+        for (way, changed) in [
+            ("the folder", PathBuf::from("youtube")),
+            ("an overflow", PathBuf::new()),
+        ] {
+            let seen = look(&db, 1, &dir, &BTreeSet::from([changed]), &free).unwrap();
+            assert_eq!((seen.added, seen.updated), (0, 0), "{way}");
+            assert_eq!(removals(&db).len(), 3, "{way}");
+        }
+        assert!(titles(&db).is_empty());
+
+        std::fs::write(dir.join(&away), vec![b'x'; 13]).unwrap();
+        let seen = look(&db, 1, &dir, &BTreeSet::from([away]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (1, 0));
+        assert_eq!(titles(&db), ["Song 3 [id3]"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

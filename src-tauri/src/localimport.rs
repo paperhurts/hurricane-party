@@ -299,6 +299,10 @@ pub fn scan_root(app: &AppHandle, root: &Path, label: &str) -> Result<ScanReport
     // the count and a row it did not find is. A root that is not there
     // reports nothing (D28): unplugged is not missing.
     report.missing = crate::library::missing(&tx, root_id)?.len();
+    // A click on a root is where a person is sent for what the watch did not
+    // hear (D137), so a removal under this root whose file has gone is
+    // forgotten here as well as at a look (D213).
+    crate::library::forget_gone(&tx, root_id)?;
 
     tx.commit()?;
     drop(conn);
