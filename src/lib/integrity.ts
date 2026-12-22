@@ -123,7 +123,7 @@ export function offerShowing(notice: string | null, own: (string | undefined)[])
  * window, and by **remove** on Main's "moved or deleted?" strip and the
  * video window's (D84), which the library window hears of by that event and
  * nothing else; and a download that came down short is marked as it lands
- * (D142), with only that event after it.
+ * (D142), which that event follows and `integrity:changed` does not.
  *
  * App.svelte listens for each of these and reads the marks, so this list is
  * what the screen goes by. Read on the first alone, a marked row removed in

@@ -344,11 +344,11 @@
    * read again whenever one may have come or gone (D211): on the events in
    * `MARKS_READ_ON`, a check marking or clearing a file and the library's
    * rows changing. The second is how a row removed from Main's strip or the
-   * video window, and a download that landed marked, reach this window at
-   * all. Accept, a removal, a prune and a download again, which are this
-   * window's own, also read them themselves as they finish. The line above
-   * the list counts what was last read here, and so does the line a check
-   * ends on.
+   * video window reaches this window at all, and the only one of the two
+   * that follows a download that landed marked. Accept, a removal, a prune
+   * and a download again, which are this window's own, also read them
+   * themselves as they finish. The line above the list counts what was last
+   * read here, and so does the line a check ends on.
    */
   async function refreshFailures() {
     failures = await invoke<Failed[]>("integrity_failures").catch(() => failures);
@@ -605,9 +605,14 @@
       }),
       // The marks themselves, on whatever can bring one or take one away
       // (D211): a check, and the rows changing from any window, which is all
-      // this one hears of a row removed in Main or the video window, or of a
-      // download that landed marked.
-      ...MARKS_READ_ON.map((event) => listen(event, () => refreshFailures())),
+      // this one hears of a row removed in Main or the video window, and the
+      // only one of the two that follows a download that landed marked.
+      // Listened to by name, since the prep window listens for
+      // `library-changed` too and a listener that names no window takes an
+      // emit aimed at another.
+      ...MARKS_READ_ON.map((event) =>
+        listen(event, () => refreshFailures(), { target: { kind: "WebviewWindow", label: "library" } }),
+      ),
       listen<{ looked: number; failed: number }>("integrity:progress", (e) => {
         notice = `Checking\u2026 ${e.payload.looked} looked at, ${e.payload.failed} failed so far.`;
       }),

@@ -222,7 +222,8 @@ describe("when the library reads the marks again", () => {
 
   // Every removal says this and nothing else: `remove_from_library` from
   // Main and the video window, `remove_tracks` and `prune_root` from the
-  // library. So does a download as it lands, marked short or not.
+  // library. A download says it as it lands, marked short or not, and says
+  // no `integrity:changed`.
   it("is when the library's rows change, from whichever window", () => {
     expect(MARKS_READ_ON).toContain("library-changed");
   });
