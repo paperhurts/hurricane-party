@@ -810,10 +810,12 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
 }
 
 /// The cookie read's arguments, split out so their shape can be tested
-/// without an app. `IGNORE_CONFIG` leads them, as it leads every other call.
+/// without an app. `IGNORE_CONFIG` and `NO_PLUGIN_DIRS` lead them, as they
+/// lead every other call: this is the call that opens a browser's cookies.
 fn cookie_read_args(spec: &str, out: &Path) -> Vec<String> {
     vec![
         IGNORE_CONFIG.into(),
+        NO_PLUGIN_DIRS.into(),
         "--cookies-from-browser".into(),
         spec.into(),
         "--cookies".into(),
@@ -922,8 +924,9 @@ pub fn cookies_file(app: &AppHandle) -> Option<PathBuf> {
     (p.is_absolute() && p.is_file()).then_some(p)
 }
 
-/// yt-dlp runs on what the app passes it and on nothing else (D206): this is
-/// the first argument of every call, the cookie read included.
+/// yt-dlp takes its options from what the app passes it and from nowhere
+/// else (D206): this is the first argument of every call, the cookie read
+/// included. Options only: the plugin folders are `NO_PLUGIN_DIRS`' to shut.
 ///
 /// Without it yt-dlp also reads a `yt-dlp.conf` in the folder the app was
 /// started from, one beside its own exe, and the person's own under their
@@ -938,6 +941,25 @@ pub fn cookies_file(app: &AppHandle) -> Option<PathBuf> {
 /// arguments: each is loaded (`Home config`, `Portable config`, `User
 /// config` in the debug output) without this, and none with it.
 const IGNORE_CONFIG: &str = "--ignore-config";
+
+/// yt-dlp loads no plugins (D206): the second argument of every call,
+/// beside `IGNORE_CONFIG`, which does not cover this.
+///
+/// yt-dlp imports every package it finds in its plugin folders and runs it:
+/// a `yt-dlp-plugins` folder beside its own exe, and the person's own under
+/// their profile. So a folder planted beside the app was the door
+/// `IGNORE_CONFIG` shuts, one over, and as Python rather than one option;
+/// and an extractor a person installed for their own yt-dlp was applied to
+/// every download here.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-21) with
+/// `--ignore-config` first: a module under `%APPDATA%\yt-dlp\plugins`, and
+/// one under `yt-dlp-plugins` beside a copy of the exe, each ran its code on
+/// the probe's arguments and on the cookie read's (with no browser named,
+/// so none was opened), and neither ran with this. A probe of a YouTube
+/// video came back with the same formats with it and without: the bundled
+/// deno and yt-dlp's own solver are not plugins.
+const NO_PLUGIN_DIRS: &str = "--no-plugin-dirs";
 
 /// Args every yt-dlp invocation needs, plus the person's cookies when they
 /// have set some (D112).
@@ -968,7 +990,7 @@ fn ytdlp_args_for(app: &AppHandle, playlists: bool) -> Vec<String> {
 /// (D49), and a pasted `watch?v=…&list=…` never turns into forty downloads
 /// nobody asked for.
 ///
-/// `IGNORE_CONFIG` comes first, on every call.
+/// `IGNORE_CONFIG` and `NO_PLUGIN_DIRS` come first, on every call.
 fn ytdlp_args(cookies: Option<&Path>, playlists: bool, deno: Option<&Path>) -> Vec<String> {
     let runtime = match deno {
         Some(p) => format!("deno:{}", p.to_string_lossy()),
@@ -976,6 +998,7 @@ fn ytdlp_args(cookies: Option<&Path>, playlists: bool, deno: Option<&Path>) -> V
     };
     let mut args: Vec<String> = vec![
         IGNORE_CONFIG.into(),
+        NO_PLUGIN_DIRS.into(),
         "--js-runtimes".into(),
         runtime,
         "--no-warnings".into(),
@@ -2795,24 +2818,24 @@ mod tests {
         assert!(!ytdlp_args(None, false, None).contains(&"--".to_string()));
     }
 
-    /// D206: yt-dlp runs on what the app passes it and nothing else. Every
-    /// call's arguments begin with the flag that says so: a probe, a list
-    /// probe and a download, with cookies and without, and the cookie read,
-    /// which builds its own.
+    /// D206: yt-dlp takes its options from the app and loads no plugins.
+    /// Every call's arguments begin with the two flags that say so, the
+    /// config files first and the plugin folders second, which the first
+    /// does not cover: a probe, a list probe and a download, with cookies
+    /// and without, and the cookie read, which builds its own.
     #[test]
-    fn every_yt_dlp_call_ignores_a_config_of_the_persons_own() {
-        let first = |args: &[String]| args.first().cloned();
-        let flag = Some("--ignore-config".to_string());
+    fn every_yt_dlp_call_ignores_a_config_and_the_plugins_of_the_persons_own() {
+        let leads = ["--ignore-config", "--no-plugin-dirs"];
         for playlists in [false, true] {
             for cookies in [None, Some(Path::new(r"C:\keys\cookies.txt"))] {
-                assert_eq!(first(&ytdlp_args(cookies, playlists, None)), flag);
+                assert_eq!(ytdlp_args(cookies, playlists, None)[..2], leads);
             }
         }
         let read = cookie_read_args("firefox", Path::new(r"C:\data\cookies.reading.txt"));
-        assert_eq!(first(&read), flag);
+        assert_eq!(read[..2], leads);
         // The rest of the read is what it was: the store it was asked for,
         // and the address that reaches nobody, last, after the terminator.
-        assert_eq!(read[1..3], ["--cookies-from-browser", "firefox"]);
+        assert_eq!(read[2..4], ["--cookies-from-browser", "firefox"]);
         assert_eq!(read[read.len() - 2..], ["--", "https://cookies.invalid/"]);
     }
 
