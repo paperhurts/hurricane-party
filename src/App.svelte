@@ -10,6 +10,7 @@
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
+  import { doneLine, type Report } from "./lib/integrity";
   import { between, placeFor, type Place } from "./lib/rows";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
@@ -576,13 +577,9 @@
       listen<{ looked: number; failed: number }>("integrity:progress", (e) => {
         notice = `Checking\u2026 ${e.payload.looked} looked at, ${e.payload.failed} failed so far.`;
       }),
-      listen<{ looked: number; passed: number; failed: number; missing: number }>("integrity:done", (e) => {
+      listen<Report>("integrity:done", (e) => {
         checking = false;
-        const r = e.payload;
-        notice =
-          r.failed > 0
-            ? `Checked ${r.looked} files: ${r.failed} failed.`
-            : `Checked ${r.looked} files. Everything is as it was.`;
+        notice = doneLine(e.payload);
       }),
       // A root's watch saw files leave (#111): counted and offered, the way
       // a click on the root offers it, never dropped.

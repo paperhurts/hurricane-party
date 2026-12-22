@@ -25,7 +25,7 @@
 use crate::db::{self, Db, DbError};
 use lofty::file::AudioFile;
 use lofty::probe::Probe;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -173,8 +173,9 @@ struct Row {
 /// the order came back every time and nothing behind them was ever checked.
 /// So the list is taken once and walked to its end.
 struct Pass {
-    ids: Vec<i64>,
-    at: usize,
+    /// What is left of the list. An iterator, so that taking from it is the
+    /// only way to read it: there is no place to forget to move on from.
+    rest: std::vec::IntoIter<i64>,
 }
 
 impl Pass {
@@ -189,33 +190,37 @@ impl Pass {
         let ids = st
             .query_map([], |r| r.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Pass { ids, at: 0 })
+        Ok(Pass {
+            rest: ids.into_iter(),
+        })
     }
 
-    /// The next rows to look at, as they are now, or `None` when the pass is
-    /// over. Up to `limit` of the list are taken each time, and fewer come
-    /// back, or none, when some cannot be looked at: a row removed or marked
-    /// since the pass began, and a row on a drive that is not plugged in
-    /// (D28). Those are passed over, never waited for.
+    /// The next rows to look at, as they are when they are taken, or `None`
+    /// when the pass is over. Up to `limit` of the list are taken at a time,
+    /// and a row that cannot be looked at is passed over, never waited for:
+    /// one removed or marked since the pass began, one that will not read,
+    /// and one on a drive that is not plugged in (D28).
+    ///
+    /// A lot with nothing left in it is not handed out; the next is taken
+    /// instead. So `None` is the only way a pass ends, and no caller has to
+    /// tell an empty lot from the end of the list, which is the mistake the
+    /// old loop made.
     fn next(&mut self, conn: &Connection, limit: usize) -> Result<Option<Vec<Row>>, DbError> {
-        if self.at >= self.ids.len() {
-            return Ok(None);
-        }
-        let end = (self.at + limit.max(1)).min(self.ids.len());
-        let batch = &self.ids[self.at..end];
-        self.at = end;
-
         let mut st = conn.prepare(
             "SELECT r.path AS root, m.relpath, m.sha256, m.duration_s, IFNULL(m.filesize, 0) AS size
              FROM media m JOIN library_roots r ON r.id = m.root_id
              WHERE m.id = ?1 AND m.integrity IS NULL",
         )?;
-        // A root is asked whether it is there once a batch, not once a row.
+        // A root is asked whether it is there once a call, not once a row.
         let mut here: HashMap<String, bool> = HashMap::new();
-        let mut rows = Vec::with_capacity(batch.len());
-        for &id in batch {
-            let found = st
-                .query_row([id], |r| {
+        loop {
+            let batch: Vec<i64> = self.rest.by_ref().take(limit.max(1)).collect();
+            if batch.is_empty() {
+                return Ok(None);
+            }
+            let mut rows = Vec::with_capacity(batch.len());
+            for id in batch {
+                let found = st.query_row([id], |r| {
                     Ok((
                         r.get::<_, String>("root")?,
                         r.get::<_, String>("relpath")?,
@@ -223,31 +228,53 @@ impl Pass {
                         r.get::<_, Option<f64>>("duration_s")?,
                         r.get::<_, i64>("size")?,
                     ))
-                })
-                .optional()?;
-            let Some((root, relpath, sha256, duration_s, size)) = found else {
-                continue;
-            };
-            let present = match here.get(&root) {
-                Some(p) => *p,
-                None => {
-                    let p = Path::new(&root).is_dir();
-                    here.insert(root.clone(), p);
-                    p
+                });
+                let (root, relpath, sha256, duration_s, size) = match found {
+                    Ok(row) => row,
+                    // Removed, or marked, since the pass began.
+                    Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                    // One row that will not read must not end the pass for
+                    // everything behind it, on this pass and every one after.
+                    Err(e) => {
+                        eprintln!("integrity: row {id} will not read: {e}");
+                        continue;
+                    }
+                };
+                let present = match here.get(&root) {
+                    Some(p) => *p,
+                    None => {
+                        let p = Path::new(&root).is_dir();
+                        here.insert(root.clone(), p);
+                        p
+                    }
+                };
+                if !present {
+                    continue;
                 }
-            };
-            if !present {
-                continue;
+                rows.push(Row {
+                    id,
+                    path: Path::new(&root).join(relpath),
+                    sha256,
+                    duration_s,
+                    size,
+                });
             }
-            rows.push(Row {
-                id,
-                path: Path::new(&root).join(relpath),
-                sha256,
-                duration_s,
-                size,
-            });
+            if !rows.is_empty() {
+                return Ok(Some(rows));
+            }
         }
-        Ok(Some(rows))
+    }
+}
+
+/// What a look cost the quiet pass's budget: the file's size when it was
+/// read, and nothing when it was not there to read. A missing file is never
+/// written down (#78), so it keeps its place at the head of the order, and
+/// charging it the size the library has for it spent the whole of every
+/// launch's budget on a film that had been moved away.
+fn bytes_read(outcome: &Outcome, size: i64) -> u64 {
+    match outcome {
+        Outcome::Missing => 0,
+        _ => size.max(0) as u64,
     }
 }
 
@@ -319,7 +346,8 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
             let conn = state.0.lock().unwrap();
             match pass.next(&conn, BATCH) {
                 Ok(Some(rows)) => rows,
-                // The end of the list is the end of the pass.
+                // The end of the list is the end of the pass, and the only
+                // end: a lot is never empty.
                 Ok(None) => return report,
                 Err(e) => {
                     eprintln!("integrity: {e}");
@@ -344,7 +372,7 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
             })
             .await
             .unwrap_or(Outcome::Unreadable("the check itself failed".into()));
-            read += row.size.max(0) as u64;
+            read += bytes_read(&outcome, row.size);
             report.looked += 1;
             let failed = match &outcome {
                 Outcome::Passed { .. } => {
@@ -661,6 +689,10 @@ mod tests {
         let mut seen = Vec::new();
         let mut lots = 0;
         while let Some(batch) = pass.next(conn, BATCH).unwrap() {
+            assert!(
+                !batch.is_empty(),
+                "a lot with nothing in it is not handed out"
+            );
             lots += 1;
             assert!(
                 lots <= rows / BATCH as i64 + 1,
@@ -702,7 +734,7 @@ mod tests {
         assert_eq!(seen, (1..=n).collect::<Vec<_>>());
 
         // Nothing was marked, so the next pass has the whole library again.
-        assert_eq!(Pass::begin(&conn).unwrap().ids.len() as i64, n);
+        assert_eq!(Pass::begin(&conn).unwrap().rest.len() as i64, n);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -742,6 +774,54 @@ mod tests {
             "and the rest are reached"
         );
         assert_eq!(seen.len() as i64, lot + 4 + 5, "each of them once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The quiet pass stops for the day when it has read its budget, and a
+    /// file that is not there was not read. Charged the size the library
+    /// has for it, one film moved away ended every launch's pass at the next
+    /// row, for good: it is never written down, so it never leaves the head
+    /// of the order.
+    #[test]
+    fn a_missing_file_costs_the_quiet_pass_nothing() {
+        let film = 17 * 1024 * 1024 * 1024;
+        assert_eq!(bytes_read(&Outcome::Missing, film), 0);
+        for read in [
+            Outcome::Passed {
+                sha256: "aa".into(),
+            },
+            Outcome::Changed,
+            Outcome::Unreadable("it will not open any more".into()),
+        ] {
+            assert_eq!(bytes_read(&read, film), film as u64, "{read:?}");
+        }
+        assert_eq!(bytes_read(&Outcome::Changed, -1), 0, "a size nobody wrote");
+    }
+
+    /// One row that will not read, written by something other than this
+    /// app, is passed over like one that has gone. It must not end the pass
+    /// for everything behind it, this time and every time after.
+    #[test]
+    fn a_row_that_will_not_read_does_not_end_the_pass() {
+        let dir = scratch("unreadable-row");
+        let conn = library(&dir);
+        row(&conn, 1, 1, "1.mp3", Some("aa"), Some(1));
+        row(&conn, 3, 1, "3.mp3", Some("aa"), Some(3));
+        // Its path is not text.
+        conn.execute(
+            "INSERT INTO media (id, root_id, relpath, kind, title, sha256, verified_at, added_at)
+             VALUES (2, 1, x'ff00fe', 'audio', 'not text', 'aa', 2, 0)",
+            [],
+        )
+        .unwrap();
+
+        let seen = walk(
+            &conn,
+            &Outcome::Passed {
+                sha256: "aa".into(),
+            },
+        );
+        assert_eq!(seen, [1, 3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
