@@ -25,9 +25,10 @@
 use crate::db::{self, Db, DbError};
 use lofty::file::AudioFile;
 use lofty::probe::Probe;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -46,6 +47,10 @@ const NOW_GAP: Duration = Duration::from_millis(20);
 /// covered over several launches rather than in one long read (D95's
 /// complaint about launch answered by never being at launch, and by stopping).
 const LAUNCH_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// How many rows a pass takes from its list at a time. The database is held
+/// for the taking, not for the reading, and Check files says how far it has
+/// got after each lot.
+const BATCH: usize = 32;
 /// How short is short: a file that lost its tail rather than a second of
 /// rounding between what wrote it and what reads it.
 const SHORT_ENOUGH: f64 = 0.9;
@@ -155,38 +160,95 @@ struct Row {
     size: i64,
 }
 
-/// The rows a pass should look at next: never one already marked, never one
-/// on a drive that is not plugged in (D28), those never hashed first, then
-/// the ones checked longest ago.
-fn next_rows(conn: &Connection, limit: usize) -> Result<Vec<Row>, DbError> {
-    let mut st = conn.prepare(
-        "SELECT m.id, r.path AS root, m.relpath, m.sha256, m.duration_s, IFNULL(m.filesize, 0) AS size
-         FROM media m JOIN library_roots r ON r.id = m.root_id
-         WHERE m.integrity IS NULL
-         ORDER BY (m.sha256 IS NOT NULL), IFNULL(m.verified_at, 0), m.id
-         LIMIT ?1",
-    )?;
-    let rows = st.query_map([limit as i64], |r| {
-        Ok((
-            r.get::<_, i64>("id")?,
-            r.get::<_, String>("root")?,
-            r.get::<_, String>("relpath")?,
-            r.get::<_, Option<String>>("sha256")?,
-            r.get::<_, Option<f64>>("duration_s")?,
-            r.get::<_, i64>("size")?,
-        ))
-    })?;
-    Ok(rows
-        .filter_map(|r| r.ok())
-        .filter(|(_, root, ..)| Path::new(root).is_dir())
-        .map(|(id, root, relpath, sha256, duration_s, size)| Row {
-            id,
-            path: Path::new(&root).join(relpath),
-            sha256,
-            duration_s,
-            size,
-        })
-        .collect())
+/// One pass over the library: the rows it will look at, settled when it
+/// starts, and each handed out once.
+///
+/// It used to ask the table for "the next rows that are not marked" each
+/// time round, and that question never runs out. A file that passes is not
+/// marked: it only has `verified_at` moved on, so once every other row was
+/// newer it was handed out again, and Check files, which has no budget, read
+/// the library in a circle until the app was quit and never said it was done.
+/// A missing file is not written at all (#78), and a row on a drive that is
+/// out is not looked at (D28), so a batch's worth of either at the head of
+/// the order came back every time and nothing behind them was ever checked.
+/// So the list is taken once and walked to its end.
+struct Pass {
+    ids: Vec<i64>,
+    at: usize,
+}
+
+impl Pass {
+    /// The rows this pass will look at, in the order it will look: never one
+    /// already marked, those never hashed first, then the ones checked
+    /// longest ago.
+    fn begin(conn: &Connection) -> Result<Pass, DbError> {
+        let mut st = conn.prepare(
+            "SELECT id FROM media WHERE integrity IS NULL
+             ORDER BY (sha256 IS NOT NULL), IFNULL(verified_at, 0), id",
+        )?;
+        let ids = st
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Pass { ids, at: 0 })
+    }
+
+    /// The next rows to look at, as they are now, or `None` when the pass is
+    /// over. Up to `limit` of the list are taken each time, and fewer come
+    /// back, or none, when some cannot be looked at: a row removed or marked
+    /// since the pass began, and a row on a drive that is not plugged in
+    /// (D28). Those are passed over, never waited for.
+    fn next(&mut self, conn: &Connection, limit: usize) -> Result<Option<Vec<Row>>, DbError> {
+        if self.at >= self.ids.len() {
+            return Ok(None);
+        }
+        let end = (self.at + limit.max(1)).min(self.ids.len());
+        let batch = &self.ids[self.at..end];
+        self.at = end;
+
+        let mut st = conn.prepare(
+            "SELECT r.path AS root, m.relpath, m.sha256, m.duration_s, IFNULL(m.filesize, 0) AS size
+             FROM media m JOIN library_roots r ON r.id = m.root_id
+             WHERE m.id = ?1 AND m.integrity IS NULL",
+        )?;
+        // A root is asked whether it is there once a batch, not once a row.
+        let mut here: HashMap<String, bool> = HashMap::new();
+        let mut rows = Vec::with_capacity(batch.len());
+        for &id in batch {
+            let found = st
+                .query_row([id], |r| {
+                    Ok((
+                        r.get::<_, String>("root")?,
+                        r.get::<_, String>("relpath")?,
+                        r.get::<_, Option<String>>("sha256")?,
+                        r.get::<_, Option<f64>>("duration_s")?,
+                        r.get::<_, i64>("size")?,
+                    ))
+                })
+                .optional()?;
+            let Some((root, relpath, sha256, duration_s, size)) = found else {
+                continue;
+            };
+            let present = match here.get(&root) {
+                Some(p) => *p,
+                None => {
+                    let p = Path::new(&root).is_dir();
+                    here.insert(root.clone(), p);
+                    p
+                }
+            };
+            if !present {
+                continue;
+            }
+            rows.push(Row {
+                id,
+                path: Path::new(&root).join(relpath),
+                sha256,
+                duration_s,
+                size,
+            });
+        }
+        Ok(Some(rows))
+    }
 }
 
 /// Write what a look came to. A pass that found nothing wrong moves the row's
@@ -236,25 +298,35 @@ pub enum Pace {
     Now,
 }
 
-/// Read the library back. Returns what it found.
+/// Read the library back, each row once. Returns what it found.
 pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
     let mut report = Report::default();
     let mut read = 0u64;
+    let mut pass = {
+        let state = app.state::<Db>();
+        let conn = state.0.lock().unwrap();
+        match Pass::begin(&conn) {
+            Ok(pass) => pass,
+            Err(e) => {
+                eprintln!("integrity: {e}");
+                return report;
+            }
+        }
+    };
     loop {
         let rows = {
             let state = app.state::<Db>();
             let conn = state.0.lock().unwrap();
-            match next_rows(&conn, 32) {
-                Ok(rows) => rows,
+            match pass.next(&conn, BATCH) {
+                Ok(Some(rows)) => rows,
+                // The end of the list is the end of the pass.
+                Ok(None) => return report,
                 Err(e) => {
                     eprintln!("integrity: {e}");
                     return report;
                 }
             }
         };
-        if rows.is_empty() {
-            return report;
-        }
         for row in rows {
             if pace == Pace::Quiet && read >= LAUNCH_BUDGET_BYTES {
                 report.more = true;
@@ -274,17 +346,28 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
             .unwrap_or(Outcome::Unreadable("the check itself failed".into()));
             read += row.size.max(0) as u64;
             report.looked += 1;
-            match &outcome {
-                Outcome::Passed { .. } => report.passed += 1,
-                Outcome::Missing => report.missing += 1,
-                _ => report.failed += 1,
-            }
+            let failed = match &outcome {
+                Outcome::Passed { .. } => {
+                    report.passed += 1;
+                    false
+                }
+                Outcome::Missing => {
+                    report.missing += 1;
+                    false
+                }
+                _ => {
+                    report.failed += 1;
+                    true
+                }
+            };
             {
                 let state = app.state::<Db>();
                 let conn = state.0.lock().unwrap();
                 let _ = record(&conn, row.id, &outcome);
             }
-            if report.failed > 0 {
+            // The library reads its list of failures again for this, so it is
+            // sent for the file that failed, not for every file after it.
+            if failed {
                 let _ = app.emit("integrity:changed", ());
             }
             tokio::time::sleep(match pace {
@@ -549,8 +632,143 @@ mod tests {
         conn.execute("UPDATE media SET integrity = 'changed' WHERE id = 5", [])
             .unwrap();
 
-        let ids: Vec<i64> = next_rows(&conn, 10).unwrap().iter().map(|r| r.id).collect();
+        let mut pass = Pass::begin(&conn).unwrap();
+        let ids: Vec<i64> = pass
+            .next(&conn, 10)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
         assert_eq!(ids, [2, 1, 3]);
+        assert!(
+            pass.next(&conn, 10).unwrap().is_none(),
+            "and then it is over"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Walk a pass the way `sweep` does, writing down `outcome` for every row
+    /// it hands out, and return the ids in the order they came. A pass that
+    /// takes more lots than the library has, or hands out more rows than it
+    /// holds, is the fault itself, so it is stopped there rather than left to
+    /// run for ever.
+    fn walk(conn: &Connection, outcome: &Outcome) -> Vec<i64> {
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0))
+            .unwrap();
+        let mut pass = Pass::begin(conn).unwrap();
+        let mut seen = Vec::new();
+        let mut lots = 0;
+        while let Some(batch) = pass.next(conn, BATCH).unwrap() {
+            lots += 1;
+            assert!(
+                lots <= rows / BATCH as i64 + 1,
+                "lot {lots} of a library of {rows} rows: the pass would never end"
+            );
+            for row in batch {
+                record(conn, row.id, outcome).unwrap();
+                seen.push(row.id);
+                assert!(
+                    seen.len() as i64 <= rows,
+                    "the pass handed out row {} again: it would never end",
+                    row.id
+                );
+            }
+        }
+        seen
+    }
+
+    /// Check files never finished: a file that passes is not marked, only
+    /// moved to the back of the order, so asking for "the next rows not
+    /// marked" came round to it again and the pass read the library in a
+    /// circle. A pass looks at each row once and then it is over.
+    #[test]
+    fn a_pass_looks_at_each_row_once_and_ends() {
+        let dir = scratch("once");
+        let conn = library(&dir);
+        // More than two lots, and not a whole number of them.
+        let n = BATCH as i64 * 2 + 7;
+        for id in 1..=n {
+            row(&conn, id, 1, &format!("{id}.mp3"), Some("aa"), Some(id));
+        }
+
+        let seen = walk(
+            &conn,
+            &Outcome::Passed {
+                sha256: "aa".into(),
+            },
+        );
+        assert_eq!(seen, (1..=n).collect::<Vec<_>>());
+
+        // Nothing was marked, so the next pass has the whole library again.
+        assert_eq!(Pass::begin(&conn).unwrap().ids.len() as i64, n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing file is not written down (#78) and a row on a drive that is
+    /// out is not looked at (D28), so neither ever leaves the head of the
+    /// order. A lot's worth of them used to come back every time: the pass
+    /// either never ended or checked nothing behind them, and Check files
+    /// said all was well.
+    #[test]
+    fn rows_it_cannot_look_at_do_not_hold_up_the_ones_behind_them() {
+        let dir = scratch("behind");
+        let conn = library(&dir);
+        let lot = BATCH as i64;
+        // First in the order, never hashed: a lot and more on the drive that
+        // is out, then a lot and more whose files are missing.
+        for id in 1..=lot + 3 {
+            row(&conn, id, 2, &format!("out-{id}.mp3"), None, None);
+        }
+        for id in 101..=101 + lot + 3 {
+            row(&conn, id, 1, &format!("missing-{id}.mp3"), None, None);
+        }
+        // Behind them all, the files that can be checked.
+        for id in 201..=205 {
+            row(&conn, id, 1, &format!("{id}.mp3"), Some("aa"), Some(id));
+        }
+
+        // What `record` does with a missing file: nothing.
+        let seen = walk(&conn, &Outcome::Missing);
+        assert!(
+            seen.iter().all(|id| *id > 100),
+            "a drive that is out is left alone"
+        );
+        let behind: Vec<i64> = seen.iter().copied().filter(|id| *id > 200).collect();
+        assert_eq!(
+            behind,
+            [201, 202, 203, 204, 205],
+            "and the rest are reached"
+        );
+        assert_eq!(seen.len() as i64, lot + 4 + 5, "each of them once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The list is settled when the pass starts, and the library carries on
+    /// under it: a row taken out, or marked by something else, before its
+    /// turn is passed over.
+    #[test]
+    fn a_row_removed_or_marked_since_the_pass_began_is_passed_over() {
+        let dir = scratch("since");
+        let conn = library(&dir);
+        for id in 1..=4 {
+            row(&conn, id, 1, &format!("{id}.mp3"), Some("aa"), Some(id));
+        }
+        let mut pass = Pass::begin(&conn).unwrap();
+        conn.execute("DELETE FROM media WHERE id = 2", []).unwrap();
+        conn.execute("UPDATE media SET integrity = 'changed' WHERE id = 3", [])
+            .unwrap();
+
+        let ids: Vec<i64> = pass
+            .next(&conn, 10)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, [1, 4]);
+        assert!(pass.next(&conn, 10).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
