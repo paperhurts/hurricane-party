@@ -183,7 +183,9 @@ describe("whether an offer is on the notice line", () => {
   // rows point at a file that is gone. The offer goes with the whole line: one
   // made with the first step alone would never be drawn.
   it("is, for a line written in steps, only for an offer made with the whole of it", () => {
-    const scanned = "Scanned 40 files \u2014 0 added, 0 updated.";
+    // A file found that already has a row counts as updated, so a rescan
+    // that adds nothing says every file it found was.
+    const scanned = "Scanned 40 files \u2014 0 added, 40 updated.";
     const whole = `${scanned} 3 rows in the library point at a file that is gone.`;
     expect(offerShowing(whole, [whole])).toBe(true);
     expect(offerShowing(whole, [scanned])).toBe(false);
