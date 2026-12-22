@@ -202,6 +202,28 @@ export function trackShows(held: number | null, says: PlayState | null, last: Sh
 }
 
 /**
+ * What Play / Pause as one press does to the track Main holds (D214): the
+ * mini-player's button, the track's own row in the library, the tray's and
+ * the pipe's `toggle`. `shows` is what the display reads of the track after
+ * a look at the element (`trackShows`).
+ *
+ * A track that reads playing is paused, and anything else is played, which
+ * is Play's to work out (`playStep`): a resume, a standing start, a failed
+ * track opened again. So the press does what the button it sits under says,
+ * since the button is labelled from the same word. Read from the element's
+ * `paused` it did not: an element is not paused from the moment it is asked
+ * to play, so for as long as a track took to open under a display that read
+ * stopped, paused or nothing, the button said Play and the press paused the
+ * track just asked for, which then never sounded. That track is played
+ * here, which is nothing to an element already asked. One that is opening
+ * under a display still reading playing, from the track before it, is
+ * paused, as its button says.
+ */
+export function toggleStep(shows: Shown): "play" | "pause" {
+  return shows === "playing" ? "pause" : "play";
+}
+
+/**
  * The state the video window reports (D70). `stopped` is its word for having
  * nothing it can play: no element, or one on its way out because the track
  * was let go or a message has taken the picture's place. Rust hands the

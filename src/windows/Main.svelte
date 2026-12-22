@@ -11,6 +11,7 @@
     playAsks,
     playRefusal,
     playStep,
+    toggleStep,
     trackSays,
     trackShows,
     type Handed,
@@ -264,6 +265,21 @@
     push();
   }
 
+  /**
+   * Play / Pause as one press: the mini-player's button, the track's own
+   * row in the library, the tray's and the pipe's `toggle`. It goes by what
+   * the track reads after a look at the element (`toggleStep`, D214), the
+   * word the mini-player's button and the row's are labelled from, and not
+   * by the element's `paused`, which is false from the moment a track is
+   * asked to play: while one opened under a button that said Play, the
+   * press paused it, and it never sounded.
+   */
+  function toggle() {
+    show();
+    if (toggleStep(shown) === "pause") pause();
+    else play();
+  }
+
   function stop() {
     audio.pause();
     audio.currentTime = 0;
@@ -300,7 +316,7 @@
   }
   const uiPlay = () => (remote ? remoteCmd("play") : play());
   const uiPause = () => (remote ? remoteCmd("pause") : pause());
-  const uiToggle = () => (remote ? remoteCmd("toggle") : audio.paused ? play() : pause());
+  const uiToggle = () => (remote ? remoteCmd("toggle") : toggle());
   const uiStop = () => (remote ? remoteCmd("stop") : stop());
   const uiSeek = (frac: number) =>
     remote ? remoteCmd("seek", frac * (remote.duration_s ?? 0)) : seekTo(frac);
@@ -398,8 +414,13 @@
     // An element that failed is paused here, not left to the engine. Nothing
     // in the spec pauses it: Edge does, for an element in the document, a
     // moment after this event, and one outside a document stays `paused ===
-    // false` for good. The toggle reads `paused`, so left as it was a failed
-    // track would toggle to a silent pause where it should be tried again.
+    // false` for good. The toggle read `paused` when this was written, and
+    // left as it was a failed track toggled to a silent pause where it
+    // should be tried again. It goes by what the track says now
+    // (`toggleStep`, D214), which is paused for a failed element either way;
+    // the element is paused all the same, so that `paused` is true of a
+    // track that makes no sound for whatever else reads it, and its `pause`
+    // event tells the graph to let go of the device (#88).
     audio.pause();
     // Paused, with whatever the channel is: a track that failed before it
     // began took it when it was started (`askSays`, D214), so Play is the
@@ -477,7 +498,7 @@
       }, { target: { kind: "WebviewWindow", label: "main" } }),
       // The library opened a video (D69), or clicked the row that is playing.
       listen("player:pause", () => pause()),
-      listen("player:toggle", () => (audio.paused ? play() : pause())),
+      listen("player:toggle", () => toggle()),
       listen<EqState>("eq:set", (e) => {
         eq = e.payload;
         graph?.applyEq(eq);
@@ -498,7 +519,7 @@
           const { cmd, arg } = e.payload;
           if (cmd === "play") play();
           else if (cmd === "pause") pause();
-          else if (cmd === "toggle") audio.paused ? play() : pause();
+          else if (cmd === "toggle") toggle();
           else if (cmd === "stop") stop();
           else if (cmd === "next") step(1);
           else if (cmd === "prev") step(-1);

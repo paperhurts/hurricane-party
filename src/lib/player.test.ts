@@ -12,6 +12,7 @@ import {
   playHeld,
   playRefusal,
   playStep,
+  toggleStep,
   trackSays,
   trackShows,
   videoState,
@@ -335,6 +336,63 @@ describe("Main's display holds what it read while a track opens (D214)", () => {
   it("reads nothing with no track, whatever it read last", () => {
     expect(trackShows(null, "stopped", "playing")).toBe("none");
     expect(trackShows(null, null, "paused")).toBe("none");
+  });
+});
+
+describe("Play / Pause as one press goes by what the track reads (D214)", () => {
+  // A track that takes its time to open, a drive that has to wake: asked to
+  // play, so the element is not paused, and nothing opened yet.
+  const opening: Moment[] = [
+    { event: "play", paused: false, failed: false, readyState: 0 },
+    { event: "waiting", paused: false, failed: false, readyState: 0 },
+    { event: "loadedmetadata", paused: false, failed: false, readyState: 1 },
+  ];
+  const opened: Moment[] = [
+    { event: "canplay", paused: false, failed: false, readyState: 4 },
+    { event: "playing", paused: false, failed: false, readyState: 4 },
+  ];
+  /** What a press after each of these moments does, the display having read `from`. */
+  const pressed = (moments: Moment[], from: Shown) => shownThrough(7, moments, from).map(toggleStep);
+
+  it("leaves a track that is opening under a button that says Play to start", () => {
+    // From stopped, from a paused track or one a video was paused for, and
+    // from nothing. By the element's `paused`, which is false at every one
+    // of these moments, each press paused the track just asked for.
+    for (const from of ["stopped", "paused", "none"] as const)
+      expect(pressed(opening, from)).toEqual(["play", "play", "play"]);
+  });
+
+  it("pauses one that is opening under a button that still says Pause, from the track before it", () => {
+    expect(pressed(opening, "playing")).toEqual(["pause", "pause", "pause"]);
+  });
+
+  it("pauses a track once it plays, wherever it was started from", () => {
+    for (const from of ["stopped", "paused", "none", "playing"] as const)
+      expect(pressed([...opening, ...opened], from).slice(-2)).toEqual(["pause", "pause"]);
+  });
+
+  it("plays a track that is paused or stopped, and is a standing start with none", () => {
+    expect(toggleStep("paused")).toBe("play");
+    expect(toggleStep("stopped")).toBe("play");
+    expect(toggleStep("none")).toBe("play");
+    // A track the person paused, whatever the display read before.
+    expect(pressed([{ event: "pause", paused: true, failed: false, readyState: 4 }], "playing")).toEqual(["play"]);
+  });
+
+  it("tries a failed track again, whether or not the engine has paused its element", () => {
+    const failed: Moment[] = [
+      { event: "error", paused: false, failed: true, readyState: 0 },
+      { event: "pause", paused: true, failed: true, readyState: 0 },
+    ];
+    for (const from of ["stopped", "paused", "none", "playing"] as const)
+      expect(pressed(failed, from)).toEqual(["play", "play"]);
+    // Play is then the retry, the library's to make (D209).
+    expect(playAsks(playStep(true, false, true))).toBe("player:reopen");
+  });
+
+  it("does what the button says: it reads Pause exactly when the display reads playing", () => {
+    for (const shows of ["playing", "paused", "stopped", "none"] as const)
+      expect(toggleStep(shows) === "pause").toBe(shows === "playing");
   });
 });
 
