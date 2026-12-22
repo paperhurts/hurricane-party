@@ -123,8 +123,8 @@ impl Holds {
         (held.ending == 0).then(|| held.runs.clone())
     }
 
-    /// Whether a job is to be left as it is for now: a run of it has not
-    /// returned, or a kill is owed.
+    /// Whether a run of this job has not returned, or a kill is owed: what
+    /// Audio only waits out on a download it has just paused (`make_audio`).
     fn is_busy(&self, id: i64) -> bool {
         let held = self.held.lock().unwrap();
         held.ending > 0 || held.runs.contains(&id)
@@ -150,9 +150,15 @@ pub struct RunnerHandle {
     /// The runs that have not returned yet (#162, D206) and the kills stops
     /// still owe (D210). A paused job's row says `paused` the moment Pause
     /// is pressed, but its run is still unwinding and the child the stop
-    /// took is still being ended: a job is not started again, or changed
-    /// into another kind, beside a run of it that has not returned, and no
-    /// job is started beside a tree that is still being ended.
+    /// took is still being ended. Two things wait for both. The runner
+    /// (`claim`): no job is claimed beside a run of it that has not
+    /// returned, and none at all while a child a stop took is still being
+    /// ended. And Audio only on a running download (`make_audio`), which is
+    /// not switched until its run is back and no kill is owed. Nothing else
+    /// does: a job that is not running is made audio only where it stands
+    /// (D138), paused a moment ago or not, and the child a run ends for
+    /// itself when it finds itself stopped is not counted
+    /// (`pipeline::track_child`).
     pub in_flight: Arc<Holds>,
 }
 
@@ -647,33 +653,56 @@ impl<F: Fn()> Drop for Ended<F> {
     }
 }
 
-/// Stop the jobs `write` names. A stop never waits for a kill: it returns
-/// once the rows are written, the children taken and counted, and
-/// `jobs-changed` sent, and each child is ended on a thread of its own
-/// (D210). Returns how many jobs that was.
+/// The whole of a stop, with the app's parts handed in (`stop_jobs`), so
+/// that its order is under test (D210). A stop never waits for a kill: the
+/// rows are written and the children taken and counted (`stop`), `changed`
+/// is told, and only then is each child handed to the task that ends it
+/// (`end_each`), which counts it as ended and after that calls `wake`.
+/// Returns how many jobs `write` stopped.
+fn stop_and_end<C: Send + 'static>(
+    db: &Mutex<Connection>,
+    running: &Mutex<std::collections::HashMap<i64, C>>,
+    holds: &Arc<Holds>,
+    write: impl FnOnce(&Connection) -> Result<Vec<i64>, DbError>,
+    changed: impl FnOnce(),
+    kill: impl Fn(C) + Clone + Send + 'static,
+    wake: impl Fn() + Clone + Send + 'static,
+) -> Result<usize, DbError> {
+    let (ids, children) = stop(db, running, write, || holds.child_taken())?;
+    // Before any kill is started: the rows read paused, or go, at once.
+    changed();
+    // The task that kills touches the count and the wake and nothing else:
+    // no event, no row, no registry, so it is safe to run while the main
+    // thread waits for it on the way out (`before_exit`). The count comes
+    // down before the wake, so the claim the wake brings finds nothing owed.
+    let holds = holds.clone();
+    end_each(children, kill, move || {
+        holds.child_ended();
+        wake();
+    });
+    Ok(ids.len())
+}
+
+/// Stop the jobs `write` names: `stop_and_end` with the app's own queue,
+/// registry and count, `jobs-changed` for the windows, `kill` for each
+/// child, and the runner's wake. Returns how many jobs that was.
 fn stop_jobs(
     app: &AppHandle,
     write: impl FnOnce(&Connection) -> Result<Vec<i64>, DbError>,
 ) -> Result<usize, DbError> {
     let runner = app.state::<RunnerHandle>();
-    let holds = runner.in_flight.clone();
-    let (ids, children) = stop(
+    let notify = runner.notify.clone();
+    stop_and_end(
         &app.state::<Db>().0,
         &app.state::<Running>().0,
+        &runner.in_flight,
         write,
-        || holds.child_taken(),
-    )?;
-    // Before any kill is started: the rows read paused, or go, at once.
-    let _ = app.emit("jobs-changed", ());
-    // The task that kills touches the count and the runner's wake and
-    // nothing else: no event, no row, no registry, so it is safe to run
-    // while the main thread waits for it on the way out (`before_exit`).
-    let notify = runner.notify.clone();
-    end_each(children, kill, move || {
-        holds.child_ended();
-        notify.notify_one();
-    });
-    Ok(ids.len())
+        || {
+            let _ = app.emit("jobs-changed", ());
+        },
+        kill,
+        move || notify.notify_one(),
+    )
 }
 
 /// The longest an exit waits for the kills stops still owe (D210).
@@ -865,6 +894,13 @@ fn in_flight(app: &AppHandle, id: i64) -> bool {
 /// run is let finish unwinding and the kill its stop owes return (D210), and
 /// then it is switched and resumed, so two runs never write the same `.part`
 /// (D117). One that finished first stays a video, and says so.
+///
+/// One that is not running is switched where it stands, and that asks
+/// nothing of the count: paused a moment ago, its run may still be coming
+/// back and its tree still being ended. That run took its kind when it was
+/// claimed and does not read it again, and the job is not claimed until both
+/// are over (`claim`); what is listed as left behind is measured while that
+/// tree may still be writing it.
 pub async fn make_audio(app: &AppHandle, id: i64) -> Result<AudioOnly, DbError> {
     let first = {
         let db = app.state::<Db>();
@@ -1830,7 +1866,8 @@ mod tests {
     /// D210: a stop does not wait for the kill. The child it took is owed
     /// from the moment it is taken, on the thread that pressed; the kill
     /// runs on another; and until that kill has returned nothing is to be
-    /// claimed and Audio only waits, though the stopped job's run is back.
+    /// claimed, and Audio only on a download it has just paused waits,
+    /// though the stopped job's run is back.
     #[test]
     fn a_stop_does_not_wait_for_the_kill_and_nothing_is_claimed_until_it_is_done() {
         let db = Mutex::new(fixture());
@@ -1898,6 +1935,167 @@ mod tests {
         );
         assert_eq!(in_flight.busy(), Some(HashSet::new()));
         assert!(!in_flight.is_busy(2));
+    }
+
+    /// D210: the whole of a stop, in the order the app makes it (`stop_jobs`
+    /// hands `stop_and_end` its own parts and adds nothing). When the
+    /// windows are told, the row is written, the child is already counted
+    /// as owed, neither lock is held and no kill has been started. The call
+    /// is back while the kill is still under way, with nothing to be
+    /// claimed. And when the kill has returned the count comes down first
+    /// and the runner is woken after, so the claim that wake brings finds
+    /// nothing owed and does not go back to sleep on it.
+    #[test]
+    fn a_whole_stop_counts_then_tells_then_ends_and_wakes_the_runner_last() {
+        let db = Mutex::new(fixture());
+        let running: Mutex<std::collections::HashMap<i64, &str>> =
+            Mutex::new(std::collections::HashMap::from([(2, "download")]));
+        let in_flight = Arc::new(Holds::default());
+        in_flight.run_starts(2);
+
+        let gate = Gate::new();
+        let pressed = thread::current().id();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (woken_tx, woken_rx) = mpsc::channel();
+        let (kill_waits, counts) = (gate.clone(), in_flight.clone());
+        let mut told = 0;
+        let stopped = stop_and_end(
+            &db,
+            &running,
+            &in_flight,
+            |conn| pause_row(conn, 2),
+            || {
+                told += 1;
+                let row = db.try_lock().map(|conn| status(&conn, 2));
+                assert_eq!(
+                    row.ok().flatten().as_deref(),
+                    Some("paused"),
+                    "the windows were told before the row was written, or with the queue locked"
+                );
+                assert!(
+                    running.try_lock().is_ok_and(|registry| registry.is_empty()),
+                    "the windows were told before the child was taken, or with the registry held"
+                );
+                assert!(
+                    !in_flight.wait_for_stops(Duration::ZERO),
+                    "the windows were told with nothing owed for the child the stop took"
+                );
+                assert!(
+                    started_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+                    "a kill was started before the windows were told"
+                );
+            },
+            move |child: &'static str| {
+                // As above: a kill on the thread that pressed says so and
+                // returns, and does not sit on its own gate.
+                let here = thread::current().id() == pressed;
+                let _ = started_tx.send((child, here));
+                if !here {
+                    kill_waits.wait();
+                }
+            },
+            // What the claim this wake brings would find.
+            move || {
+                let _ = woken_tx.send(counts.busy().is_some());
+            },
+        )
+        .unwrap();
+        assert_eq!(stopped, 1);
+        assert_eq!(told, 1, "the windows are told once, kill or no kill");
+        // The call is back, and the kill is under way on another thread.
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(("download", false)),
+            "the child was not handed to a kill off the thread that pressed"
+        );
+        in_flight.run_returns(2);
+        assert!(
+            in_flight.busy().is_none(),
+            "the stop is back, its kill is not, and a claim is open"
+        );
+        assert!(
+            woken_rx.try_recv().is_err(),
+            "the runner was woken before the kill had returned"
+        );
+
+        gate.open();
+        assert_eq!(
+            woken_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the kill returned, and the runner was not woken, or was woken with the kill still counted as owed"
+        );
+        assert_eq!(in_flight.busy(), Some(HashSet::new()));
+
+        // A stop that takes no child tells the windows all the same, counts
+        // nothing, and starts no kill.
+        let mut told = 0;
+        let stopped = stop_and_end(
+            &db,
+            &running,
+            &in_flight,
+            |conn| pause_row(conn, 1),
+            || told += 1,
+            |_child: &str| panic!("there was no child to end"),
+            || panic!("there was no kill to come back from"),
+        )
+        .unwrap();
+        assert_eq!((stopped, told), (1, 1));
+        assert_eq!(in_flight.busy(), Some(HashSet::new()));
+    }
+
+    /// D210: a whole stop counts the child while it still holds the
+    /// registry, which is what `stop` asks of whoever does the counting.
+    /// The count's own lock is held here, so the stop has to wait in the
+    /// moment it counts, and where it waits shows: with the registry, so no
+    /// run can find its child gone (`register`'s `Err(None)`) and be back
+    /// before the count says that child is still to be ended.
+    #[test]
+    fn a_whole_stop_counts_the_child_before_it_lets_the_registry_go() {
+        let db = Mutex::new(fixture());
+        let running: Mutex<std::collections::HashMap<i64, &str>> =
+            Mutex::new(std::collections::HashMap::from([(2, "download")]));
+        let in_flight = Arc::new(Holds::default());
+        let counting = in_flight.held.lock().unwrap();
+        thread::scope(|scope| {
+            let stopping = scope.spawn(|| {
+                stop_and_end(
+                    &db,
+                    &running,
+                    &in_flight,
+                    |conn| pause_row(conn, 2),
+                    || {},
+                    |_child: &str| {},
+                    || {},
+                )
+                .unwrap()
+            });
+            // Until the stop has the registry, or has had it and gone.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while running
+                .try_lock()
+                .is_ok_and(|registry| registry.contains_key(&2))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "the stop never came for the child"
+                );
+                thread::yield_now();
+            }
+            // It cannot count yet. Where is it waiting to?
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                running.try_lock().is_err(),
+                "the registry was let go before the child was counted"
+            );
+            assert_eq!(counting.ending, 0);
+            drop(counting);
+            assert_eq!(stopping.join().unwrap(), 1);
+        });
+        assert!(
+            in_flight.wait_for_stops(Duration::from_secs(5)),
+            "the kill returned and was never counted as ended"
+        );
+        assert!(running.lock().unwrap().is_empty());
     }
 
     /// D210: the case the count is for. A Pause that lands in the moment a
