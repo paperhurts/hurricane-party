@@ -346,7 +346,12 @@ pub fn precaching(conn: &Connection) -> bool {
 /// list actions work on an import (D117). Returns how many jobs it changed.
 pub fn act(app: &AppHandle, batch_id: i64, action: &str) -> Result<usize, String> {
     let statuses = match action {
-        "pause" => "('queued', 'running')",
+        // Every row at once, and then the children (D206): paused one at a
+        // time, each download the run still had queued was started first.
+        "pause" => {
+            return jobs::stop_many(app, jobs::Many::Batch(batch_id), jobs::ListAction::Pause)
+                .map_err(|e| e.to_string())
+        }
         "resume" => "('paused')",
         "retry" => "('failed')",
         other => return Err(format!("{other} is not something a prep run does")),
@@ -366,7 +371,6 @@ pub fn act(app: &AppHandle, batch_id: i64, action: &str) -> Result<usize, String
     };
     for id in &ids {
         match action {
-            "pause" => jobs::pause(app, *id),
             "resume" => jobs::resume(app, *id),
             _ => jobs::retry(app, *id),
         }

@@ -233,13 +233,25 @@ fn waiting_for(dir: &Path) -> String {
 /// Claim one queued job whose folder is there, flipping it to `running` so
 /// two runner iterations can't take the same row, and mark the ones ahead of
 /// it that are waiting on a folder that is not.
-fn claim_next(conn: &Connection, default_root: &Path) -> Result<Claim, DbError> {
+///
+/// One run a job at a time (D206): a job whose last run has not returned
+/// (`busy`) is not claimed, however its row reads. A Resume pressed while a
+/// paused run is still unwinding leaves the row `queued` until that run is
+/// back, and so does a new download given a cancelled one's id. This is the
+/// only place that writes `running`, so a row that says it is the one run's.
+fn claim_next(
+    conn: &Connection,
+    default_root: &Path,
+    busy: &HashSet<i64>,
+) -> Result<Claim, DbError> {
     let all: Vec<(i64, Option<String>, Option<i64>)> = {
         let mut st = conn.prepare(
             "SELECT id, download_root, not_before FROM jobs WHERE status = 'queued' ORDER BY created_at",
         )?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.filter_map(|r| r.ok()).collect()
+        rows.filter_map(|r| r.ok())
+            .filter(|(id, _, _)| !busy.contains(id))
+            .collect()
     };
     if all.is_empty() {
         return Ok(Claim::Empty);
@@ -346,10 +358,30 @@ pub fn set_progress(conn: &Connection, id: i64, p: &Progress) -> Result<(), DbEr
     Ok(())
 }
 
+/// Whether a job's run may go on (D117, D206): its row is there and still
+/// says `running`. A Pause, a Cancel, or a Pause and then a Resume each leave
+/// it reading something else, or gone, and that is the whole of a stop: the
+/// run asks here before each child it starts and after it has registered
+/// one, and before it writes how it ended. Only a claim writes `running`, and
+/// a job is not claimed while a run of it is in flight (`claim_next`), so
+/// the answer is about this run and no other. A row that cannot be read is
+/// not a reason to carry on.
+pub(crate) fn holds(conn: &Connection, id: i64) -> bool {
+    conn.query_row("SELECT status FROM jobs WHERE id = ?1", [id], |r| {
+        r.get::<_, String>(0)
+    })
+    .is_ok_and(|status| status == "running")
+}
+
+/// A run writes how it ended only over the row it holds (D206): `done`,
+/// `failed` and the offline wait all ask for `running` in the statement that
+/// writes them, so a job a person paused, cancelled or resumed while its run
+/// was coming back keeps what they made it.
 fn finish(conn: &Connection, id: i64) -> Result<(), DbError> {
     conn.execute(
         "UPDATE jobs SET status = 'done', stage = 'verify', progress = 1.0,
-                         error = NULL, updated_at = ?2 WHERE id = ?1",
+                         error = NULL, updated_at = ?2
+         WHERE id = ?1 AND status = 'running'",
         params![id, db::now()],
     )?;
     Ok(())
@@ -370,7 +402,8 @@ pub const OFFLINE_WAIT: &str =
 fn hold_offline(conn: &Connection, id: i64) -> Result<(), DbError> {
     let now = db::now();
     conn.execute(
-        "UPDATE jobs SET status = 'queued', error = ?2, not_before = ?3, updated_at = ?4 WHERE id = ?1",
+        "UPDATE jobs SET status = 'queued', error = ?2, not_before = ?3, updated_at = ?4
+         WHERE id = ?1 AND status = 'running'",
         params![id, OFFLINE_WAIT, now + OFFLINE_RETRY_SECS, now],
     )?;
     Ok(())
@@ -378,7 +411,8 @@ fn hold_offline(conn: &Connection, id: i64) -> Result<(), DbError> {
 
 fn fail(conn: &Connection, id: i64, msg: &str) -> Result<(), DbError> {
     conn.execute(
-        "UPDATE jobs SET status = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+        "UPDATE jobs SET status = 'failed', error = ?2, updated_at = ?3
+         WHERE id = ?1 AND status = 'running'",
         params![id, msg, db::now()],
     )?;
     Ok(())
@@ -388,15 +422,25 @@ pub fn retry(app: &AppHandle, id: i64) -> Result<(), DbError> {
     {
         let db = app.state::<Db>();
         let conn = db.0.lock().unwrap();
-        // Stage is preserved deliberately: a retry resumes where it died.
-        conn.execute(
-            "UPDATE jobs SET status = 'queued', error = NULL, not_before = NULL, updated_at = ?2 WHERE id = ?1",
-            params![id, db::now()],
-        )?;
+        retry_in(&conn, id)?;
     }
     app.state::<RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
     Ok(())
+}
+
+/// Retry is for a download that failed, or one waiting out a lost connection
+/// (D141), and for nothing else (D206): it used to requeue whatever the row
+/// was, so a second Retry that arrived once the job was running put a
+/// running job back in the queue. Stage is preserved deliberately: a retry
+/// resumes where it died.
+fn retry_in(conn: &Connection, id: i64) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "UPDATE jobs SET status = 'queued', error = NULL, not_before = NULL, updated_at = ?2
+         WHERE id = ?1
+           AND (status = 'failed' OR (status = 'queued' AND not_before IS NOT NULL))",
+        params![id, db::now()],
+    )?)
 }
 
 /// The child process each running job is waiting on (D117).
@@ -409,34 +453,93 @@ pub fn retry(app: &AppHandle, id: i64) -> Result<(), DbError> {
 #[derive(Default)]
 pub struct Running(pub std::sync::Mutex<std::collections::HashMap<i64, CommandChild>>);
 
-/// Stop a job's child and everything it started (D117). The whole tree, not
-/// the one process: see `WindowPlatform::kill_tree` for the orphan that
-/// `kill` alone leaves behind. Killing a child that has already exited is an
-/// error nobody needs to see.
-fn stop_child(app: &AppHandle, id: i64) {
-    let child = app.state::<Running>().0.lock().unwrap().remove(&id);
-    if let Some(c) = child {
-        crate::platform::platform().kill_tree(c.pid());
-        let _ = c.kill();
+/// Put a job's child where Pause and Cancel find it, then ask whether the
+/// run may still go on (D206), in that order and never the other.
+///
+/// A stop writes the row and then takes whatever child is registered
+/// (`stop`). With the child registered before the row is read, a stop that
+/// came first is seen here, and one that comes after finds the child: there
+/// is no moment between two stages in which a stop does neither. `Err` is a
+/// run that has been stopped, with the child to kill, or with none when the
+/// stop had already taken it. The registry is not held while the row is read.
+pub(crate) fn register<C>(
+    running: &Mutex<std::collections::HashMap<i64, C>>,
+    id: i64,
+    child: C,
+    goes_on: impl FnOnce() -> bool,
+) -> Result<(), Option<C>> {
+    running.lock().unwrap().insert(id, child);
+    if goes_on() {
+        return Ok(());
     }
+    Err(running.lock().unwrap().remove(&id))
 }
 
-/// Pause: stop the child and park the row (D117). The `.part` file stays
-/// exactly where it is, which is the whole point — `resume` hands the job back
-/// to the runner and `--continue` picks up the bytes (D26).
-pub fn pause(app: &AppHandle, id: i64) -> Result<(), DbError> {
-    {
-        let db = app.state::<Db>();
-        let conn = db.0.lock().unwrap();
-        conn.execute(
-            "UPDATE jobs SET status = 'paused', updated_at = ?2
-             WHERE id = ?1 AND status IN ('queued', 'running')",
-            params![id, db::now()],
-        )?;
+/// Stop jobs, in the only order that holds (D206): their rows are written,
+/// and then the children registered for them are taken, to be ended.
+///
+/// The other half of `register`. A run that read its row before `write`
+/// changed it had registered its child before that, so the child is found
+/// here; a run that reads it after sees the stop. Taken the other way round,
+/// child first, a run between two stages registers its next child and reads
+/// a row nobody has written yet, in the time the kill of the last one takes,
+/// and then nothing is left that can stop it. `write` says which jobs it
+/// stopped; neither lock is held while the other is.
+fn stop<C>(
+    db: &Mutex<Connection>,
+    running: &Mutex<std::collections::HashMap<i64, C>>,
+    write: impl FnOnce(&Connection) -> Result<Vec<i64>, DbError>,
+) -> Result<(Vec<i64>, Vec<C>), DbError> {
+    let ids = {
+        let conn = db.lock().unwrap();
+        write(&conn)?
+    };
+    let mut registry = running.lock().unwrap();
+    let children = ids.iter().filter_map(|id| registry.remove(id)).collect();
+    Ok((ids, children))
+}
+
+/// End a child and everything it started (D117). The whole tree, not the
+/// one process: see `WindowPlatform::kill_tree` for the orphan that `kill`
+/// alone leaves behind. Killing a child that has already exited is an error
+/// nobody needs to see.
+pub(crate) fn kill(child: CommandChild) {
+    crate::platform::platform().kill_tree(child.pid());
+    let _ = child.kill();
+}
+
+/// Stop the jobs `write` names: `stop`, then the end of each child it took,
+/// with nothing locked. Returns how many jobs that was.
+fn stop_jobs(
+    app: &AppHandle,
+    write: impl FnOnce(&Connection) -> Result<Vec<i64>, DbError>,
+) -> Result<usize, DbError> {
+    let (ids, children) = stop(&app.state::<Db>().0, &app.state::<Running>().0, write)?;
+    for child in children {
+        kill(child);
     }
-    stop_child(app, id);
     let _ = app.emit("jobs-changed", ());
+    Ok(ids.len())
+}
+
+/// Pause: park the row and stop the child (D117), the row first (D206). The
+/// `.part` file stays exactly where it is, which is the whole point —
+/// `resume` hands the job back to the runner and `--continue` picks up the
+/// bytes (D26).
+pub fn pause(app: &AppHandle, id: i64) -> Result<(), DbError> {
+    stop_jobs(app, |conn| pause_row(conn, id))?;
     Ok(())
+}
+
+/// Park one job's row, and name the job only if that stopped it: one that
+/// was neither waiting nor running has no child of its own left to end.
+fn pause_row(conn: &Connection, id: i64) -> Result<Vec<i64>, DbError> {
+    let parked = conn.execute(
+        "UPDATE jobs SET status = 'paused', updated_at = ?2
+         WHERE id = ?1 AND status IN ('queued', 'running')",
+        params![id, db::now()],
+    )?;
+    Ok(if parked > 0 { vec![id] } else { Vec::new() })
 }
 
 /// Resume a paused job where it stopped: its stage is kept, as a retry's is.
@@ -481,19 +584,20 @@ fn dismiss_in(conn: &Connection, ids: &[i64]) -> Result<usize, DbError> {
     Ok(n)
 }
 
-/// Cancel: stop the child and drop the row (D117). A finished job is not
-/// cancellable — it already happened. Any `.part` stays on disk; the file name
-/// carries the video id, so importing the same video again resumes those
-/// bytes rather than orphaning them for good.
+/// Cancel: drop the row and stop the child (D117), the row first (D206: it
+/// used to be the child). A finished job is not cancellable — it already
+/// happened. Any `.part` stays on disk; the file name carries the video id,
+/// so importing the same video again resumes those bytes rather than
+/// orphaning them for good.
 pub fn cancel(app: &AppHandle, id: i64) -> Result<(), DbError> {
-    stop_child(app, id);
-    {
-        let db = app.state::<Db>();
-        let conn = db.0.lock().unwrap();
-        conn.execute("DELETE FROM jobs WHERE id = ?1 AND status != 'done'", [id])?;
-    }
-    let _ = app.emit("jobs-changed", ());
+    stop_jobs(app, |conn| cancel_row(conn, id))?;
     Ok(())
+}
+
+/// Drop one job's row, and name the job only if there was one to drop.
+fn cancel_row(conn: &Connection, id: i64) -> Result<Vec<i64>, DbError> {
+    let dropped = conn.execute("DELETE FROM jobs WHERE id = ?1 AND status != 'done'", [id])?;
+    Ok(if dropped > 0 { vec![id] } else { Vec::new() })
 }
 
 /// What asking for a download to be audio only did (#162, D138).
@@ -655,19 +759,77 @@ pub enum ListAction {
     Cancel,
 }
 
-/// The ids a list-wide action touches: everything of that import that has not
-/// finished and that the action can change.
-fn list_ids(conn: &Connection, playlist_id: i64, action: ListAction) -> Result<Vec<i64>, DbError> {
-    let statuses = match action {
+/// The statuses an action can change: everything that has not finished and
+/// that it has something to do to.
+fn changed_by(action: ListAction) -> &'static str {
+    match action {
         ListAction::Pause => "('queued', 'running')",
         ListAction::Resume => "('paused')",
         ListAction::Cancel => "('queued', 'running', 'paused', 'failed')",
-    };
+    }
+}
+
+/// The ids a list-wide action touches: everything of that import that has not
+/// finished and that the action can change.
+fn list_ids(conn: &Connection, playlist_id: i64, action: ListAction) -> Result<Vec<i64>, DbError> {
+    let statuses = changed_by(action);
     let mut st = conn.prepare(&format!(
         "SELECT id FROM jobs WHERE playlist_id = ?1 AND status IN {statuses} ORDER BY id"
     ))?;
     let rows = st.query_map([playlist_id], |r| r.get::<_, i64>(0))?;
     Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// The downloads a many-at-once stop is for: a playlist import's (D117) or a
+/// prep run's (D140).
+#[derive(Clone, Copy)]
+pub enum Many {
+    List(i64),
+    Batch(i64),
+}
+
+/// Park, or for Cancel drop, every job of a list or a prep run that the
+/// action can change, in one statement, and say which they were (D206).
+///
+/// All of them before any child is stopped. Stopping a running job frees its
+/// slot, and the runner fills a free slot with the oldest job still `queued`,
+/// which was the next one of the very list being paused: stopped one at a
+/// time, every queued job was started in order to be stopped. Written at
+/// once, there is none left for the runner to take.
+fn stop_rows(conn: &Connection, of: Many, action: ListAction) -> Result<Vec<i64>, DbError> {
+    let (column, key) = match of {
+        Many::List(id) => ("playlist_id", id),
+        Many::Batch(id) => ("batch_id", id),
+    };
+    let these = format!("{column} = ?1 AND status IN {}", changed_by(action));
+    let returning = |sql: String, values: &[&dyn rusqlite::ToSql]| {
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(values, |r| r.get::<_, i64>(0))?;
+        rows.collect::<Result<Vec<i64>, _>>()
+    };
+    let mut ids = match action {
+        ListAction::Pause => returning(
+            format!(
+                "UPDATE jobs SET status = 'paused', updated_at = ?2 WHERE {these} RETURNING id"
+            ),
+            params![key, db::now()],
+        )?,
+        ListAction::Cancel => returning(
+            format!("DELETE FROM jobs WHERE {these} RETURNING id"),
+            params![key],
+        )?,
+        // A resume stops nothing.
+        ListAction::Resume => Vec::new(),
+    };
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// Pause or cancel every unfinished download of a list or a prep run: the
+/// rows first, all at once, and then the children of the ones that were
+/// running (D206). Returns how many jobs it changed.
+pub fn stop_many(app: &AppHandle, of: Many, action: ListAction) -> Result<usize, DbError> {
+    stop_jobs(app, |conn| stop_rows(conn, of, action))
 }
 
 /// Pause, resume or cancel every unfinished job of one playlist import in one
@@ -679,42 +841,68 @@ pub fn apply_to_list(
     playlist_id: i64,
     action: ListAction,
 ) -> Result<usize, DbError> {
+    if !matches!(action, ListAction::Resume) {
+        return stop_many(app, Many::List(playlist_id), action);
+    }
     let ids = {
         let db = app.state::<Db>();
         let conn = db.0.lock().unwrap();
         list_ids(&conn, playlist_id, action)?
     };
     for id in &ids {
-        match action {
-            ListAction::Pause => pause(app, *id)?,
-            ListAction::Resume => resume(app, *id)?,
-            ListAction::Cancel => cancel(app, *id)?,
-        }
+        resume(app, *id)?;
     }
     Ok(ids.len())
 }
 
-/// Whether a job that just ended was stopped on purpose rather than failing:
-/// its row is gone (cancelled) or parked (paused). Either way the runner must
-/// not write "failed" over what a person asked for.
-fn stopped_on_purpose(conn: &Connection, id: i64) -> bool {
-    match conn.query_row("SELECT status FROM jobs WHERE id = ?1", [id], |r| {
-        r.get::<_, String>(0)
-    }) {
-        Ok(status) => status == "paused",
-        Err(_) => true,
+/// Land a finished download: its track in the library, the track in the list
+/// the job was queued for, and the job done. All three, or none (D206).
+///
+/// None when the job was stopped in its last moment, after its last child
+/// had gone, when there was nothing to kill: a paused or cancelled job is
+/// not filed in the library or its list, and not marked done. Its file stays
+/// where it is, as a `.part` does, and a Resume finds it finished (D26). The
+/// caller holds the lock from the question to the last write, so no stop
+/// lands between them. Returns the track's id when it landed.
+fn land(
+    conn: &Connection,
+    job: &Job,
+    default_root: Option<&Path>,
+    track: &pipeline::Track,
+) -> Option<i64> {
+    if !holds(conn, job.id) {
+        return None;
+    }
+    match record_media(conn, default_root, track) {
+        Err(e) => {
+            let _ = fail(conn, job.id, &format!("downloaded, but not recorded: {e}"));
+            None
+        }
+        Ok(media_id) => {
+            // The list this job was queued for (#137). A track that lands
+            // twice is added once: `playlist::add` is the same call the
+            // library's own button makes.
+            if let Some(pid) = job.playlist_id {
+                if let Err(e) = crate::playlist::add(conn, pid, media_id) {
+                    eprintln!("job {}: downloaded, but not filed: {e}", job.id);
+                }
+            }
+            let _ = finish(conn, job.id);
+            Some(media_id)
+        }
     }
 }
 
 /// Record a finished download in the library.
-fn record_media(app: &AppHandle, track: &pipeline::Track) -> Result<i64, DbError> {
-    let db = app.state::<Db>();
-    let conn = db.0.lock().unwrap();
-
+fn record_media(
+    conn: &Connection,
+    default_root: Option<&Path>,
+    track: &pipeline::Track,
+) -> Result<i64, DbError> {
     // The folder it landed in (#154): the app's own is "Default", a chosen one
     // is named after itself.
     let root = std::path::PathBuf::from(&track.root);
-    let is_default = pipeline::default_root(app).is_ok_and(|d| d == root);
+    let is_default = default_root.is_some_and(|d| d == root);
     let label = if is_default {
         "Default".to_string()
     } else {
@@ -722,7 +910,7 @@ fn record_media(app: &AppHandle, track: &pipeline::Track) -> Result<i64, DbError
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Downloads".to_string())
     };
-    let root_id = db::ensure_root(&conn, &label, &root.to_string_lossy())?;
+    let root_id = db::ensure_root(conn, &label, &root.to_string_lossy())?;
 
     // D28: store the path relative to its root so a drive returning under a
     // different letter doesn't orphan every row.
@@ -786,38 +974,25 @@ async fn run_one(app: AppHandle, job: Job) {
     let db = app.state::<Db>();
     match result {
         Ok(track) => {
-            match record_media(&app, &track) {
-                Err(e) => {
-                    let conn = db.0.lock().unwrap();
-                    let _ = fail(&conn, job.id, &format!("downloaded, but not recorded: {e}"));
-                }
-                Ok(media_id) => {
-                    {
-                        let conn = db.0.lock().unwrap();
-                        // The list this job was queued for (#137). A track that
-                        // lands twice is added once: `playlist::add` is the same
-                        // call the library's own button makes.
-                        if let Some(pid) = job.playlist_id {
-                            if let Err(e) = crate::playlist::add(&conn, pid, media_id) {
-                                eprintln!("job {}: downloaded, but not filed: {e}", job.id);
-                            }
-                        }
-                        let _ = finish(&conn, job.id);
-                    }
-                    // Fingerprinted as it lands, and checked against the
-                    // length the site said (#164, D142). Off the async
-                    // runtime: a film is gigabytes to read.
-                    let (app2, path, seconds) = (app.clone(), track.path.clone(), track.duration_s);
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        crate::integrity::at_import(
-                            &app2,
-                            media_id,
-                            std::path::Path::new(&path),
-                            seconds,
-                        );
-                    })
-                    .await;
-                }
+            let default_root = pipeline::default_root(&app).ok();
+            let landed = {
+                let conn = db.0.lock().unwrap();
+                land(&conn, &job, default_root.as_deref(), &track)
+            };
+            if let Some(media_id) = landed {
+                // Fingerprinted as it lands, and checked against the
+                // length the site said (#164, D142). Off the async
+                // runtime: a film is gigabytes to read.
+                let (app2, path, seconds) = (app.clone(), track.path.clone(), track.duration_s);
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    crate::integrity::at_import(
+                        &app2,
+                        media_id,
+                        std::path::Path::new(&path),
+                        seconds,
+                    );
+                })
+                .await;
             }
             let _ = app.emit("library-changed", ());
             // Its folder may have just become a root (D136): watch it (#111).
@@ -826,13 +1001,12 @@ async fn run_one(app: AppHandle, job: Job) {
         Err(e) => {
             let conn = db.0.lock().unwrap();
             // A killed child fails its stage; if a person paused or cancelled
-            // the job, that is what happened, not an error (D117).
-            if !stopped_on_purpose(&conn, job.id) {
-                if e.is_offline() {
-                    let _ = hold_offline(&conn, job.id);
-                } else {
-                    let _ = fail(&conn, job.id, &e.to_string());
-                }
+            // the job, that is what happened, not an error (D117). Neither
+            // write lands on a row that no longer says `running` (D206).
+            if e.is_offline() {
+                let _ = hold_offline(&conn, job.id);
+            } else {
+                let _ = fail(&conn, job.id, &e.to_string());
             }
         }
     }
@@ -861,11 +1035,16 @@ pub fn spawn_runner(app: AppHandle) {
             }
 
             let default_root = pipeline::default_root(&app).ok();
+            // Read before the claim and not after: only this loop adds to
+            // it, so a job cannot start a run in between, and one whose run
+            // returns in between is left for the next turn, which that
+            // run's own notify brings.
+            let busy = in_flight.lock().unwrap().clone();
             let claimed = {
                 let db = app.state::<Db>();
                 let conn = db.0.lock().unwrap();
                 match &default_root {
-                    Some(d) => claim_next(&conn, d).unwrap_or(Claim::Empty),
+                    Some(d) => claim_next(&conn, d, &busy).unwrap_or(Claim::Empty),
                     None => Claim::Empty,
                 }
             };
@@ -923,6 +1102,12 @@ mod tests {
         .unwrap();
     }
 
+    /// No run in flight, which is what a claim sees in every test but the
+    /// one about a run that has not returned.
+    fn idle() -> HashSet<i64> {
+        HashSet::new()
+    }
+
     /// D141: a download that lost its connection waits out its minute in the
     /// queue, is not claimed before then, and is claimed after.
     #[test]
@@ -943,14 +1128,17 @@ mod tests {
             })
             .unwrap();
         assert_eq!((status.as_str(), error.as_str()), ("queued", OFFLINE_WAIT));
-        assert!(matches!(claim_next(&conn, &here).unwrap(), Claim::Waiting));
+        assert!(matches!(
+            claim_next(&conn, &here, &idle()).unwrap(),
+            Claim::Waiting
+        ));
 
         conn.execute(
             "UPDATE jobs SET not_before = ?1 WHERE id = 1",
             [db::now() - 1],
         )
         .unwrap();
-        match claim_next(&conn, &here).unwrap() {
+        match claim_next(&conn, &here, &idle()).unwrap() {
             Claim::Job(j) => assert_eq!((j.id, j.error), (1, None)),
             _ => panic!("the wait was over, and it was not claimed"),
         }
@@ -1008,7 +1196,7 @@ mod tests {
 
         // The runner's claim leaves the note where it is.
         assert!(
-            matches!(claim_next(&conn, &here).unwrap(), Claim::Job(_)),
+            matches!(claim_next(&conn, &here, &idle()).unwrap(), Claim::Job(_)),
             "a job was not claimed again"
         );
         assert_eq!(own_output(&conn, 1).as_deref(), Some(wrote));
@@ -1157,7 +1345,7 @@ mod tests {
             )
             .unwrap();
         }
-        match claim_next(&conn, &here).unwrap() {
+        match claim_next(&conn, &here, &idle()).unwrap() {
             Claim::Job(j) => assert_eq!(j.id, 2),
             _ => panic!("the job whose folder is there runs"),
         }
@@ -1170,15 +1358,21 @@ mod tests {
         assert!(error
             .unwrap()
             .starts_with("Waiting for the download folder"));
-        assert!(matches!(claim_next(&conn, &here).unwrap(), Claim::Waiting));
+        assert!(matches!(
+            claim_next(&conn, &here, &idle()).unwrap(),
+            Claim::Waiting
+        ));
         // Its folder comes back: it runs, and the waiting words go.
         std::fs::create_dir_all(&gone).unwrap();
-        match claim_next(&conn, &here).unwrap() {
+        match claim_next(&conn, &here, &idle()).unwrap() {
             Claim::Job(j) => assert_eq!((j.id, j.error), (1, None)),
             _ => panic!("the job runs once its folder is back"),
         }
         std::fs::remove_dir_all(&gone).ok();
-        assert!(matches!(claim_next(&conn, &here).unwrap(), Claim::Empty));
+        assert!(matches!(
+            claim_next(&conn, &here, &idle()).unwrap(),
+            Claim::Empty
+        ));
     }
 
     fn fixture() -> Connection {
@@ -1222,16 +1416,428 @@ mod tests {
         assert!(list_ids(&conn, 99, ListAction::Cancel).unwrap().is_empty());
     }
 
+    fn status(conn: &Connection, id: i64) -> Option<String> {
+        conn.query_row("SELECT status FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .ok()
+    }
+
+    /// D206: a run may go on only while its row says `running`. Paused,
+    /// cancelled, and paused then resumed all read as a stop.
     #[test]
-    fn a_paused_or_cancelled_job_is_not_a_failure() {
+    fn a_run_goes_on_only_while_its_row_says_running() {
         let conn = fixture();
-        assert!(stopped_on_purpose(&conn, 3), "paused");
-        conn.execute("DELETE FROM jobs WHERE id = 1", []).unwrap();
-        assert!(stopped_on_purpose(&conn, 1), "cancelled: the row is gone");
-        assert!(
-            !stopped_on_purpose(&conn, 2),
-            "still running means it really failed"
+        assert!(holds(&conn, 2), "running");
+        assert!(!holds(&conn, 3), "paused");
+        assert!(!holds(&conn, 1), "queued: paused, then resumed");
+        assert!(!holds(&conn, 4), "failed");
+        assert!(!holds(&conn, 5), "done");
+        conn.execute("DELETE FROM jobs WHERE id = 2", []).unwrap();
+        assert!(!holds(&conn, 2), "cancelled: the row is gone");
+    }
+
+    /// D117, D206: a job a person paused or cancelled is not a failure, and
+    /// is not done either. However its run ends, it writes that end only
+    /// over a row that still says `running`: a paused row stays paused, a
+    /// cancelled one stays gone, and one resumed while its run was still
+    /// coming back stays in the queue.
+    #[test]
+    fn a_run_writes_its_end_only_over_the_row_it_holds() {
+        type End = fn(&Connection, i64);
+        let ends: [(&str, End); 3] = [
+            ("done", |c, id| finish(c, id).unwrap()),
+            ("failed", |c, id| fail(c, id, "yt-dlp failed (1)").unwrap()),
+            ("queued", |c, id| hold_offline(c, id).unwrap()),
+        ];
+        for (written, end) in ends {
+            let conn = fixture();
+            // 1 is queued, 3 paused, and 4 failed; none is the run's to end.
+            for (id, kept) in [(1, "queued"), (3, "paused"), (4, "failed"), (5, "done")] {
+                end(&conn, id);
+                assert_eq!(status(&conn, id).as_deref(), Some(kept), "{written}");
+            }
+            let waits: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE not_before IS NOT NULL OR error IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(waits, 0, "{written}: nothing was written beside the status");
+            // Cancelled: no row comes back.
+            conn.execute("DELETE FROM jobs WHERE id = 6", []).unwrap();
+            end(&conn, 6);
+            assert_eq!(status(&conn, 6), None, "{written}");
+            // The one that is still running is the run's, and takes its end.
+            end(&conn, 2);
+            assert_eq!(status(&conn, 2).as_deref(), Some(written));
+        }
+    }
+
+    /// D206: a stop that lands between two of a job's stages, when the
+    /// registry holds no live child, is not lost. The next child is
+    /// registered before the row is read, so a stop that came first is seen,
+    /// and one that comes after finds the child.
+    #[test]
+    fn a_stop_between_two_stages_is_never_lost() {
+        let conn = fixture();
+        let running: Mutex<std::collections::HashMap<i64, &str>> = Mutex::default();
+        let has = |id: i64| running.lock().unwrap().contains_key(&id);
+
+        // Not stopped: the child is registered and the run goes on.
+        assert_eq!(register(&running, 2, "probe", || holds(&conn, 2)), Ok(()));
+        assert!(has(2));
+
+        // Paused after the probe ended: Pause found only the dead child. The
+        // download's child is handed back to be killed, and is not left
+        // registered.
+        conn.execute("UPDATE jobs SET status = 'paused' WHERE id = 2", [])
+            .unwrap();
+        running.lock().unwrap().remove(&2);
+        assert_eq!(
+            register(&running, 2, "download", || holds(&conn, 2)),
+            Err(Some("download"))
         );
-        assert!(!stopped_on_purpose(&conn, 6));
+        assert!(!has(2));
+
+        // Cancelled there instead: the same, with the row gone.
+        conn.execute("DELETE FROM jobs WHERE id = 2", []).unwrap();
+        assert_eq!(
+            register(&running, 2, "download", || holds(&conn, 2)),
+            Err(Some("download"))
+        );
+        assert!(!has(2));
+
+        // Paused and resumed before the run looked: the row is queued, which
+        // is not this run's either.
+        assert_eq!(
+            register(&running, 1, "download", || holds(&conn, 1)),
+            Err(Some("download"))
+        );
+
+        // A Pause that lands in the very moment the row is read finds the
+        // child already there to stop. It takes it, and the run stops with
+        // nothing left to kill: the child is ended once, by the Pause.
+        let conn = fixture();
+        let mut taken = None;
+        let pause_lands = || {
+            // `try_lock`: the registry is free while the row is read, or
+            // this would wait on itself for good.
+            let mut held = running
+                .try_lock()
+                .expect("the registry is held while the row is read");
+            conn.execute("UPDATE jobs SET status = 'paused' WHERE id = 2", [])
+                .unwrap();
+            taken = held.remove(&2);
+            holds(&conn, 2)
+        };
+        assert_eq!(register(&running, 2, "extract", pause_lands), Err(None));
+        assert_eq!(
+            taken,
+            Some("extract"),
+            "the child was not registered when the row was read"
+        );
+        assert!(!has(2));
+    }
+
+    /// D206: a stop writes the row before it takes the child, Cancel as
+    /// Pause does. A run between two stages that registers its next child
+    /// and reads its row in the moment before the stop writes it goes on,
+    /// rightly, by what it read; so the stop must come for the child after,
+    /// and find it. Taken the other way round, that child is one nothing is
+    /// left to stop.
+    #[test]
+    fn a_stop_writes_the_row_before_it_takes_the_child() {
+        for cancel in [false, true] {
+            let db = Mutex::new(fixture());
+            let running: Mutex<std::collections::HashMap<i64, &str>> = Mutex::default();
+            // The probe has ended and nothing is registered for job 2.
+            let (ids, taken) = stop(&db, &running, |conn| {
+                // The run, in the instant before its row changes: the
+                // download's child goes in, and the row still says running.
+                assert!(
+                    running.try_lock().is_ok(),
+                    "the registry is held while the row is written"
+                );
+                assert_eq!(register(&running, 2, "download", || holds(conn, 2)), Ok(()));
+                let sql = if cancel {
+                    "DELETE FROM jobs WHERE id = 2"
+                } else {
+                    "UPDATE jobs SET status = 'paused' WHERE id = 2"
+                };
+                conn.execute(sql, [])?;
+                Ok(vec![2])
+            })
+            .unwrap();
+            assert_eq!(ids, [2]);
+            assert_eq!(
+                taken,
+                ["download"],
+                "the child the run had just registered was left running"
+            );
+            assert!(running.lock().unwrap().is_empty());
+            assert!(!holds(&db.lock().unwrap(), 2));
+        }
+    }
+
+    /// A stop names a job, and so takes its child, only when it stopped it.
+    /// Pause is for a download that is waiting or running; Cancel is for
+    /// anything unfinished, and a finished one already happened (D117).
+    #[test]
+    fn a_stop_names_only_the_job_it_stopped() {
+        let conn = fixture();
+        for (id, named, after) in [
+            (1, true, Some("paused")),
+            (2, true, Some("paused")),
+            (3, false, Some("paused")),
+            (4, false, Some("failed")),
+            (5, false, Some("done")),
+            (99, false, None),
+        ] {
+            let stopped = pause_row(&conn, id).unwrap();
+            assert_eq!(stopped, if named { vec![id] } else { vec![] }, "{id}");
+            assert_eq!(status(&conn, id).as_deref(), after, "{id}");
+        }
+        let conn = fixture();
+        for (id, named, after) in [
+            (1, true, None),
+            (2, true, None),
+            (3, true, None),
+            (4, true, None),
+            (5, false, Some("done")),
+            (99, false, None),
+        ] {
+            let stopped = cancel_row(&conn, id).unwrap();
+            assert_eq!(stopped, if named { vec![id] } else { vec![] }, "{id}");
+            assert_eq!(status(&conn, id).as_deref(), after, "{id}");
+        }
+        // The stranger was nobody's to stop.
+        assert_eq!(status(&conn, 6).as_deref(), Some("queued"));
+    }
+
+    /// D206: a job stopped in its last moment, when its file was whole and
+    /// there was nothing left to kill, is still a stopped job: its track is
+    /// not put in the library or in its list, and it is not marked done. A
+    /// job still running lands in all three.
+    #[test]
+    fn a_stopped_job_lands_nowhere_and_a_running_one_lands_whole() {
+        // Never made: recording a track touches no disk.
+        let root = std::env::temp_dir().join("hp-206-land");
+        let track = pipeline::Track {
+            id: "abc".into(),
+            title: "Some Talk".into(),
+            uploader: None,
+            duration_s: Some(60.0),
+            path: root
+                .join("youtube")
+                .join("Some Talk [abc].mp3")
+                .to_string_lossy()
+                .into_owned(),
+            filesize: 7_000,
+            kind: "audio".into(),
+            root: root.to_string_lossy().into_owned(),
+        };
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let job_of = |conn: &Connection, id: i64| -> Job {
+            conn.query_row("SELECT * FROM jobs WHERE id = ?1", [id], row_to_job)
+                .unwrap()
+        };
+
+        // Paused; paused and resumed; cancelled. Each was running, in list
+        // 7, when its last child ended.
+        let conn = fixture();
+        let stopped = [job_of(&conn, 3), job_of(&conn, 1), job_of(&conn, 2)];
+        conn.execute("DELETE FROM jobs WHERE id = 2", []).unwrap();
+        for job in &stopped {
+            assert_eq!(job.playlist_id, Some(7));
+            assert_eq!(land(&conn, job, None, &track), None, "job {}", job.id);
+        }
+        for table in ["media", "playlist_items", "library_roots"] {
+            assert_eq!(count(&conn, table), 0, "{table}");
+        }
+        assert_eq!(status(&conn, 3).as_deref(), Some("paused"));
+        assert_eq!(status(&conn, 1).as_deref(), Some("queued"));
+        assert_eq!(status(&conn, 2), None);
+
+        // Still running: in the library, in its list, and done.
+        let conn = fixture();
+        let media_id = land(&conn, &job_of(&conn, 2), None, &track).expect("a running job lands");
+        assert_eq!(count(&conn, "media"), 1);
+        let filed: Vec<i64> = conn
+            .prepare("SELECT media_id FROM playlist_items WHERE playlist_id = 7")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert_eq!(filed, [media_id]);
+        assert_eq!(status(&conn, 2).as_deref(), Some("done"));
+    }
+
+    /// D206: one run a job at a time. A job whose last run has not returned
+    /// is not claimed, whatever its row says, and is claimed once it has.
+    #[test]
+    fn a_job_whose_run_has_not_returned_is_not_claimed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        let here = std::env::temp_dir();
+        for id in [1, 2] {
+            conn.execute(
+                "INSERT INTO jobs (id, url, status, stage, created_at, updated_at, download_root)
+                 VALUES (?1, 'https://youtu.be/x', 'queued', 'download', ?1, ?1, ?2)",
+                params![id, here.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        // Job 1 was paused and resumed; the run Pause stopped is still
+        // coming back. The older job is passed over for the one behind it.
+        let unwinding = HashSet::from([1]);
+        match claim_next(&conn, &here, &unwinding).unwrap() {
+            Claim::Job(j) => assert_eq!(j.id, 2),
+            _ => panic!("the job behind it runs"),
+        }
+        assert!(matches!(
+            claim_next(&conn, &here, &unwinding).unwrap(),
+            Claim::Empty
+        ));
+        assert_eq!(status(&conn, 1).as_deref(), Some("queued"));
+        // Its run is back: now it goes.
+        match claim_next(&conn, &here, &idle()).unwrap() {
+            Claim::Job(j) => assert_eq!(j.id, 1),
+            _ => panic!("the run returned, and the job was not claimed"),
+        }
+    }
+
+    /// D206: Pause all and Cancel the rest write every row before any child
+    /// is stopped, so the slot a stopped download frees finds nothing of
+    /// that list or that prep run left to start.
+    #[test]
+    fn stopping_many_leaves_the_runner_none_of_them_to_start() {
+        let here = std::env::temp_dir();
+        let more = |conn: &Connection| {
+            // Two more of the import waiting behind the first, as a list of
+            // forty has thirty-eight, and one of a prep run.
+            conn.execute("INSERT INTO batches (id, created_at) VALUES (9, 0)", [])
+                .unwrap();
+            for (id, pid, batch) in [(7, Some(7), None), (8, Some(7), None), (9, None, Some(9))] {
+                conn.execute(
+                    "INSERT INTO jobs (id, url, status, stage, playlist_id, batch_id, created_at, updated_at)
+                     VALUES (?1, 'https://x', 'queued', 'probe', ?2, ?3, 0, 0)",
+                    params![id, pid, batch],
+                )
+                .unwrap();
+            }
+        };
+        let left = |conn: &Connection| -> Vec<(i64, String)> {
+            conn.prepare("SELECT id, status FROM jobs ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+        let named = |rows: &[(i64, &str)]| -> Vec<(i64, String)> {
+            rows.iter().map(|(id, s)| (*id, s.to_string())).collect()
+        };
+
+        let conn = fixture();
+        more(&conn);
+        assert_eq!(
+            stop_rows(&conn, Many::List(7), ListAction::Pause).unwrap(),
+            [1, 2, 7, 8]
+        );
+        assert_eq!(
+            left(&conn),
+            named(&[
+                (1, "paused"),
+                (2, "paused"),
+                (3, "paused"),
+                (4, "failed"),
+                (5, "done"),
+                (6, "queued"),
+                (7, "paused"),
+                (8, "paused"),
+                (9, "queued"),
+            ])
+        );
+        // Everything the runner can start now, with the list's slots free:
+        // the two strangers, and nothing of the list.
+        let mut started = Vec::new();
+        while let Claim::Job(j) = claim_next(&conn, &here, &idle()).unwrap() {
+            started.push(j.id);
+        }
+        started.sort_unstable();
+        assert_eq!(started, [6, 9]);
+
+        // Cancel the rest: everything unfinished goes, failed included; what
+        // finished stays, and so does every other download.
+        let conn = fixture();
+        more(&conn);
+        assert_eq!(
+            stop_rows(&conn, Many::List(7), ListAction::Cancel).unwrap(),
+            [1, 2, 3, 4, 7, 8]
+        );
+        assert_eq!(
+            left(&conn),
+            named(&[(5, "done"), (6, "queued"), (9, "queued")])
+        );
+
+        // A prep run's Pause is the same, by its batch.
+        assert_eq!(
+            stop_rows(&conn, Many::Batch(9), ListAction::Pause).unwrap(),
+            [9]
+        );
+        assert_eq!(
+            left(&conn),
+            named(&[(5, "done"), (6, "queued"), (9, "paused")])
+        );
+        // A resume is not a stop, and a list that is not there has nothing.
+        assert!(stop_rows(&conn, Many::Batch(9), ListAction::Resume)
+            .unwrap()
+            .is_empty());
+        assert!(stop_rows(&conn, Many::List(99), ListAction::Cancel)
+            .unwrap()
+            .is_empty());
+        assert_eq!(left(&conn).len(), 3);
+    }
+
+    /// D206: Retry is for a download that failed, or one waiting out a lost
+    /// connection (D141). A running job is not put back in the queue, where
+    /// a second run would be started on it; a paused one has Resume, and a
+    /// finished one already happened.
+    #[test]
+    fn retry_is_for_a_failed_download_or_one_waiting_for_a_connection() {
+        let conn = fixture();
+        conn.execute(
+            "UPDATE jobs SET error = 'Video unavailable' WHERE id = 4",
+            [],
+        )
+        .unwrap();
+        for (id, kept) in [(1, "queued"), (2, "running"), (3, "paused"), (5, "done")] {
+            assert_eq!(retry_in(&conn, id).unwrap(), 0, "{kept}");
+            assert_eq!(status(&conn, id).as_deref(), Some(kept));
+        }
+        assert_eq!(retry_in(&conn, 4).unwrap(), 1);
+        let (state, error): (String, Option<String>) = conn
+            .query_row("SELECT status, error FROM jobs WHERE id = 4", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((state.as_str(), error), ("queued", None));
+
+        // Waiting its minute for a connection: a Retry cuts the wait short.
+        hold_offline(&conn, 2).unwrap();
+        assert_eq!(retry_in(&conn, 2).unwrap(), 1);
+        let (state, error, not_before): (String, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, error, not_before FROM jobs WHERE id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((state.as_str(), error, not_before), ("queued", None, None));
+        assert_eq!(retry_in(&conn, 99).unwrap(), 0);
     }
 }

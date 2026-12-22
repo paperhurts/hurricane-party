@@ -38,6 +38,11 @@ pub enum PipelineError {
     BadUrl(String),
     #[error("{0}")]
     Io(String),
+    /// The job was paused or cancelled, and its run found that out between
+    /// two of its children (D206). Not a failure, and never written to the
+    /// row as one: a row that has been stopped takes no ending from its run.
+    #[error("the download was stopped")]
+    Stopped,
 }
 
 /// What a yt-dlp failure says to a person (D112). A failure we recognise leads
@@ -1042,25 +1047,52 @@ pub(crate) fn validate_url(raw: &str) -> Result<String> {
     }
 }
 
-/// Phase 1 — probe. No download. Cheap enough to run on paste.
+/// Whether a job's run may start its next child (D206): not once its row
+/// has been paused or cancelled. Asked at the head of every stage, so a stop
+/// that landed while the job had no child to kill, after its claim, or
+/// between two stages, starts nothing more. A probe made for no job (a
+/// pasted link) has no row and nothing to ask.
+fn goes_on(app: &AppHandle, job_id: Option<i64>) -> Result<()> {
+    let Some(id) = job_id else {
+        return Ok(());
+    };
+    match with_db(app, |conn| crate::jobs::holds(conn, id)) {
+        Some(true) => Ok(()),
+        _ => Err(PipelineError::Stopped),
+    }
+}
+
 /// Hand a job's current child to the runner's registry, so Pause and Cancel
 /// can stop it (D117). Each stage replaces the last: probe, download, extract.
+///
+/// The row is read again once the child is registered (D206,
+/// `jobs::register`): a stop that came between the stage's first look and
+/// here found no child of this stage to kill, so the stage ends the child
+/// itself and stops.
 fn track_child(
     app: &AppHandle,
     job_id: Option<i64>,
     child: tauri_plugin_shell::process::CommandChild,
-) {
-    if let Some(id) = job_id {
-        app.state::<crate::jobs::Running>()
-            .0
-            .lock()
-            .unwrap()
-            .insert(id, child);
+) -> Result<()> {
+    let Some(id) = job_id else {
+        return Ok(());
+    };
+    let running = app.state::<crate::jobs::Running>();
+    match crate::jobs::register(&running.0, id, child, || goes_on(app, job_id).is_ok()) {
+        Ok(()) => Ok(()),
+        Err(child) => {
+            if let Some(child) = child {
+                crate::jobs::kill(child);
+            }
+            Err(PipelineError::Stopped)
+        }
     }
 }
 
+/// Phase 1 — probe. No download. Cheap enough to run on paste.
 pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Probed> {
     let url = &validate_url(url)?;
+    goes_on(app, job_id)?;
     emit(
         app,
         job_id,
@@ -1092,7 +1124,7 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    track_child(app, job_id, child)?;
 
     let mut json = String::new();
     let mut tail = Tail::new();
@@ -1467,6 +1499,10 @@ async fn download_media(
     want_video: bool,
     root: &Path,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
+    // The probe has ended and its child with it: a Pause or a Cancel since
+    // then had nothing to kill (D206).
+    goes_on(app, job_id)?;
+
     // Grouped by extractor, flat within it (D49).
     //
     // architecture.md's template also nested by `%(uploader)s`, which was
@@ -1530,7 +1566,7 @@ async fn download_media(
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    track_child(app, job_id, child)?;
 
     let mut tail = Tail::new();
     let mut code = 0;
@@ -1904,6 +1940,9 @@ async fn extract_mp3(
     if dest == src {
         return Ok(dest); // already an mp3
     }
+    // The download has ended, or was found whole, and no child is running:
+    // a Pause or a Cancel since then had nothing to kill (D206).
+    goes_on(app, job_id)?;
 
     // Write to a scratch name and rename only on success. A killed ffmpeg
     // otherwise leaves a truncated file with the finished name, and the resume
@@ -1997,7 +2036,7 @@ async fn extract_mp3(
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start ffmpeg: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    track_child(app, job_id, child)?;
 
     let mut tail = Tail::new();
     let mut code = 0;
