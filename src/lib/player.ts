@@ -200,3 +200,25 @@ export function wearLevel(el: Level, level: Level | null): void {
   el.volume = level.volume;
   el.muted = level.muted;
 }
+
+/**
+ * The level a video window plays at (D214). Its own, once it has one. Until
+ * then the track's, as Main last set it, and unmuted: Main's volume shows and
+ * drives whatever is playing (D81), so the first video of a window starts
+ * where that slider is, and not at the full volume an element is built with.
+ * `track` is null when Main has not said yet, and the element is then left
+ * as it was built.
+ */
+export function firstLevel(own: Level | null, track: number | null): Level | null {
+  if (own) return own;
+  if (track === null || !Number.isFinite(track)) return null;
+  return { volume: Math.min(1, Math.max(0, track)), muted: false };
+}
+
+/**
+ * What the video window's title bar reads: the title of the video it holds,
+ * and the window's own name once it holds none, as before it held any.
+ */
+export function windowTitle(held: { title: string } | null, bare: string): string {
+  return held ? held.title : bare;
+}

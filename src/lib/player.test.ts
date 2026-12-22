@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   canPlay,
+  firstLevel,
   handedBack,
   hasBegun,
   levelOf,
@@ -12,6 +13,7 @@ import {
   trackSays,
   videoState,
   wearLevel,
+  windowTitle,
   type Handed,
 } from "./player";
 
@@ -296,5 +298,42 @@ describe("the video window's level is the window's", () => {
     const built = { volume: 1, muted: false };
     wearLevel(built, null);
     expect(built).toEqual({ volume: 1, muted: false });
+  });
+});
+
+describe("a video window with no level of its own starts at the track's (D214)", () => {
+  it("plays its first video where Main's volume is, unmuted", () => {
+    const built = { volume: 1, muted: false };
+    wearLevel(built, firstLevel(null, 0.05));
+    expect(built).toEqual({ volume: 0.05, muted: false });
+    expect(firstLevel(null, 0)).toEqual({ volume: 0, muted: false });
+  });
+
+  it("keeps its own from then on, whatever Main is at", () => {
+    const own = { volume: 0.3, muted: true };
+    expect(firstLevel(own, 0.05)).toBe(own);
+    expect(firstLevel(own, null)).toBe(own);
+  });
+
+  it("leaves the element as built when Main has not said", () => {
+    expect(firstLevel(null, null)).toBeNull();
+    expect(firstLevel(null, Number.NaN)).toBeNull();
+  });
+
+  it("holds the level to what an element takes", () => {
+    expect(firstLevel(null, 1.5)).toEqual({ volume: 1, muted: false });
+    expect(firstLevel(null, -1)).toEqual({ volume: 0, muted: false });
+  });
+});
+
+describe("the video window's title bar", () => {
+  const bare = "hurricane-party — video";
+
+  it("names the video the window holds", () => {
+    expect(windowTitle({ title: "Storm prep" }, bare)).toBe("Storm prep");
+  });
+
+  it("reads as it did before it held any, once it has let go of its track", () => {
+    expect(windowTitle(null, bare)).toBe(bare);
   });
 });

@@ -94,6 +94,14 @@ impl Mirror {
             self.active_video = false;
         }
     }
+
+    /// The track's level, as Main last set it, for a video window that has
+    /// no level of its own yet (D214). `None` until Main has said anything:
+    /// every report names a state, and before the first the mirror's volume
+    /// is a zero nobody chose.
+    pub fn track_level(&self) -> Option<f64> {
+        (!self.audio.state.is_empty()).then_some(self.audio.volume)
+    }
 }
 
 /// Broadcast an event to every connected client.
@@ -387,6 +395,11 @@ pub fn route(app: &AppHandle, cmd: &str, arg: Option<f64>, raise: bool) -> Resul
 /// The one state the channel reports, for Main's display (D81).
 pub fn current(app: &AppHandle) -> PlayerState {
     app.state::<ControlState>().0.lock().unwrap().current()
+}
+
+/// The track's level, for a video window's first video (D214).
+pub fn track_level(app: &AppHandle) -> Option<f64> {
+    app.state::<ControlState>().0.lock().unwrap().track_level()
 }
 
 /// Accept clients on the control pipe, one task each, forever.
@@ -687,5 +700,27 @@ mod tests {
         m.absorb(says("video", "playing", Some(2)), false);
         assert!(m.active_video);
         assert_eq!(m.current().state, "playing");
+    }
+
+    /// D214: the level a video window's first video plays at is the
+    /// track's, as Main last set it, whichever of the two has the channel.
+    #[test]
+    fn the_tracks_level_is_mains_as_last_set() {
+        let mut m = Mirror::default();
+        // Nothing said yet: not the zero the mirror starts with.
+        assert_eq!(m.track_level(), None);
+        let mut main = says("audio", "stopped", None);
+        main.volume = 0.05;
+        m.absorb(main, false);
+        assert_eq!(m.track_level(), Some(0.05));
+        // A video at its own level, with the channel, does not change it.
+        m.absorb(says("video", "playing", Some(2)), false);
+        assert!(m.active_video);
+        assert_eq!(m.track_level(), Some(0.05));
+        // A zero Main chose is a level.
+        let mut main = says("audio", "paused", Some(1));
+        main.volume = 0.0;
+        m.absorb(main, false);
+        assert_eq!(m.track_level(), Some(0.0));
     }
 }

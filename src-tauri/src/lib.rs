@@ -696,6 +696,14 @@ fn transport_state(app: AppHandle) -> hp_control::PlayerState {
     control::current(&app)
 }
 
+/// The track's level, as Main last set it: what a video window with no level
+/// of its own plays its first video at (D214). It asks, so no window has to
+/// be told. `None` until Main has reported.
+#[tauri::command]
+fn track_level(app: AppHandle) -> Option<f64> {
+    control::track_level(&app)
+}
+
 // ---- viz stream (D15, #6) ---------------------------------------------------
 
 /// One source frame from Main's stream analyser: scalars in the headers, the
@@ -2259,6 +2267,7 @@ pub fn run() {
             report_palette,
             transport,
             transport_state,
+            track_level,
             viz_frame,
             viz_demand,
             wm_drag_start,

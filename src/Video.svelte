@@ -2,7 +2,15 @@
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "./lib/media";
-  import { levelOf, playHeld, videoState, wearLevel, type Level } from "./lib/player";
+  import {
+    firstLevel,
+    levelOf,
+    playHeld,
+    videoState,
+    wearLevel,
+    windowTitle,
+    type Level,
+  } from "./lib/player";
   import { emitTo, listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { applyTheme, isWearable } from "./lib/theme";
@@ -36,15 +44,37 @@
   let video = $state<HTMLVideoElement | undefined>();
   // How loud the window is, and whether it is muted: the window's, not the
   // element's, so a <video> built after a message or a removed track starts
-  // where the last one was left and not at full volume.
+  // where the last one was left and not at full volume. Null until the
+  // window's first video, for which `load` takes the track's level (D214).
   let level: Level | null = null;
   // The element, whenever the window gets one or loses it. A new one wears
-  // the window's level. And the moment there is none, whatever took it (the
-  // track let go, a message in the picture's place), Rust is told the window
-  // has nothing to play, so the channel goes back to the track (D209).
+  // the window's level, and from its first element on the window has one of
+  // its own, so the track's is taken once and never over a level the person
+  // has heard. And the moment there is none, whatever took it (the track let
+  // go, a message in the picture's place), Rust is told the window has
+  // nothing to play, so the channel goes back to the track (D209).
   $effect(() => {
     const v = video;
-    untrack(() => (v ? wearLevel(v, level) : report()));
+    untrack(() => {
+      if (!v) return report();
+      wearLevel(v, level);
+      level = levelOf(v);
+    });
+  });
+
+  // The title bar names the video the window holds, and reads as it did
+  // before it held any once it holds none (`windowTitle`): the page's own
+  // title, which is the one the window is opened with. From an effect on the
+  // track itself, so every way of letting go of it is covered; the old
+  // video's title used to stay over "That track is no longer in the
+  // library." Naming the window is cosmetic, so a failure is logged and
+  // nothing else: caught where it could set `error`, a missing
+  // `core:window:allow-set-title` once put a message where the video was.
+  $effect(() => {
+    const title = windowTitle(track, document.title);
+    Promise.resolve()
+      .then(() => getCurrentWindow().setTitle(title))
+      .catch((e) => console.warn("couldn't set the window title:", e));
   });
 
   /** Take the row out of the library (#78). The window stays (D69), and says so. */
@@ -137,6 +167,15 @@
         return;
       }
       const url = await mediaSrc(found.path);
+      // The window's first video plays where Main's volume is (D214), so
+      // the level is asked for before there is an element to wear it. Rust
+      // mirrors what Main last set (D70), and a command asks only Rust, so
+      // no window is sent an event for this. With no answer the element is
+      // left as it is built, and that is the window's level from there.
+      if (!level) {
+        const mains = await invoke<number | null>("track_level").catch(() => null);
+        level = firstLevel(level, mains);
+      }
       track = found;
       src = url;
       error = null;
@@ -152,16 +191,6 @@
     // (D68). Only after a successful load: a failed one leaves the URL on the
     // last track that worked.
     history.replaceState(null, "", `?id=${id}`);
-
-    // Naming the window is cosmetic, so it gets its own catch. It used to sit
-    // inside the try above, which meant a missing `core:window:allow-set-title`
-    // permission set `error` — and the template renders the error INSTEAD of
-    // the video. A decorative failure took the whole feature down.
-    try {
-      await getCurrentWindow().setTitle(track.title);
-    } catch (e) {
-      console.warn("couldn't set the window title:", e);
-    }
   }
 
   onMount(() => {
