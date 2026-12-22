@@ -317,6 +317,8 @@ On launch: `UPDATE jobs SET status='queued' WHERE status='running'` — recover 
 
 **Never delete `.part` files on startup.** A 2 GB video interrupted at 90% is the case this whole property exists for, and a well-meaning "clean up temp files on launch" pass silently converts resume into restart.
 
+*As built:* the recovery is read from what is on disk, not from `stage`, which only drives what the row shows (`pipeline::import_job`): a finished MP3 is done, a whole source is extracted again, a `.part` is carried on with `--continue`. `outtmpl` is the template a job's own download was started with, written before yt-dlp runs. It is what lets the run after a kill clear the source and the cover away, and what stops a job that fetched nothing from deleting a file it only read (D204).
+
 ---
 
 ## Import pipeline

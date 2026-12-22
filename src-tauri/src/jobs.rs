@@ -299,6 +299,31 @@ pub fn set_identity(
     Ok(())
 }
 
+/// Write down what a job's own download was started with (D26, D204): the
+/// output template yt-dlp was given. It is written before yt-dlp starts, so a
+/// job killed at any point after has it, and it is what says, when the job
+/// runs again, that the file carrying its `[id]` is one it fetched itself.
+pub fn set_outtmpl(conn: &Connection, id: i64, outtmpl: &str) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE jobs SET outtmpl = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, outtmpl, db::now()],
+    )?;
+    Ok(())
+}
+
+/// Whether a job has started a download of its own, in this run or in one a
+/// kill, a pause or a failure cut short (D204). A job that has not has
+/// written nothing but its result, so nothing else beside it is its to clear
+/// away.
+pub fn began_download(conn: &Connection, id: i64) -> bool {
+    conn.query_row(
+        "SELECT outtmpl IS NOT NULL FROM jobs WHERE id = ?1",
+        [id],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 pub fn set_progress(conn: &Connection, id: i64, p: &Progress) -> Result<(), DbError> {
     let pct = match p.bytes_total {
         Some(t) if t > 0 => p.bytes_done as f64 / t as f64,
@@ -927,6 +952,40 @@ mod tests {
             Claim::Job(j) => assert_eq!((j.id, j.error), (1, None)),
             _ => panic!("the wait was over, and it was not claimed"),
         }
+    }
+
+    /// D204: a job says it has fetched for itself from the moment its download
+    /// is started, and goes on saying so through a kill and the launch after,
+    /// which is when it matters: the run that comes back is the one that
+    /// clears up. Another job's download says nothing about this one.
+    #[test]
+    fn a_job_that_started_a_download_says_so_through_a_kill() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        let here = std::env::temp_dir();
+        job(&conn, 1, "running", false, Some("abc"));
+        job(&conn, 2, "running", false, Some("def"));
+        assert!(!began_download(&conn, 1), "nothing fetched yet");
+
+        set_outtmpl(
+            &conn,
+            1,
+            "D:/Music/%(extractor)s/%(title)s [%(id)s].%(ext)s",
+        )
+        .unwrap();
+        assert!(began_download(&conn, 1));
+        assert!(!began_download(&conn, 2));
+        assert!(!began_download(&conn, 99), "a job that is not there");
+
+        // The app is killed; the next launch puts both back in the queue
+        // (D10) and the runner claims one again.
+        assert_eq!(crate::db::recover_interrupted(&conn).unwrap(), 2);
+        assert!(
+            matches!(claim_next(&conn, &here).unwrap(), Claim::Job(_)),
+            "a job was not claimed again"
+        );
+        assert!(began_download(&conn, 1), "and it still knows");
+        assert!(!began_download(&conn, 2));
     }
 
     /// A finished download can be cleared from the list at once; one still

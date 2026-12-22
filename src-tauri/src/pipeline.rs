@@ -1476,6 +1476,17 @@ async fn download_media(
     // own browser is a DB query (O6), not a directory listing.
     let outtmpl = root.join("%(extractor)s/%(title)s [%(id)s].%(ext)s");
 
+    // Written down before yt-dlp starts (D204): from here on the files that
+    // carry this job's `[id]` under that template are the job's own, and a
+    // run after a kill has to know it to clear them away. Should the write
+    // fail, the download still runs: the worst of it is a source left beside
+    // the MP3, where the wrong guess the other way deletes a person's file.
+    if let Some(id) = job_id {
+        with_db(app, |conn| {
+            crate::jobs::set_outtmpl(conn, id, &outtmpl.to_string_lossy()).ok()
+        });
+    }
+
     let mut args = ytdlp_base(app);
     // Point yt-dlp at our ffmpeg rather than letting it search PATH: the
     // person's own when they have picked one, the bundled one otherwise.
@@ -1688,7 +1699,23 @@ fn find_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<Pa
     is_within(root, &found).then_some(found)
 }
 
+/// Clear up beside a job's finished file, when what lies there is the job's
+/// own (D204).
+///
+/// `own` is the job having fetched its source itself, in this run or in one
+/// that was cut short. A job that found its source already on disk read a
+/// file it did not write. With a chosen download folder (D136) that file can
+/// be a person's: a video or a song fetched by hand with yt-dlp carries the
+/// same `[id]` in its name, and the names tidied here are exactly its own and
+/// its cover's. Such a job makes its MP3 and deletes nothing.
+fn tidy_own(keep: &Path, own: bool) {
+    if own {
+        tidy_intermediates(keep);
+    }
+}
+
 /// Remove the intermediate download and the loose artwork, keeping `keep`.
+/// Only ever for a job's own download: call it through [`tidy_own`].
 ///
 /// Deliberately NOT inside `extract_mp3`: the resume path can arrive at a
 /// finished MP3 without extracting anything, and the video path never extracts
@@ -1939,6 +1966,15 @@ pub async fn import_job(
     // half-finished download resumes where its `.part` file is.
     let root = root.to_path_buf();
 
+    // Whether an earlier run of this job started a download of its own
+    // (D204). What a job finds on disk is its to clear up after only then:
+    // the source a kill left whole is, a file a person put there is not.
+    // Read before anything is fetched, so it speaks for the runs before this
+    // one, and this run adds its own word below when it downloads.
+    let began = job_id
+        .and_then(|id| with_db(app, |conn| crate::jobs::began_download(conn, id)))
+        .unwrap_or(false);
+
     // Resume derives its recovery from what is on disk, not from the recorded
     // stage: a status column is written by a process that then died, possibly
     // between the write and its effect. The filesystem cannot disagree with
@@ -1949,14 +1985,17 @@ pub async fn import_job(
         // container counts as finished: after an audio-only import the id's
         // file is an MP3, and taking it as the video "done" is #22. The MP3's
         // source was tidied away, so this really does download again (D80).
-        let file = match find_video_by_id(&root, &probed.id) {
-            Some(p) => p,
-            None => download_media(app, url, &probed, job_id, true, &root).await?,
+        let (file, own) = match find_video_by_id(&root, &probed.id) {
+            Some(p) => (p, began),
+            None => (
+                download_media(app, url, &probed, job_id, true, &root).await?,
+                true,
+            ),
         };
         // Same cleanup the audio path gets. This branch returns early, so
         // without an explicit call the cover art yt-dlp wrote is left behind —
         // the identical shape of bug as the extract-path-only cleanup.
-        tidy_intermediates(&file);
+        tidy_own(&file, own);
 
         let filesize = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         emit(
@@ -1989,22 +2028,28 @@ pub async fn import_job(
         .as_deref()
         .is_some_and(|p| p.extension().and_then(|s| s.to_str()) == Some("mp3"));
 
-    let mp3 = match existing {
-        // The finished MP3 survived; the kill happened after conversion.
-        Some(p) if already_mp3 => p,
+    let (mp3, own) = match existing {
+        // The finished MP3 survived; the kill happened after conversion. Or
+        // it was there before this job, which then has nothing to clear.
+        Some(p) if already_mp3 => (p, began),
         // A complete source stream survived — the download is done, only the
-        // extract needs redoing.
-        Some(source) => extract_mp3(app, url, &source, &probed, job_id).await?,
+        // extract needs redoing. Or the source is a file this job never
+        // fetched: a video an earlier import finished (D80), or a person's
+        // own in a chosen folder. It is read, and it stays.
+        Some(source) => (
+            extract_mp3(app, url, &source, &probed, job_id).await?,
+            began,
+        ),
         // Either a `.part` (which `--continue` picks up mid-file) or nothing.
         None => {
             let source = download_media(app, url, &probed, job_id, false, &root).await?;
-            extract_mp3(app, url, &source, &probed, job_id).await?
+            (extract_mp3(app, url, &source, &probed, job_id).await?, true)
         }
     };
 
     // Runs on every path to a finished MP3, including the resume path that
     // found one already converted and skipped extraction entirely.
-    tidy_intermediates(&mp3);
+    tidy_own(&mp3, own);
 
     let filesize = std::fs::metadata(&mp3).map(|m| m.len()).unwrap_or(0);
 
@@ -2157,6 +2202,48 @@ mod tests {
                 "{gone} should have been cleaned up"
             );
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// D204: in a chosen download folder the file carrying a video's `[id]`
+    /// can be a person's own, fetched by hand with yt-dlp, which names it the
+    /// same way. The audio path takes it as its source, makes the MP3 beside
+    /// it, and used to delete it and its cover as its own scratch. A job
+    /// that fetched nothing deletes nothing.
+    #[test]
+    fn a_job_that_fetched_nothing_deletes_nothing() {
+        let tmp = std::env::temp_dir().join("hp-tidy-own-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let theirs = [
+            "Some Talk [abc123DEFgh].webm",
+            "Some Talk [abc123DEFgh].jpg",
+            "Some Talk [abc123DEFgh].info.json",
+        ];
+        for f in theirs {
+            std::fs::write(tmp.join(f), b"a person's own").unwrap();
+        }
+
+        // What the audio path does with that folder: the video is its source.
+        let source = find_by_id(&tmp, "abc123DEFgh").unwrap();
+        assert_eq!(source.file_name().unwrap(), "Some Talk [abc123DEFgh].webm");
+        // What `extract_mp3` leaves beside it.
+        let mp3 = source.with_extension("mp3");
+        std::fs::write(&mp3, b"made from it").unwrap();
+
+        tidy_own(&mp3, false);
+        for f in theirs {
+            assert!(tmp.join(f).exists(), "{f} was never this job's to delete");
+        }
+        assert!(mp3.exists());
+
+        // The same names after a download of the job's own are its scratch,
+        // and go as they always did.
+        tidy_own(&mp3, true);
+        for f in theirs {
+            assert!(!tmp.join(f).exists(), "{f} is what the job's download left");
+        }
+        assert!(mp3.exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
