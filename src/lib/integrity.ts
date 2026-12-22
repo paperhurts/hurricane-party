@@ -14,16 +14,17 @@ export type Report = {
  * The line the library shows when a check ends. A file that is not there was
  * not checked and is not as it was, so it is left out of the count and named
  * on its own, rather than counted in under "Everything is as it was".
+ *
+ * `standing` is how many files an earlier check marked and nobody has
+ * accepted or removed. A pass does not look at those again, so with any of
+ * them still listed the all-clear would be said over a line of failures.
  */
-export function doneLine(r: Report): string {
+export function doneLine(r: Report, standing = 0): string {
   const read = Math.max(0, r.looked - r.missing);
-  const files = `${read} file${read === 1 ? "" : "s"}`;
-  if (r.missing === 0) {
-    return r.failed > 0 ? `Checked ${files}: ${r.failed} failed.` : `Checked ${files}. Everything is as it was.`;
-  }
-  if (read === 0) return `Checked no files: ${r.missing} could not be found.`;
-  const gone = `${r.missing} more could not be found.`;
-  return r.failed > 0
-    ? `Checked ${files}: ${r.failed} failed. ${gone}`
-    : `Checked ${files}: nothing has changed. ${gone}`;
+  const files = read === 0 ? "no files" : `${read} file${read === 1 ? "" : "s"}`;
+  const gone = r.missing > 0 ? `${r.missing}${read > 0 ? " more" : ""} could not be found.` : "";
+  if (read === 0) return gone ? `Checked ${files}: ${gone}` : `Checked ${files}.`;
+  if (r.failed > 0) return `Checked ${files}: ${r.failed} failed.${gone && ` ${gone}`}`;
+  if (gone || standing > 0) return `Checked ${files}: nothing has changed.${gone && ` ${gone}`}`;
+  return `Checked ${files}. Everything is as it was.`;
 }

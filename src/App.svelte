@@ -579,7 +579,9 @@
       }),
       listen<Report>("integrity:done", (e) => {
         checking = false;
-        notice = doneLine(e.payload);
+        // What an earlier check marked is still listed above this line, and
+        // a pass does not look at those files again.
+        notice = doneLine(e.payload, failures.length);
       }),
       // A root's watch saw files leave (#111): counted and offered, the way
       // a click on the root offers it, never dropped.

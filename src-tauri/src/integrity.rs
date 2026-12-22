@@ -10,7 +10,8 @@
 //!
 //!   - **missing** — the file is not there. That is #78's path already (the
 //!     row stays, a rescan counts it, a person prunes it), so this marks
-//!     nothing and says nothing new.
+//!     nothing. Check files counts them apart from the files it read, in the
+//!     line it ends on, and leaves what to do about them to a rescan.
 //!   - **changed** — the bytes are not the ones that were hashed. A retag in
 //!     another program looks exactly like damage, so nothing is deleted and
 //!     nothing is re-downloaded: a person accepts it with one press (the
