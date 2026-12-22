@@ -665,11 +665,12 @@ fn delete_media_file(app: AppHandle, path: String) -> Result<(), db::DbError> {
 /// The webview reporting playback state. Rust has no audio (D5), so this is
 /// the only way the control channel can answer `status` truthfully.
 ///
-/// `unopened` comes only from Main, with the report of a track that failed
-/// before it began (D214); the video window never sends it.
+/// `started` comes only from Main, with the report it makes as it asks its
+/// element to play a track that has not begun (D214); the video window never
+/// sends it.
 #[tauri::command]
-fn report_state(app: AppHandle, state: hp_control::PlayerState, unopened: Option<bool>) {
-    control::update_state(&app, state, unopened.unwrap_or(false));
+fn report_state(app: AppHandle, state: hp_control::PlayerState, started: Option<bool>) {
+    control::update_state(&app, state, started.unwrap_or(false));
 }
 
 /// Main reporting the analyser's ramp, which it resolves from the skin and

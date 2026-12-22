@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  askSays,
   canPlay,
   firstLevel,
   handedBack,
@@ -11,10 +12,12 @@ import {
   playRefusal,
   playStep,
   trackSays,
+  trackShows,
   videoState,
   wearLevel,
   windowTitle,
   type Handed,
+  type Shown,
 } from "./player";
 
 describe("a play() that was overtaken is not a failure", () => {
@@ -126,6 +129,23 @@ function said(held: number, moments: Moment[], stopped = false): string[] {
   return out;
 }
 
+/**
+ * Main's display through the same moments: it read `from` when the track
+ * was taken, and at every moment it shows what `trackShows` makes of what
+ * the track says. Returns what it read after each.
+ */
+function shownThrough(held: number, moments: Moment[], from: Shown): Shown[] {
+  let handed: Handed | null = { id: held, begun: false };
+  let shown = from;
+  const out: Shown[] = [];
+  for (const m of moments) {
+    handed = looked(handed, m.readyState);
+    shown = trackShows(held, trackSays(held, false, m.paused, m.failed, handed), shown);
+    out.push(shown);
+  }
+  return out;
+}
+
 describe("Main says a track is playing once its element has begun to play it (D214)", () => {
   // Measured on the pipe: a row whose file had been renamed away, double
   // clicked. `play` comes when play is asked for, before the file is opened;
@@ -196,9 +216,8 @@ describe("Main says a track is playing once its element has begun to play it (D2
   });
 
   it("knows a track that failed before it began from one that failed mid-song", () => {
-    // The first never said playing, so Main says of it that it would not
-    // open, and it takes the channel on that. The second took the channel
-    // when it played, and a video that has it since keeps it.
+    // The first never played. The second did, and has begun for as long as
+    // the element holds its file, whatever the element reads since.
     expect(hasBegun(7, looked({ id: 7, begun: false }, 0))).toBe(false);
     expect(hasBegun(7, looked(looked({ id: 7, begun: false }, 4), 0))).toBe(true);
   });
@@ -235,6 +254,86 @@ describe("Main says a track is playing once its element has begun to play it (D2
     expect(hasBegun(null, null)).toBe(false);
     expect(hasBegun(7, { id: 7, begun: false })).toBe(false);
     expect(hasBegun(7, { id: 7, begun: true })).toBe(true);
+  });
+});
+
+describe("a track takes the channel from a video as it is started (D214)", () => {
+  it("says so as its element is asked to play a track it has not begun, read as paused", () => {
+    // Just handed its file, the element with nothing opened.
+    expect(askSays(7, looked({ id: 7, begun: false }, 0))).toBe("paused");
+    // Never as playing: it may never be.
+    expect(askSays(7, { id: 7, begun: false })).not.toBe("playing");
+    // Asked again while it is still opening, or with its metadata only.
+    expect(askSays(7, looked({ id: 7, begun: false }, 1))).toBe("paused");
+    // And while the element still holds the track before it.
+    expect(askSays(7, { id: 6, begun: true })).toBe("paused");
+    expect(askSays(7, null)).toBe("paused");
+  });
+
+  it("says nothing for a track that has begun: asked to play, it is playing, and takes the channel by that (D69)", () => {
+    expect(askSays(7, { id: 7, begun: true })).toBeNull();
+    // One that finished opening while it sat paused has begun by the ask.
+    expect(askSays(7, looked({ id: 7, begun: false }, 4))).toBeNull();
+    expect(trackSays(7, false, false, false, looked({ id: 7, begun: false }, 4))).toBe("playing");
+  });
+
+  it("says nothing with no track held", () => {
+    expect(askSays(null, null)).toBeNull();
+    expect(askSays(null, { id: 7, begun: false })).toBeNull();
+  });
+});
+
+describe("Main's display holds what it read while a track opens (D214)", () => {
+  const opens: Moment[] = [
+    { event: "play", paused: false, failed: false, readyState: 0 },
+    { event: "waiting", paused: false, failed: false, readyState: 0 },
+    { event: "loadedmetadata", paused: false, failed: false, readyState: 1 },
+    { event: "canplay", paused: false, failed: false, readyState: 4 },
+    { event: "playing", paused: false, failed: false, readyState: 4 },
+  ];
+  const wontOpen: Moment[] = [
+    { event: "play", paused: false, failed: false, readyState: 0 },
+    { event: "waiting", paused: false, failed: false, readyState: 0 },
+    { event: "error", paused: false, failed: true, readyState: 0 },
+    { event: "pause", paused: true, failed: true, readyState: 0 },
+  ];
+
+  it("goes from stopped straight to playing, with no pause lit on the way in", () => {
+    expect(shownThrough(7, opens, "stopped")).toEqual(["stopped", "stopped", "stopped", "playing", "playing"]);
+    expect(shownThrough(7, opens, "stopped")).not.toContain("paused");
+  });
+
+  it("lights nothing for the first track of a run until it plays", () => {
+    expect(shownThrough(7, opens, "none")).toEqual(["none", "none", "none", "playing", "playing"]);
+  });
+
+  it("stays playing from one playing track to the next", () => {
+    expect(new Set(shownThrough(7, opens, "playing"))).toEqual(new Set(["playing"]));
+  });
+
+  it("stays paused over a track started from a paused one, until it plays", () => {
+    expect(shownThrough(7, opens, "paused")).toEqual(["paused", "paused", "paused", "playing", "playing"]);
+  });
+
+  it("never reads playing for a track that will not open, and reads paused once it has failed", () => {
+    for (const from of ["none", "stopped", "paused"] as const) {
+      const read = shownThrough(7, wontOpen, from);
+      expect(read).not.toContain("playing");
+      expect(read).toEqual([from, from, "paused", "paused"]);
+    }
+    // From a playing track, PLAY is the last track's until the failure.
+    expect(shownThrough(7, wontOpen, "playing")).toEqual(["playing", "playing", "paused", "paused"]);
+  });
+
+  it("takes every word the track does say", () => {
+    expect(trackShows(7, "playing", "paused")).toBe("playing");
+    expect(trackShows(7, "paused", "playing")).toBe("paused");
+    expect(trackShows(7, "stopped", "playing")).toBe("stopped");
+  });
+
+  it("reads nothing with no track, whatever it read last", () => {
+    expect(trackShows(null, "stopped", "playing")).toBe("none");
+    expect(trackShows(null, null, "paused")).toBe("none");
   });
 });
 

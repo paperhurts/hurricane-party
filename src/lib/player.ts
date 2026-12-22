@@ -137,11 +137,14 @@ export function hasBegun(held: number | null, handed: Handed | null): boolean {
  * file is opened, so said then, a file that had moved was playing for an
  * instant, to every client of the channel, until the element's error took it
  * back. While the element is still opening the track it was asked to play,
- * the answer is null: the channel and Main's display are told nothing new.
- * Not playing, which it may never be, and not paused either, which would put
- * a pause into every change of track for a file that opens. What they said
- * last stands until the element says which it is. The other windows are told
- * which track Main holds at once, and that it is playing only on "playing".
+ * the answer is null: the track has nothing new to say. Not playing, which it
+ * may never be, and not paused either, which would put a pause into every
+ * change from a playing track to another that opens. What the track said
+ * last stands until the element says which it is, on the channel while the
+ * track has it and on Main's display (`trackShows`). The one thing said at
+ * the ask is to a channel a video has, which the track takes there
+ * (`askSays`). The other windows are told which track Main holds at once,
+ * and that it is playing only on "playing".
  *
  * `held` is the id of the track Main holds, `paused` and `failed` are the
  * element's own, and `handed` is what the element was handed (`looked`).
@@ -156,6 +159,46 @@ export function trackSays(
   if (held === null || stopped) return "stopped";
   if (paused || failed) return "paused";
   return hasBegun(held, handed) ? "playing" : null;
+}
+
+/**
+ * What Main says as it asks its element to play the track it holds, with the
+ * word that takes the channel from a video (`started`, D214); or null, for
+ * nothing.
+ *
+ * A track that has begun is playing the moment it is asked, and takes the
+ * channel by that (D69). One that has not is still to be opened. It is not
+ * playing, and may never be, but it has been started: a video was paused for
+ * it (D69), and Play is its to answer from here (D209). So the channel is
+ * its from the ask, not from the element's verdict, which is seconds away on
+ * a drive that has to wake; left with the video until then, Main showed the
+ * paused video, and its Play resumed it over the track just asked for. The
+ * track reads paused there until it plays.
+ *
+ * The mirror takes the word in only while a video has the channel
+ * (`Mirror::absorb`): a track that has it already says nothing new while it
+ * opens (`trackSays`).
+ */
+export function askSays(held: number | null, handed: Handed | null): PlayState | null {
+  if (held === null || hasBegun(held, handed)) return null;
+  return "paused";
+}
+
+/** What Main's own display reads of its track: a state, or none with no track. */
+export type Shown = PlayState | "none";
+
+/**
+ * What Main's display reads of its track after a look at the element (D214):
+ * what the track says (`trackSays`), and while it says nothing, what the
+ * display read last. A track that is opening lights nothing new, so PLAY
+ * stays lit from one playing track to the next, and from a standing start
+ * the display goes from stopped, or from nothing, straight to playing.
+ * Derived from the element alone it read paused for as long as the open
+ * took, and PAUSE lit on the way in to every track started from stopped.
+ */
+export function trackShows(held: number | null, says: PlayState | null, last: Shown): Shown {
+  if (held === null) return "none";
+  return says ?? last;
 }
 
 /**
