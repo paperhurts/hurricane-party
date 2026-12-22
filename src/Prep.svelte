@@ -4,7 +4,17 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { applyTheme, isWearable } from "./lib/theme";
-  import { headline, plan, remaining, type Line, type Picks, type Read, type ReadState } from "./lib/prep";
+  import {
+    askAgain,
+    headline,
+    plan,
+    remaining,
+    unheld,
+    type Line,
+    type Picks,
+    type Read,
+    type ReadState,
+  } from "./lib/prep";
   import { pressure, sayPressure, size, used, type StorageStatus } from "./lib/storage";
   import type { RadarSite, RadarStatus } from "./lib/radar";
   import pockets from "./assets/capybara-seagull-pockets.png";
@@ -68,6 +78,27 @@
     const now = text;
     invoke("set_prep_draft", { text: now }).catch(() => {});
     lines = await invoke<Line[]>("prep_lines", { text: now });
+    letGo();
+    readWhatIsNew();
+  }
+
+  // A read is kept only while a line holds its link (`unheld`). `reads` used
+  // to keep every answer for as long as the window lived, so a list that
+  // failed stayed "could not be read" however often its link was taken out
+  // and pasted back, until the window was closed and opened again.
+  function letGo() {
+    for (const url of unheld(reads, lines)) reads.delete(url);
+  }
+
+  // A link pasted again is a person asking again, as Settings' steps for
+  // signing in end ("Now paste the song again"). Pasted over itself it
+  // changes no line, so the sort that follows would find nothing new: the
+  // lists in the paste that did not read are let go of here, and read again.
+  async function pasted(e: ClipboardEvent) {
+    const clip = e.clipboardData?.getData("text/plain") ?? "";
+    if (!clip.trim()) return;
+    const again = await invoke<Line[]>("prep_lines", { text: clip }).catch(() => [] as Line[]);
+    for (const url of askAgain(reads, again)) reads.delete(url);
     readWhatIsNew();
   }
 
@@ -91,10 +122,17 @@
     }
     reads.set(url, got);
     readingNow--;
+    // Its line may have left the box while it was being read.
+    letGo();
     if (got.status === "offline") {
       // Held and read again until it goes through (the owner's call on #163).
+      // Only while this answer is still the one on the books: a line taken
+      // out and put back has been read afresh and has a wait of its own, and
+      // one that is out when the wait ends is read when it returns. The wait
+      // used to give up in that case and leave the old answer behind, so the
+      // list said "reading it again in a moment" and never was.
       setTimeout(() => {
-        if (lines.some((l) => l.url === url) && reads.get(url) !== "reading") {
+        if (reads.get(url) === got) {
           reads.delete(url);
           readWhatIsNew();
         }
@@ -218,6 +256,7 @@
   <textarea
     bind:value={text}
     oninput={edited}
+    onpaste={pasted}
     placeholder="Paste every link you want to keep, one per line: videos and playlists."
     spellcheck="false"
   ></textarea>

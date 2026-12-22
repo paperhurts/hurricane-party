@@ -1,0 +1,135 @@
+// What a player window does with the media element it holds: Main with its
+// <audio>, the video window with its <video>. An element says less than it
+// seems to. On one that failed to open, `play()` is refused with no event; a
+// `play()` that a newer load or a pause overtook rejects just as a real
+// refusal does; and one built anew starts at full volume. The windows read
+// and drive their element through these, so the rules can be tested without
+// one. A track that failed to open is handed to the library (`playAsks`), and
+// what the library does with it is here beside that (`handedBack`), the one
+// rule in this file that the library keeps rather than a player window.
+
+export type PlayState = "playing" | "paused" | "stopped";
+
+/** What Play means for the track Main holds. */
+export type PlayStep = "start" | "reopen" | "resume";
+
+/**
+ * What Play does. With nothing held, or stopped, it is a standing start, the
+ * library's call (D97). Otherwise the element plays on from where it is
+ * (D68), unless it holds an error: then nothing is loaded in it and `play()`
+ * is refused without a word, so the file is opened again, which is the
+ * library's to do (`playAsks`). It may be back, on a drive that came back
+ * (D143).
+ */
+export function playStep(held: boolean, stopped: boolean, failed: boolean): PlayStep {
+  if (!held || stopped) return "start";
+  return failed ? "reopen" : "resume";
+}
+
+/**
+ * What Main asks the library for a Play it does not answer itself, or null
+ * when the element it holds plays on. A standing start is the library's
+ * (D97), and so is opening a track again. Main holds the path it was handed
+ * before the open failed, and a drive that comes back under another letter
+ * takes its files to another path (D143): read again from the element, the
+ * old path fails again, and a file that is there is called moved or deleted,
+ * with the offer to remove its row. The library holds the row as it is now.
+ */
+export function playAsks(step: PlayStep): "player:start" | "player:reopen" | null {
+  if (step === "start") return "player:start";
+  if (step === "reopen") return "player:reopen";
+  return null;
+}
+
+/**
+ * What the library does with a track Main handed back: open the row again
+ * and leave the pick at `pick`, or have Main let go of the track.
+ */
+export type HandedBack<T> = { open: T; pick: number | null } | { letGo: number };
+
+/**
+ * The library's answer to `player:reopen` (D209). The row is looked for as
+ * the library holds it now: in the queue, then in the whole library, since
+ * the queue may be another list by now, and never holds a row whose drive is
+ * out (D143).
+ *
+ * There, it is opened again from that row, and the row picked in the
+ * playlist window stays picked. This is Play on the track Main already
+ * holds, as a resume is, not a track beginning (D97), so it uses up no pick
+ * whether the file opens this time or not: a retry that failed again would
+ * otherwise have cost the row the person pointed at, and Stop then Play
+ * would try the dead track once more.
+ *
+ * Gone, Main is told to let go of it, as it is for a removal. A row can
+ * leave the library without Main hearing of it (the library's offer to drop
+ * the rows whose files have gone), and with no answer Play on a track nobody
+ * has a row for does nothing and says nothing. With the track let go, the
+ * next Play is a standing start (D97).
+ */
+export function handedBack<T extends { id: number }>(
+  id: number,
+  queue: readonly T[],
+  tracks: readonly T[],
+  picked: number | null,
+): HandedBack<T> {
+  const row = queue.find((t) => t.id === id) ?? tracks.find((t) => t.id === id);
+  return row ? { open: row, pick: picked } : { letGo: id };
+}
+
+/**
+ * What to say about a `play()` the element refused, or null for nothing.
+ *
+ * An `AbortError` is no refusal: it is how the element says a newer load or a
+ * pause overtook this `play()` before it began, and whatever overtook it has
+ * its own say. And when the element holds an error, its own verdict ("moved
+ * or deleted?") is the specific one. The words are for what is left.
+ */
+export function playRefusal(e: unknown, failed: boolean): string | null {
+  if (failed) return null;
+  const said = typeof e === "object" && e !== null ? (e as { name?: unknown; message?: unknown }) : null;
+  if (said?.name === "AbortError") return null;
+  return `Couldn't play: ${said?.message ?? String(e)}`;
+}
+
+/**
+ * The state the video window reports (D70). `stopped` is its word for having
+ * nothing it can play: no element, or one on its way out because the track
+ * was let go or a message has taken the picture's place. Rust hands the
+ * channel back to the track on that word (D209), so it is never said of a
+ * video that can play: one the person stopped is paused on its first frame
+ * (D69).
+ */
+export function videoState(el: { paused: boolean } | null | undefined, showing: boolean): PlayState {
+  if (!el || !showing) return "stopped";
+  return el.paused ? "paused" : "playing";
+}
+
+/**
+ * Asked for the track it already holds, a window plays it. That is nothing
+ * to one that is playing, so a re-click never rewinds (D68); a resume for one
+ * that is paused (D69); and from the top for one that has ended, which is how
+ * repeat one plays a video again (#115, D97). A refusal is the element's to
+ * report, in its own events.
+ */
+export function playHeld(el: { play(): Promise<void> } | null | undefined): void {
+  el?.play().catch(() => {});
+}
+
+/** How loud an element is, and whether it is muted. */
+export type Level = { volume: number; muted: boolean };
+
+/** The level an element is at. */
+export function levelOf(el: Level): Level {
+  return { volume: el.volume, muted: el.muted };
+}
+
+/**
+ * Give an element the level the last one was left at. The level is the
+ * window's, not the element's: a `<video>` built anew starts at full volume
+ * and unmuted, and without this every one the window builds would too.
+ */
+export function wearLevel(el: Level, level: Level | null): void {
+  if (!level) return;
+  el.volume = level.volume;
+  el.muted = level.muted;
+}

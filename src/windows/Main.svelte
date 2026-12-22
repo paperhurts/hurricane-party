@@ -5,6 +5,7 @@
   // is playing. Transport arriving from the control pipe lands here too.
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "../lib/media";
+  import { playAsks, playRefusal, playStep } from "../lib/player";
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import Classic from "./Classic.svelte";
   import SpectrumBars from "./SpectrumBars.svelte";
@@ -162,8 +163,10 @@
     error = null;
     missing = false;
     // Re-clicking the track already loaded is "play", not "start over" (the
-    // same rule the video window keeps, D68).
-    if (track?.id === t.id && !stopped) {
+    // same rule the video window keeps, D68). One that failed to open is not
+    // loaded: asked for again it is opened again, from the row as it is now,
+    // since its file may have moved with its drive (D143).
+    if (playStep(track?.id === t.id, stopped, !!audio.error) === "resume") {
       await play();
       return;
     }
@@ -192,8 +195,23 @@
     // when nothing was picked. Stopped used to replay the loaded track here,
     // so a row clicked after Stop was never heard from. Main is the one
     // transport (D81), so its Play, the strip's and the pipe's all reach this.
-    if (!track || stopped) {
-      emitTo("library", "player:start", track?.id ?? null).catch(() => {});
+    //
+    // A track that failed to open is the library's call too. Play here, the
+    // strip's, the pipe's and the toggle from its row all used to be refused
+    // by the element without a word. The element cannot be asked to read its
+    // source again: that is the path Main was handed before the failure, and
+    // the file is somewhere else once its drive is back under another letter
+    // (D143). The library holds the row as it is now, and answers one of
+    // three ways (D209): with a load; or by saying the drive is still out,
+    // sending nothing; or, when the row has gone from the library since,
+    // with `player:removed`, on which this window lets go of the track as it
+    // does for a removal, and the next Play is a standing start.
+    const ask = playAsks(playStep(!!track, stopped, !!audio.error));
+    if (ask) {
+      emitTo("library", ask, track?.id ?? null).catch(() => {});
+      // What the strip says was true when the open failed. The drive may
+      // have gone since, and then it is the drive to name, with no remove.
+      if (ask === "player:reopen" && track) nameDrive(track.id);
       return;
     }
     stopped = false;
@@ -204,8 +222,12 @@
       // The element's own verdict (onError: "moved or deleted?") is the
       // specific one, and it is racing this rejection for the same strip. When
       // the element holds an error, it has said or is about to say what went
-      // wrong; this generic line is for the refusals that never reach it.
-      if (!audio.error) error = `Couldn't play: ${(e as Error).message}`;
+      // wrong; this generic line is for the refusals that never reach it. And
+      // a play() that a newer load or a pause overtook is no refusal at all:
+      // said here, it landed after that load had cleared the strip and sat
+      // over the next track for as long as it played.
+      const said = playRefusal(e, !!audio.error);
+      if (said) error = said;
     }
     push();
   }
@@ -289,23 +311,35 @@
       ? "Can't open this file. Moved or deleted?"
       : `Playback failed (${audio.error?.message || code || "unknown"})`;
     playing = false;
+    // An element that failed is paused here, not left to the engine. Nothing
+    // in the spec pauses it: Edge does, for an element in the document, a
+    // moment after this event, and one outside a document stays `paused ===
+    // false` for good. The toggle and `push` below both read `paused`, so
+    // left as it was a failed track would toggle to a silent pause where it
+    // should be tried again, and be reported as playing.
+    audio.pause();
     push();
     tell();
     // The library is where the click came from and where the row is; it
     // shows the same words with the way out beside them (#78).
     if (missing) {
-      const id = track.id;
-      emitTo("library", "player:missing", { id, title: track.title }).catch(() => {});
-      // A file on a drive that is out is away, not gone (D143): say where,
-      // and take back the offer to remove it.
-      invoke<string | null>("track_drive_out", { id })
-        .then((drive) => {
-          if (!drive || track?.id !== id) return;
-          missing = false;
-          error = `On ${drive}, which isn't plugged in`;
-        })
-        .catch(() => {});
+      emitTo("library", "player:missing", { id: track.id, title: track.title }).catch(() => {});
+      nameDrive(track.id);
     }
+  }
+
+  /**
+   * A file on a drive that is out is away, not gone (D143): say where, and
+   * take back the offer to remove it.
+   */
+  function nameDrive(id: number) {
+    invoke<string | null>("track_drive_out", { id })
+      .then((drive) => {
+        if (!drive || track?.id !== id) return;
+        missing = false;
+        error = `On ${drive}, which isn't plugged in`;
+      })
+      .catch(() => {});
   }
 
   /** Let go of the track: the library removed it (#78), here or from its own window. */
@@ -351,7 +385,8 @@
         target: { kind: "WebviewWindow", label: "main" },
       }),
       listen<Track>("player:load", (e) => load(e.payload)),
-      // The library removed a row (#78); if it is the one loaded here, let go.
+      // The library removed a row (#78), or was handed back a track whose row
+      // had already gone (D209); if it is the one loaded here, let go.
       listen<number>("player:removed", (e) => {
         if (track?.id === e.payload) unload();
       }, { target: { kind: "WebviewWindow", label: "main" } }),

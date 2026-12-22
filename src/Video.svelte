@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "./lib/media";
+  import { levelOf, playHeld, videoState, wearLevel, type Level } from "./lib/player";
   import { emitTo, listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { applyTheme, isWearable } from "./lib/theme";
@@ -21,25 +22,30 @@
   };
 
   let track = $state<MediaRow | null>(null);
-  // Where the element plays it from (D185), resolved when the track changes.
+  // Where the element plays it from (D185). `load` finds it before it changes
+  // the track and sets the two together, so between one video and the next
+  // the window is never without a source and the <video> on screen stays the
+  // same element, its volume, its mute and its full screen with it. Resolved
+  // in an effect after the track changed, it was blank for a moment on every
+  // switch, and that moment took the element down and built another.
   let src = $state("");
-  $effect(() => {
-    const t = track;
-    src = "";
-    if (!t) return;
-    let live = true;
-    mediaSrc(t.path).then((u) => {
-      if (live) src = u;
-    });
-    return () => {
-      live = false;
-    };
-  });
   let error = $state<string | null>(null);
   // The error is the file not opening (#43), the one case where "remove it"
   // is the right offer (#78).
   let missing = $state(false);
   let video = $state<HTMLVideoElement | undefined>();
+  // How loud the window is, and whether it is muted: the window's, not the
+  // element's, so a <video> built after a message or a removed track starts
+  // where the last one was left and not at full volume.
+  let level: Level | null = null;
+  // The element, whenever the window gets one or loses it. A new one wears
+  // the window's level. And the moment there is none, whatever took it (the
+  // track let go, a message in the picture's place), Rust is told the window
+  // has nothing to play, so the channel goes back to the track (D209).
+  $effect(() => {
+    const v = video;
+    untrack(() => (v ? wearLevel(v, level) : report()));
+  });
 
   /** Take the row out of the library (#78). The window stays (D69), and says so. */
   function removeMissing() {
@@ -66,7 +72,7 @@
     const v = video;
     invoke("report_state", {
       state: {
-        state: !track || !v ? "stopped" : v.paused ? "paused" : "playing",
+        state: videoState(v, !!track && !error),
         kind: "video",
         media_id: track?.id ?? null,
         title: track?.title ?? null,
@@ -101,8 +107,9 @@
   }
 
   // Show track `id`. Runs on mount for the ?id= the window was opened with,
-  // and again for every switch after that (D68). `src` is reactive on `track`,
-  // so assigning it swaps the source in place; nothing reloads.
+  // and again for every switch after that (D68). The track and its `src` are
+  // set together, so the element stays and its source is swapped in place;
+  // nothing reloads.
   async function load(id: number) {
     if (!Number.isFinite(id) || id <= 0) {
       error = "No track specified.";
@@ -114,6 +121,12 @@
     // this click is the user asking for the track back.
     if (track?.id === id) {
       error = null;
+      // And it is asked to play: nothing to a video that is playing, a resume
+      // for one left paused (D69), from the top for one that has ended, which
+      // is repeat one (#115). Returning without this left a video that had
+      // ended on its last frame, and a click on a paused one's row paused the
+      // music and started nothing.
+      playHeld(video);
       return;
     }
     try {
@@ -123,7 +136,9 @@
         error = "That track is no longer in the library.";
         return;
       }
+      const url = await mediaSrc(found.path);
       track = found;
+      src = url;
       error = null;
       missing = false;
     } catch (e) {
@@ -242,7 +257,10 @@
       }}
       onpause={report}
       ontimeupdate={report}
-      onvolumechange={report}
+      onvolumechange={() => {
+        if (video) level = levelOf(video);
+        report();
+      }}
       onerror={() => {
         error = "Can't open this file. Moved or deleted?";
         missing = true;
