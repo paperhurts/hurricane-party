@@ -24,6 +24,33 @@ use std::path::Path;
 /// No frame file, sheet or data file is bigger than this.
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 
+/// What the frames of one set may come to between them, in pixels.
+///
+/// An image has a ceiling of its own (`painted::decode_named`), and a state
+/// holds 32 frames (D183), but seven states of 32 frames at that ceiling are
+/// 14 GB held, and as much again while they are packed: enough to freeze the
+/// player or end it, from a set a person was handed. A companion's cell is
+/// 64 px, 128 at 2x; this is every frame a set can hold drawn 500 px square,
+/// which is far past what a pack keeps of it.
+const MAX_SET_PIXELS: u64 = 64_000_000;
+
+/// Count a frame against what its set may come to (D207).
+///
+/// The invariant: a frame is counted before it is decoded, cut or looked at,
+/// from the size its file's header or its rectangle gives. So what the count
+/// bounds is the work as well as what is kept, and a set that is refused has
+/// cost nothing but the reading of its files.
+fn charge(spent: &mut u64, w: u32, h: u32) -> Result<(), String> {
+    *spent = spent.saturating_add(w as u64 * h as u64);
+    if *spent > MAX_SET_PIXELS {
+        return Err(format!(
+            "the frames come to more than {} megapixels between them; a companion is drawn in a 64 px cell, so export them smaller",
+            MAX_SET_PIXELS / 1_000_000
+        ));
+    }
+    Ok(())
+}
+
 /// A state's frames, labelled for the errors.
 type Poses = Vec<(String, Image)>;
 
@@ -67,6 +94,17 @@ fn fits(counts: &[usize]) -> Result<(), String> {
     Ok(())
 }
 
+/// How big a frame's file says the picture is, from its first 24 bytes.
+fn size_of(path: &Path) -> Result<(u32, u32), String> {
+    use std::io::Read;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut head = Vec::with_capacity(24);
+    fs::File::open(path)
+        .and_then(|f| f.take(24).read_to_end(&mut head))
+        .map_err(|e| format!("{name}: {e}"))?;
+    painted::size_named(&head, &name)
+}
+
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let len = fs::metadata(path)
@@ -100,6 +138,14 @@ pub fn from_folder(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         counts[*row] += 1;
     }
     fits(&counts)?;
+    // Nor until the frames are known to come to no more than a set may
+    // between them. Each says how big it is in its first 24 bytes, so the
+    // whole set is added up from those and nothing else is read.
+    let mut spent = 0u64;
+    for (_, _, path) in &found {
+        let (w, h) = size_of(path)?;
+        charge(&mut spent, w, h)?;
+    }
     let mut states: Vec<Poses> = STATES.iter().map(|_| Vec::new()).collect();
     for (row, _, path) in found {
         let label = path
@@ -241,6 +287,7 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let sheet = painted::decode_named(&read(&sheet_path)?, "the Aseprite sheet")?;
     let mut states: Vec<Poses> = STATES.iter().map(|_| Vec::new()).collect();
     let mut seen = [false; 7];
+    let mut spent = 0u64;
     for tag in &ase.meta.frame_tags {
         let Some(row) = STATES
             .iter()
@@ -271,8 +318,10 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             if f.frame.w == 0 || f.frame.h == 0 {
                 continue;
             }
-            let img = crop_rect(&sheet, &f.frame)?;
-            if img.px.chunks_exact(4).any(|p| p[3] > 8) {
+            // Counted before it is looked at: a tag may run over every frame
+            // of the data, and each may be the whole sheet.
+            charge(&mut spent, f.frame.w, f.frame.h)?;
+            if drawn(&sheet, &f.frame)? {
                 // The invariant: a state never holds more frames than it may
                 // keep (D183). Each kept frame is a copy of its rectangle, as
                 // big as the whole sheet if the data says so, and a tag may
@@ -285,7 +334,7 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
                     ));
                 }
                 let label = format!("the {} tag's frame {}", STATES[row], k + 1);
-                states[row].push((label, img));
+                states[row].push((label, crop_rect(&sheet, &f.frame)?));
             }
         }
     }
@@ -318,16 +367,7 @@ pub fn from_aseprite(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 /// against the room left beside its corner, and the cutting is counted in
 /// `usize`.
 fn crop_rect(sheet: &Image, r: &Rect) -> Result<Image, String> {
-    let inside = r.w != 0
-        && r.h != 0
-        && r.w <= sheet.w
-        && r.x <= sheet.w - r.w
-        && r.h <= sheet.h
-        && r.y <= sheet.h - r.h;
-    if !inside {
-        return Err("a frame in the Aseprite data lies outside its sheet".into());
-    }
-    let (x, y, w, h) = (r.x as usize, r.y as usize, r.w as usize, r.h as usize);
+    let (x, y, w, h) = inside(sheet, r)?;
     let across = sheet.w as usize;
     let mut px = Vec::with_capacity(w * h * 4);
     for row in y..y + h {
@@ -335,6 +375,32 @@ fn crop_rect(sheet: &Image, r: &Rect) -> Result<Image, String> {
         px.extend_from_slice(&sheet.px[s..s + w * 4]);
     }
     Ok(Image { w: r.w, h: r.h, px })
+}
+
+/// A rectangle's corner and sides, when it lies wholly inside the sheet.
+fn inside(sheet: &Image, r: &Rect) -> Result<(usize, usize, usize, usize), String> {
+    let fits = r.w != 0
+        && r.h != 0
+        && r.w <= sheet.w
+        && r.x <= sheet.w - r.w
+        && r.h <= sheet.h
+        && r.y <= sheet.h - r.h;
+    if !fits {
+        return Err("a frame in the Aseprite data lies outside its sheet".into());
+    }
+    Ok((r.x as usize, r.y as usize, r.w as usize, r.h as usize))
+}
+
+/// Whether anything is drawn in a frame, read where it lies on the sheet. A
+/// frame is copied out only once it is known to be kept, so one with nothing
+/// in it costs a look and no memory.
+fn drawn(sheet: &Image, r: &Rect) -> Result<bool, String> {
+    let (x, y, w, h) = inside(sheet, r)?;
+    let across = sheet.w as usize;
+    Ok((y..y + h).any(|row| {
+        let s = (row * across + x) * 4;
+        sheet.px[s..s + w * 4].chunks_exact(4).any(|p| p[3] > 8)
+    }))
 }
 
 // ---- packing ----
@@ -658,6 +724,122 @@ mod tests {
         let refused = from_folder(&dir).err().unwrap_or_default();
         assert_eq!(refused, "walk has 33 frames; a state holds 32");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The opening of a PNG that says the picture is w x h, and nothing
+    /// after it: enough to be asked its size, and nothing a decoder can take.
+    fn header_only(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend(13u32.to_be_bytes());
+        v.extend(b"IHDR");
+        v.extend(w.to_be_bytes());
+        v.extend(h.to_be_bytes());
+        v.extend([8, 6, 0, 0, 0]);
+        v
+    }
+
+    /// D207: the frames of a set are held to a number of pixels between
+    /// them. One more pixel than that is refused, and a count that is full
+    /// stays full: it does not come round to nothing and start again.
+    #[test]
+    fn a_set_of_frames_comes_to_no_more_than_its_pixels() {
+        let mut spent = 0;
+        assert!(
+            charge(&mut spent, 8000, 8000).is_ok(),
+            "64 megapixels exactly"
+        );
+        assert_eq!(spent, MAX_SET_PIXELS);
+        assert!(charge(&mut spent, 1, 1)
+            .unwrap_err()
+            .contains("64 megapixels"));
+        assert!(charge(&mut spent, u32::MAX, u32::MAX).is_err());
+        let mut spent = u64::MAX - 10;
+        assert!(charge(&mut spent, 4, 4).is_err(), "a full count stays full");
+        assert_eq!(spent, u64::MAX);
+    }
+
+    /// Seven states of 32 frames, each as big as one image may be, were
+    /// 14 GB held. A folder is added up from its files' headers before any
+    /// frame is decoded: these four say 4096 px square and are nothing but
+    /// the saying of it, so a decoder that was handed one would refuse it in
+    /// other words.
+    #[test]
+    fn a_folder_of_frames_is_added_up_before_any_of_it_is_decoded() {
+        let dir = tmp("set-folder");
+        put(&dir, "idle-0.png", &block(8, 8, 0, 0, 8, 8));
+        for n in 0..4 {
+            fs::write(dir.join(format!("walk-{n}.png")), header_only(4096, 4096)).unwrap();
+        }
+        let refused = from_folder(&dir).err().unwrap_or_default();
+        assert!(refused.contains("64 megapixels"), "{refused}");
+
+        // Three of them come to less, and only then is one opened.
+        fs::remove_file(dir.join("walk-3.png")).unwrap();
+        let refused = from_folder(&dir).err().unwrap_or_default();
+        assert!(refused.starts_with("walk-0.png"), "{refused}");
+        assert!(!refused.contains("megapixels"), "{refused}");
+
+        // A file too short to say its size is not a PNG, and says which.
+        fs::write(dir.join("walk-1.png"), b"short").unwrap();
+        let refused = from_folder(&dir).err().unwrap_or_default();
+        assert_eq!(refused, "walk-1.png is not a PNG");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// An Aseprite tag may run over every frame of the data, and each frame
+    /// may be the whole sheet. Each is counted before it is looked at, so
+    /// sixty-two frames of an empty megapixel sheet are refused for what
+    /// they come to, where they used to be read through one after another
+    /// and then told nothing was drawn.
+    #[test]
+    fn an_aseprite_tag_is_counted_frame_by_frame_before_each_is_looked_at() {
+        let dir = tmp("set-ase");
+        put(&dir, "sheet.png", &block(1024, 1024, 0, 0, 0, 0));
+        let whole = serde_json::json!({ "frame": { "x": 0, "y": 0, "w": 1024, "h": 1024 } });
+        let data = |frames: usize| {
+            serde_json::json!({
+                "frames": vec![whole.clone(); frames],
+                "meta": { "image": "sheet.png", "frameTags": [{ "name": "idle", "from": 0, "to": frames - 1 }] },
+            })
+            .to_string()
+        };
+        let path = dir.join("many.json");
+        fs::write(&path, data(62)).unwrap();
+        let refused = from_aseprite(&path).err().unwrap_or_default();
+        assert!(refused.contains("64 megapixels"), "{refused}");
+
+        // A few of them come to less, and are then looked at and found empty.
+        fs::write(&path, data(3)).unwrap();
+        let refused = from_aseprite(&path).err().unwrap_or_default();
+        assert!(
+            refused.contains("nothing is drawn in the idle tag"),
+            "{refused}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A frame is looked at where it lies on the sheet, and is drawn when
+    /// any pixel of its own rectangle is, not its neighbour's.
+    #[test]
+    fn a_frame_is_drawn_when_its_own_rectangle_holds_something() {
+        // One opaque pixel at 20,3 of a 32 x 8 sheet.
+        let sheet = block(32, 8, 20, 3, 1, 1);
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        assert!(drawn(&sheet, &rect(16, 0, 16, 8)).unwrap());
+        assert!(drawn(&sheet, &rect(20, 3, 1, 1)).unwrap());
+        assert!(!drawn(&sheet, &rect(0, 0, 16, 8)).unwrap());
+        assert!(
+            !drawn(&sheet, &rect(16, 4, 16, 4)).unwrap(),
+            "the rows below it"
+        );
+        assert!(
+            !drawn(&sheet, &rect(21, 0, 11, 8)).unwrap(),
+            "the columns beside it"
+        );
+        assert!(
+            drawn(&sheet, &rect(30, 0, 16, 8)).is_err(),
+            "past the sheet"
+        );
     }
 
     #[test]
