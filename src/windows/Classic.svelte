@@ -263,11 +263,16 @@
   let now = $state(Date.now());
   $effect(() => {
     if (!cone) return;
-    invoke<RadarStatus>("get_radar").then(
-      (s) => (radar = s),
-      () => {},
-    );
-    const sub = listen<RadarStatus>("radar:updated", (e) => (radar = e.payload), {
+    // Each status is read against the clock as it is when it arrives. The
+    // tick below only runs under Cone and stops while the machine sleeps, so
+    // `now` may be hours old here, and frames newer than it would read as a
+    // clock gone wrong (D208).
+    const take = (s: RadarStatus) => {
+      now = Date.now();
+      radar = s;
+    };
+    invoke<RadarStatus>("get_radar").then(take, () => {});
+    const sub = listen<RadarStatus>("radar:updated", (e) => take(e.payload), {
       target: { kind: "WebviewWindow", label },
     });
     // The age in the words moves on its own, fetch or no fetch.

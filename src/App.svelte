@@ -1596,8 +1596,15 @@
 
   $effect(() => {
     if (theme !== "cone") return;
-    invoke<RadarStatus>("get_radar").then((s) => (radar = s)).catch(() => {});
-    const sub = listen<RadarStatus>("radar:updated", (e) => (radar = e.payload), {
+    // Each status is read against the clock as it is when it arrives: the
+    // tick below only runs under Cone, so `radarNow` may be hours old here,
+    // and frames newer than it would read as a clock gone wrong (D208).
+    const take = (s: RadarStatus) => {
+      radarNow = Date.now();
+      radar = s;
+    };
+    invoke<RadarStatus>("get_radar").then(take).catch(() => {});
+    const sub = listen<RadarStatus>("radar:updated", (e) => take(e.payload), {
       target: { kind: "WebviewWindow", label: "library" },
     });
     const tick = setInterval(() => (radarNow = Date.now()), 20000);
