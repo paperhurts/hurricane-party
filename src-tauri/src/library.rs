@@ -194,6 +194,9 @@ pub fn missing(conn: &Connection, root_id: i64) -> Result<Vec<i64>, DbError> {
 /// A removal is forgotten only on the operating system's word that its file
 /// is not there, under a root that still is; the root is asked after the
 /// files, so a drive pulled part way through forgets nothing (D28).
+///
+/// It is asked about now, not about what happened: a file that left and is
+/// back by the time this runs keeps its record, whatever else has gone.
 pub fn forget_gone(conn: &Connection, root_id: i64) -> Result<usize, DbError> {
     let root: Option<String> = conn
         .query_row(

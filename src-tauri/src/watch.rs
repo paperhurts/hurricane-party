@@ -30,7 +30,9 @@
 //!   that path is another file and comes in. The record is dropped once the
 //!   file is gone from a root that is there, at a look that heard something
 //!   leave and at a click on the root (`library::forget_gone`), so the same
-//!   file put back later is a file that appears.
+//!   file put back later is a file that appears. Both ask about now: a file
+//!   that left with nobody listening and is back at its size before either
+//!   still has its record, and stays out as any removed file does.
 //! - **Present roots only** (D28). A root that is not there is an unplugged
 //!   drive: its watch ends, its rows stay, and it is watched again when it is
 //!   back. When Windows asks for the drive, the watch lets go of it, and the
@@ -499,8 +501,14 @@ fn look(
         }
         // A file with no row and a removal on record at its size is neither
         // read nor held, whichever path brought the look here: its own, its
-        // folder's or the whole root's (D213).
-        if removed.get(rel).is_some_and(|was| Some(*was) == size) {
+        // folder's or the whole root's (D213). Nor is one whose size cannot
+        // be read, as when it has left since the look began: read now it
+        // would be a row again, for a file that is gone. The look that hears
+        // it leave forgets the removal.
+        if removed
+            .get(rel)
+            .is_some_and(|was| size.is_none_or(|size| size == *was))
+        {
             continue;
         }
         if in_use(f) {
@@ -914,6 +922,83 @@ mod tests {
         let seen = look(&db, 1, &dir, &BTreeSet::from([rel]), &free).unwrap();
         assert_eq!((seen.added, seen.updated), (0, 1));
         assert_eq!(titles(&db), ["Song 0 [id0]"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213: a removed file that leaves while a look is under way is not a
+    /// row again. The look had walked its folder and found it; by the time
+    /// its turn comes its size cannot be read, so it matches no record's
+    /// size, and read from its name alone it would be a row for a file that
+    /// is gone. The new file beside it is looked at first, and that is when
+    /// the removed one is deleted here. The look that then hears it leave
+    /// forgets the removal.
+    #[test]
+    fn a_removed_file_that_leaves_during_a_look_is_not_a_row() {
+        let (dir, db, rels) = four_removed("removed-leaves-mid-look");
+        std::fs::write(dir.join("youtube").join("A New One.mp3"), b"n").unwrap();
+        let leaving = dir.join(&rels[0]);
+        let seen = look(&db, 1, &dir, &paths(&["youtube"]), &|_| {
+            let _ = std::fs::remove_file(&leaving);
+            false
+        })
+        .unwrap();
+        assert!(!leaving.exists());
+        assert_eq!((seen.added, seen.updated), (1, 0));
+        assert_eq!(titles(&db), ["A New One"]);
+        // Nothing was heard leaving, so nothing is forgotten yet.
+        assert_eq!(seen.missing, None);
+        assert_eq!(removals(&db).len(), 4);
+
+        let seen = look(&db, 1, &dir, &BTreeSet::from([rels[0].clone()]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (0, 0));
+        assert_eq!(removals(&db).len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213's cost for a leaving nobody heard (the app closed, the drive
+    /// out): forgetting asks whether the file is there now, not whether it
+    /// ever left. Two removed files leave with no look. One is back at its
+    /// size before anything is heard leaving the root: it still has its
+    /// record, and stays out through what is heard leaving afterwards, by
+    /// its folder and by an overflow. The other is still away when something
+    /// is heard leaving: its removal is forgotten, and put back it is a file
+    /// that appears.
+    #[test]
+    fn a_removed_file_back_before_anything_is_heard_leaving_stays_out() {
+        let (dir, db, rels) = four_removed("removed-left-unheard");
+        let (back, away) = (rels[2].clone(), rels[3].clone());
+        std::fs::remove_file(dir.join(&back)).unwrap();
+        std::fs::remove_file(dir.join(&away)).unwrap();
+
+        // The same bytes, back where they were, and heard arriving.
+        std::fs::write(dir.join(&back), vec![b'x'; 12]).unwrap();
+        let seen = look(&db, 1, &dir, &BTreeSet::from([back.clone()]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated, seen.missing), (0, 0, None));
+        assert_eq!(removals(&db).len(), 4);
+
+        // Something else is heard leaving the root.
+        std::fs::remove_file(dir.join(leftover())).unwrap();
+        let seen = look(&db, 1, &dir, &BTreeSet::from([leftover()]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (0, 0));
+        let on_record: Vec<String> = removals(&db).into_iter().map(|(rel, _)| rel).collect();
+        assert_eq!(on_record.len(), 3, "{on_record:?}");
+        assert!(on_record.contains(&back.to_string_lossy().to_string()));
+        assert!(!on_record.contains(&away.to_string_lossy().to_string()));
+
+        for (way, changed) in [
+            ("the folder", PathBuf::from("youtube")),
+            ("an overflow", PathBuf::new()),
+        ] {
+            let seen = look(&db, 1, &dir, &BTreeSet::from([changed]), &free).unwrap();
+            assert_eq!((seen.added, seen.updated), (0, 0), "{way}");
+            assert_eq!(removals(&db).len(), 3, "{way}");
+        }
+        assert!(titles(&db).is_empty());
+
+        std::fs::write(dir.join(&away), vec![b'x'; 13]).unwrap();
+        let seen = look(&db, 1, &dir, &BTreeSet::from([away]), &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (1, 0));
+        assert_eq!(titles(&db), ["Song 3 [id3]"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
