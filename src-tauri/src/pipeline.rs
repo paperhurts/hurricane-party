@@ -1899,6 +1899,10 @@ fn own_source(mine: Option<&Path>, found: &Path, root: &Path) -> Option<PathBuf>
 /// and the transcode's scratch. `source` is [`own_source`]'s answer. A job
 /// with none fetched nothing, and deletes nothing (D204).
 ///
+/// That is the whole list (`INTERMEDIATES`, `SIDECARS`). An `.info.json`
+/// under the source's name was on it until D206 and stays now: the app's
+/// yt-dlp no longer reads the config that could make it write one.
+///
 /// It used to sweep every file beside the result that shared its name and
 /// had one of thirteen extensions, whoever had put it there. A person's own
 /// download of the same video, in a folder they had chosen, went with it.
@@ -1941,9 +1945,19 @@ const INTERMEDIATES: [&str; 7] = ["webm", "m4a", "opus", "ogg", "oga", "aac", "w
 
 /// What a download leaves beside its file under the same name: the cover
 /// yt-dlp writes for `--write-thumbnail --convert-thumbnails jpg`, before
-/// and after the conversion; an `.info.json`, which the app never asks for
-/// but a person's own yt-dlp config can; and `extract_mp3`'s scratch.
-const SIDECARS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "info.json", "part.mp3"];
+/// and after the conversion; and `extract_mp3`'s scratch.
+///
+/// Not an `.info.json` (D206). yt-dlp writes one only when it is asked to.
+/// The app never asks, and the person's own yt-dlp config that could ask is
+/// no longer read (`IGNORE_CONFIG`). So one lying beside a download is not
+/// this job's: it is a person's own, or what a download made before D206
+/// under such a config left, and either way it stays.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-22) with the audio
+/// download's own arguments, on a local file by `--enable-file-urls`, and a
+/// config holding `--write-info-json`: one is written without
+/// `IGNORE_CONFIG`, none with it, and none where there is no config at all.
+const SIDECARS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "part.mp3"];
 
 /// Audio/video containers only. Excludes the `.jpg` thumbnail, `.info.json`,
 /// subtitle sidecars, and `.part` files.
@@ -2570,41 +2584,40 @@ mod tests {
 
     /// The resume D26 is for: the job fetched its source, was killed, and
     /// comes back. It finds its own file, by the name its row kept, and
-    /// clears it away as it always did, with the cover and the `.info.json`
-    /// yt-dlp left beside it, at whichever point it was killed. Another
-    /// media file of the same name in that folder stays: the job wrote one,
-    /// and deletes one.
+    /// clears it away as it always did, with the cover yt-dlp left beside
+    /// it, at whichever point it was killed. Another media file of the same
+    /// name in that folder stays: the job wrote one, and deletes one. So
+    /// does an `.info.json` of that name: the app's yt-dlp is never asked
+    /// for one and reads no config that could ask (D206), so it is not this
+    /// download's to clear.
     #[test]
     fn a_job_clears_away_the_file_its_own_download_wrote_and_no_other() {
         let (root, ours, _) = a_chosen_folder("resume");
         let wrote = ours.join("Song [zzz999].webm");
-        let beside = [
-            ours.join("Song [zzz999].jpg"),
-            ours.join("Song [zzz999].info.json"),
-        ];
-        let cover = &beside[0];
+        let cover = ours.join("Song [zzz999].jpg");
+        let info = ours.join("Song [zzz999].info.json");
         let other = ours.join("Song [zzz999].opus");
 
         // Killed between the download and the conversion: the source is found.
-        for f in [&wrote, &beside[0], &beside[1], &other] {
+        for f in [&wrote, &cover, &info, &other] {
             std::fs::write(f, b"x").unwrap();
         }
         let mp3 = make_audio_from(&wrote, Some(&wrote), &root);
         assert!(mp3.exists());
         assert!(!wrote.exists(), "its source goes");
-        for f in &beside {
-            assert!(!f.exists(), "and {} with it", f.display());
-        }
+        assert!(!cover.exists(), "and its cover with it");
         assert!(other.exists(), "the .opus was not the file it wrote");
+        assert!(info.exists(), "nor was the .info.json its download's");
 
         // Killed after the conversion, before clearing up: the MP3 is found,
         // and the source is still known by the name beside it.
         std::fs::write(&wrote, b"x").unwrap();
-        std::fs::write(cover, b"x").unwrap();
+        std::fs::write(&cover, b"x").unwrap();
         tidy_own(&mp3, own_source(Some(&wrote), &mp3, &root).as_deref());
         assert!(mp3.exists());
         assert!(!wrote.exists() && !cover.exists());
         assert!(other.exists());
+        assert!(info.exists(), "at whichever point it was killed");
         let _ = std::fs::remove_dir_all(&root);
     }
 
