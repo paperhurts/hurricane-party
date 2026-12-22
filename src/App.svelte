@@ -339,6 +339,13 @@
 
   // ---- integrity checking (#164, D142) --------------------------------------
 
+  /**
+   * The marks as the database has them now. A mark is on a row, so it is
+   * read again wherever one can come or go: a check marking or clearing a
+   * file, Accept, and a row leaving the library, whether removed, pruned or
+   * set aside to be downloaded again (D211). The line above the list counts
+   * what was last read here, and so does the line a check ends on.
+   */
   async function refreshFailures() {
     failures = await invoke<Failed[]>("integrity_failures").catch(() => failures);
     if (checkOnly && !failures.length) checkOnly = false;
@@ -1419,6 +1426,8 @@
           : `Removed ${gone.length} tracks from the library. Their files are still on disk.`;
       // Made with the line that says the files are still there (D211).
       pendingDelete = gone.length ? { files: gone, notice } : null;
+      // A mark went with each row that had one.
+      await refreshFailures();
       await refreshLibrary();
     } catch (e) {
       error = String(e);
@@ -1525,6 +1534,8 @@
       const n = await invoke<number>("prune_root", { rootId: p.rootId });
       pendingPrune = null;
       notice = `Removed ${n} row${n === 1 ? "" : "s"} whose file${n === 1 ? " is" : "s are"} gone. The playlists closed up around ${n === 1 ? "it" : "them"}.`;
+      // A mark went with each row that had one.
+      await refreshFailures();
       await refreshLibrary();
     } catch (e) {
       error = String(e);
