@@ -11,7 +11,7 @@
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
   import { between, placeFor, type Place } from "./lib/rows";
-  import { pressed } from "./lib/press";
+  import { firstPresses } from "./lib/press";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
   // riding the warning flag. The art is the one place a literal colour is
@@ -824,13 +824,21 @@
     }
   }
 
+  // A double-click is one press (D210). An action made with `onPress` is
+  // handed the click that asked for it and is run for the first click of a
+  // multi-click and no later one; and once one has run, this window lets no
+  // later click of that multi-click reach anything, whatever has been drawn
+  // under the pointer by then. One for the window: the buttons are under
+  // "stopping downloads" further down.
+  const onPress = firstPresses(window);
+
   /**
    * Make downloads audio only: the way out a warning offers, or a job's own
-   * button. Not run for the second click of a double-click (D210, `pressed`):
+   * button. Not run for the second click of a double-click (D210, `onPress`):
    * on a running row that click found the download the first had just paused,
    * switched it where it stood, and left the first nothing to resume.
    */
-  const makeAudio = pressed(async (ids: number[]) => {
+  const makeAudio = onPress(async (ids: number[]) => {
     type Switched = { id: number; outcome: string; leftovers: { path: string; bytes: number }[] };
     pendingAudio = null;
     try {
@@ -1067,11 +1075,13 @@
   // A double-click is one press (D210). A stop does not wait for the download
   // to be ended, so the list is redrawn between the two clicks and the second
   // lands on what the first one drew: the Resume where Pause was, the Cancel
-  // of the row that moved up. Each action here is made with `pressed`: it is
-  // handed the click that asked for it, and is not run for the second or a
-  // later click of a multi-click. Clearing a finished row is not one of them:
-  // it loses nothing, and Dismiss pressed quickly down a list of finished rows
-  // is how they are cleared.
+  // of the row that moved up, or, when the row that went was the last, the
+  // library that rose into its place. Each action here is made with `onPress`:
+  // it is handed the click that asked for it, is not run for the second or a
+  // later click of a multi-click, and once it has run the window lets no later
+  // click of that multi-click reach anything else either. Clearing a finished
+  // row is not one of them: it loses nothing, and Dismiss pressed quickly down
+  // a list of finished rows is how they are cleared.
   /** Clear finished downloads from the list before their five minutes are up. */
   async function dismissJobs(ids: number[]) {
     try {
@@ -1082,7 +1092,7 @@
     }
   }
 
-  const jobAction = pressed(async (cmd: "pause_job" | "resume_job" | "cancel_job" | "retry_job", id: number) => {
+  const jobAction = onPress(async (cmd: "pause_job" | "resume_job" | "cancel_job" | "retry_job", id: number) => {
     try {
       await invoke(cmd, { id });
     } catch (e) {
@@ -1119,7 +1129,7 @@
 
   // The rule comes before the question, so a double-click on Cancel the rest
   // asks once.
-  const importAction = pressed(async (g: Import, action: "pause" | "resume" | "cancel") => {
+  const importAction = onPress(async (g: Import, action: "pause" | "resume" | "cancel") => {
     if (action === "cancel") {
       const yes = await ask(
         `Cancel the ${g.left} unfinished ${g.left === 1 ? "download" : "downloads"} of "${g.name}"?\n\n` +
