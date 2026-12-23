@@ -15,7 +15,7 @@
 
 use crate::db::{self, Db, DbError};
 use crate::platform::{self, pipe};
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -62,14 +62,12 @@ enum Claim<L> {
 /// a lock file left behind means nothing, and there is no number in it to
 /// check against the running processes. Rust opens files so that a child does
 /// not inherit them, or a yt-dlp that outlived the player would keep it.
+///
+/// Nor is it one to tidy away: with the file gone the next start makes another
+/// and locks that. Windows refuses to delete it while a player has it
+/// (`open_lock`). Linux deletes what is open, so there it can still be done.
 fn claim(dir: &Path) -> Claim<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(LOCK));
-    match file {
+    match platform::platform().open_lock(&dir.join(LOCK)) {
         Ok(f) => match f.try_lock() {
             Ok(()) => Claim::Ours(f),
             Err(TryLockError::WouldBlock) => Claim::Taken,
@@ -86,19 +84,22 @@ enum Turn<L> {
     NoLock(io::Error),
     /// The player that has it came forward.
     CameForward,
-    /// It has it still, and did not say it came forward.
+    /// It has it still, and is not in front: it never answered, or the window
+    /// system would not let it.
     StillThere,
 }
 
-/// Ask for the lock until it is given, the player that has it has come
-/// forward, or `again` says to stop.
+/// Ask for the lock until it is given, the player that has it has answered, or
+/// `again` says to stop. `ask` is whether that player came forward, and None
+/// while it has not answered.
 ///
 /// Asked each time round, not once: a player that is only just starting has
 /// the lock before it has a pipe, and one that is closing has no way to come
-/// forward, which is how waiting for it is told from giving up at once.
+/// forward, which is how waiting for it is told from giving up at once. One
+/// that says it was not let to the front is there to stay.
 fn wait_for_turn<L>(
     mut claim: impl FnMut() -> Claim<L>,
-    mut ask: impl FnMut() -> bool,
+    mut ask: impl FnMut() -> Option<bool>,
     mut again: impl FnMut() -> bool,
 ) -> Turn<L> {
     loop {
@@ -107,8 +108,10 @@ fn wait_for_turn<L>(
             Claim::NoLock(e) => return Turn::NoLock(e),
             Claim::Taken => {}
         }
-        if ask() {
-            return Turn::CameForward;
+        match ask() {
+            Some(true) => return Turn::CameForward,
+            Some(false) => return Turn::StillThere,
+            None => {}
         }
         if !again() {
             return Turn::StillThere;
@@ -116,17 +119,16 @@ fn wait_for_turn<L>(
     }
 }
 
-/// Ask the player on this pipe to come forward. True only when it says it did.
-fn ask_to_show(name: &str) -> bool {
+/// Ask the player on this pipe to come forward. What it says came of that, or
+/// None when it does not say.
+fn ask_to_show(name: &str) -> Option<bool> {
     tauri::async_runtime::block_on(async {
-        matches!(
-            tokio::time::timeout(ANSWER_WAIT, asked_to_show(name)).await,
-            Ok(Ok(true))
-        )
+        let asked = tokio::time::timeout(ANSWER_WAIT, asked_to_show(name));
+        asked.await.ok()?.ok()?
     })
 }
 
-async fn asked_to_show(name: &str) -> io::Result<bool> {
+async fn asked_to_show(name: &str) -> io::Result<Option<bool>> {
     let mut player = pipe::knock(name).await?;
     let hello = serde_json::json!({
         "id": 1,
@@ -143,15 +145,15 @@ async fn asked_to_show(name: &str) -> io::Result<bool> {
     while let Some(line) = lines.next_line().await? {
         let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
         if v["id"] == 2 {
-            return Ok(v["ok"] == true);
+            return Ok(v["result"]["shown"].as_bool());
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The other end: `show` on the pipe. Does it on the UI thread, where the
-/// windows are, and answers once it is done.
-pub fn show(app: &AppHandle) -> Result<(), String> {
+/// windows are, and answers once it is done: whether the player came forward.
+pub fn show(app: &AppHandle) -> Result<bool, String> {
     let a = app.clone();
     done_within(
         SHOW_WAIT,
@@ -160,50 +162,76 @@ pub fn show(app: &AppHandle) -> Result<(), String> {
     )
 }
 
-/// Hand `job` to another thread through `post` and wait for it to have run. An
-/// error when it has not in `wait`, so a player whose UI thread has stopped
-/// turning (it is closing, or stuck) never says it came forward.
-fn done_within(
+/// Hand `job` to another thread through `post` and wait for what comes of it.
+/// An error when it has not run in `wait`, so a player whose UI thread has
+/// stopped turning (it is closing, or stuck) never says it came forward.
+///
+/// Nor does it start after that. A thread that was stuck and turns again would
+/// otherwise do it once for every start that was told no, long after the
+/// person had gone on to something else.
+fn done_within<T: Send + 'static>(
     wait: Duration,
     post: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), String>,
-    job: impl FnOnce() + Send + 'static,
-) -> Result<(), String> {
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
     let (done, told) = std::sync::mpsc::channel();
+    let until = Instant::now() + wait;
     post(Box::new(move || {
-        job();
-        let _ = done.send(());
+        if Instant::now() < until {
+            let _ = done.send(job());
+        }
     }))?;
     told.recv_timeout(wait)
         .map_err(|_| "the player did not come forward in time".to_string())
 }
 
 /// Bring the player to the front, as the person would find it if it had just
-/// been started: the library out of the notification area or the taskbar
-/// (D87), the classic windows out of the taskbar, Main in front with the
-/// keyboard. A classic window they have switched off stays off.
+/// been started: Main in front with the keyboard, the library out of the
+/// notification area or the taskbar (D87), the classic windows out of the
+/// taskbar. False when the window system will not have it, and then nothing
+/// has been touched.
 ///
 /// D152 keeps every command on the pipe from raising a window, and this one is
 /// asked for by nothing else than the person starting the app. Any program of
 /// theirs can send it, so it does no more than that press would: nothing is
-/// played, stopped or changed, and the keyboard is taken only where Windows
-/// lets it be (`WindowPlatform::activate`).
-fn come_forward(app: &AppHandle) {
-    crate::tray::bring_back_library(app);
-    crate::wm::restore_group(app);
+/// played, stopped or changed, and on Windows the keyboard is not taken from
+/// someone who is typing (`WindowPlatform::activate`).
+fn come_forward(app: &AppHandle) -> bool {
     let p = platform::platform();
-    if let Some(main) = app.get_webview_window(crate::wm::label_of(crate::wm::MAIN)) {
-        if !p.activate(platform::handle_of(&main)) {
-            let _ = main.set_focus();
-        }
+    let window = |label: &str| {
+        app.get_webview_window(label)
+            .map_or(platform::NativeWindow::NONE, |w| platform::handle_of(&w))
+    };
+    let main = window(crate::wm::label_of(crate::wm::MAIN));
+    let came = front_first(
+        || p.activate(main),
+        || {
+            crate::tray::bring_back_library(app);
+            crate::wm::restore_group(app);
+            // Under the player, which has the last word.
+            p.raise_no_activate(window("library"));
+        },
+    );
+    if came {
+        crate::wm::raise_group(app, crate::wm::MAIN);
+        crate::layout::ping(app);
     }
-    // After Main has the foreground, since before it nothing of ours can go
-    // above another app's window (D56); and the library first, so the player
-    // is what ends up in front.
-    if let Some(library) = app.get_webview_window("library") {
-        p.raise_no_activate(platform::handle_of(&library));
+    came
+}
+
+/// Ask for the front, and only with it in hand bring up the rest. On Windows a
+/// window that comes out of the taskbar takes the keyboard with it, whichever
+/// call brings it and whoever is typing, so the asking cannot be left until
+/// after (measured: `SW_RESTORE` and `SW_SHOWNOACTIVATE` both did, where
+/// `SetForegroundWindow` had just been refused). Then once more, since one of
+/// the rest may have taken the front from the one it was asked for.
+fn front_first(front: impl Fn() -> bool, rest: impl FnOnce()) -> bool {
+    if !front() {
+        return false;
     }
-    crate::wm::raise_group(app, crate::wm::MAIN);
-    crate::layout::ping(app);
+    rest();
+    front();
+    true
 }
 
 /// The plugin: take the folder, then open the library in it. Leaves the
@@ -269,9 +297,10 @@ fn leave(why: &str, code: i32) -> ! {
     std::process::exit(code)
 }
 
-const ALREADY: &str = "hurricane-party is already running, but it did not answer when it was \
-    asked to come to the front.\n\nLook for it on the taskbar, or in the notification area. If you \
-    have just closed it, give it a moment and start it again.";
+const ALREADY: &str = "hurricane-party is already running, but it did not come to the front when \
+    it was asked.\n\nLook for it on the taskbar, or in the notification area. If you have just \
+    closed it, give it a moment and start it again.\n\nIf it is nowhere to be found, or does not \
+    respond, end it in Task Manager, or sign out and in again. Then start it again.";
 
 fn no_folder(dir: Option<&Path>, e: &str) -> String {
     let which = match dir {
@@ -287,6 +316,10 @@ fn no_folder(dir: Option<&Path>, e: &str) -> String {
 /// Why the library would not open, for a person. Nothing is set aside or
 /// deleted for them: a file that will not open today can still be the only
 /// copy of the library, and what to do with it is theirs to choose.
+///
+/// Moving it away is the one way on, so it says what goes with it. SQLite
+/// keeps the newest changes in the `-wal` until it folds them in, and a new
+/// database under the old name throws away the one it finds there.
 fn no_library(path: &Path, e: &DbError) -> String {
     use rusqlite::ErrorCode as C;
     let code = match e {
@@ -309,7 +342,9 @@ fn no_library(path: &Path, e: &DbError) -> String {
     format!(
         "hurricane-party could not open its library:\n\n{}\n\n{plain} ({e})\n\nNothing has been \
          deleted or replaced, and your music and videos are not touched. It cannot start until \
-         this file opens, or is moved somewhere else.",
+         this file opens.\n\nIf you move it away to start with an empty library, move \
+         {DATABASE}-wal and {DATABASE}-shm with it if they are there, and keep them together: \
+         the newest changes can be in them.",
         path.display()
     )
 }
@@ -378,7 +413,7 @@ mod tests {
             },
             || {
                 asked.set(asked.get() + 1);
-                false
+                None
             },
             || true,
         );
@@ -395,7 +430,7 @@ mod tests {
             || Claim::<()>::Taken,
             || {
                 asked.set(asked.get() + 1);
-                asked.get() == 2
+                (asked.get() == 2).then_some(true)
             },
             || {
                 waits.set(waits.get() + 1);
@@ -415,7 +450,7 @@ mod tests {
                 claims.set(claims.get() + 1);
                 Claim::<()>::Taken
             },
-            || false,
+            || None,
             || {
                 rounds.set(rounds.get() - 1);
                 rounds.get() >= 0
@@ -426,6 +461,18 @@ mod tests {
         assert_eq!(claims.get(), 3);
         // Longer than a Quit may take (D210).
         assert!(PATIENCE > Duration::from_secs(5) + SHOW_WAIT);
+    }
+
+    /// It answered, so it is not on its way out, and another try would only
+    /// flash its taskbar button again.
+    #[test]
+    fn a_start_does_not_wait_on_a_player_that_was_not_let_to_the_front() {
+        let turn = wait_for_turn(
+            || Claim::<()>::Taken,
+            || Some(false),
+            || panic!("nothing to wait for"),
+        );
+        assert!(matches!(turn, Turn::StillThere));
     }
 
     /// Nothing to wait for: neither asked of anyone nor waited on.
@@ -461,12 +508,13 @@ mod tests {
         (name, move || rx.recv().unwrap())
     }
 
-    /// What is sent is what the pipe takes, and only a yes to `show` is a yes:
-    /// not the one to `hello`, and not a refusal.
+    /// What is sent is what the pipe takes, and only what is said of `show`
+    /// is an answer: not the yes to `hello`, and not a refusal, which a player
+    /// that is closing gives.
     #[test]
     fn the_running_player_is_asked_and_only_its_yes_counts() {
         let (name, sent) = player("yes", r#"{"id":2,"ok":true,"result":{"shown":true}}"#);
-        assert!(ask_to_show(&name));
+        assert_eq!(ask_to_show(&name), Some(true));
         let said: Vec<_> = sent()
             .iter()
             .map(|l| {
@@ -482,12 +530,15 @@ mod tests {
         assert_eq!(want.as_deref(), Some(&["show".to_string()][..]));
         assert_eq!(said[1], hp_control::Command::Show);
 
+        let (name, _sent) = player("kept", r#"{"id":2,"ok":true,"result":{"shown":false}}"#);
+        assert_eq!(ask_to_show(&name), Some(false));
+
         let (name, _sent) = player("no", r#"{"id":2,"ok":false,"error":"too busy"}"#);
-        assert!(!ask_to_show(&name));
+        assert_eq!(ask_to_show(&name), None);
 
         // Nobody there at all.
         let nobody = format!(r"\\.\pipe\hp-test-{}-show-nobody", std::process::id());
-        assert!(!ask_to_show(&nobody));
+        assert_eq!(ask_to_show(&nobody), None);
     }
 
     #[test]
@@ -497,13 +548,18 @@ mod tests {
             job();
             Ok(())
         };
+        let long = Duration::from_secs(60);
         assert_eq!(
-            done_within(Duration::ZERO, here, move || ran.send(()).unwrap()),
-            Ok(())
+            done_within(long, here, move || {
+                ran.send(()).unwrap();
+                false
+            }),
+            Ok(false)
         );
         assert!(seen.try_recv().is_ok());
 
-        // A UI thread that has stopped turning: the job is kept, never run.
+        // A UI thread that has stopped turning: the job is only kept.
+        let (ran, seen) = std::sync::mpsc::channel();
         let kept = Cell::new(None);
         let late = done_within(
             Duration::ZERO,
@@ -511,9 +567,26 @@ mod tests {
                 kept.set(Some(job));
                 Ok(())
             },
-            || {},
+            move || ran.send(()).unwrap(),
         );
         assert!(late.is_err());
+        // And when it turns again, a start that was told no is left at that.
+        kept.take().unwrap()();
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[test]
+    fn nothing_is_brought_up_until_the_front_is_given() {
+        let did = std::cell::RefCell::new(Vec::new());
+        let front = |given: bool| {
+            did.borrow_mut().push("front");
+            given
+        };
+        let rest = || did.borrow_mut().push("rest");
+        assert!(!front_first(|| front(false), rest));
+        assert_eq!(did.take(), ["front"]);
+        assert!(front_first(|| front(true), rest));
+        assert_eq!(did.take(), ["front", "rest", "front"]);
     }
 
     #[test]
@@ -526,6 +599,8 @@ mod tests {
         let said = no_library(&path, &e);
         assert!(said.contains(&path.display().to_string()), "{said}");
         assert!(said.contains("damaged"), "{said}");
+        // What holds the newest changes goes with it, or they are lost.
+        assert!(said.contains("hurricane-party.db-wal"), "{said}");
         assert_eq!(std::fs::read(&path).unwrap(), junk);
         let _ = std::fs::remove_dir_all(&dir);
     }

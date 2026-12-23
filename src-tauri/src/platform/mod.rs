@@ -105,15 +105,23 @@ pub trait WindowPlatform: Send + Sync {
     /// undecorated by design, so the constraint is permanent.
     fn restore_no_activate(&self, w: NativeWindow);
 
-    /// D217: bring a window to the foreground with the keyboard, for a person
-    /// who started the app again. Only as far as the window system lets this
-    /// process: where it does not, Windows flashes the taskbar button, and
-    /// that is the right answer, because the pipe can ask for this. The
-    /// toolkit's `set_focus` is not it: on Windows tao presses Alt first, to
-    /// be let through when it would not be. False where there is no such
-    /// call, and the caller uses the toolkit's.
+    /// D217: bring a window to the front with the keyboard, out of the taskbar
+    /// if it is there, for a person who started the app again. False when the
+    /// window system will not have it, and then the window is where it was:
+    /// Windows flashes its taskbar button instead, and that is the right
+    /// answer, because any program can ask for this over the pipe. The
+    /// toolkit's `set_focus` is not it: on Windows tao presses Alt when it is
+    /// refused, to be let through all the same, and a minimised window is one
+    /// it does nothing for. On the main thread.
     fn activate(&self, _w: NativeWindow) -> bool {
         false
+    }
+
+    /// D217: open the file a player keeps its lock on, making it if it is not
+    /// there. Where the system can refuse it, it cannot be deleted or renamed
+    /// while it is open: the next start would make another, and lock that.
+    fn open_lock(&self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        lock_options().open(path)
     }
 
     /// D217: say something in a box of the system's own and wait for it to be
@@ -282,6 +290,13 @@ pub trait WindowPlatform: Send + Sync {
     /// and optical drives are not asked, since asking a mapped drive whose
     /// server has gone can take a long time and a disc is not a root.
     fn mounts_of(&self, id: &str) -> Vec<std::path::PathBuf>;
+}
+
+/// How the lock file is opened everywhere (D217): made once, never emptied.
+fn lock_options() -> std::fs::OpenOptions {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    o
 }
 
 /// A drive, by the id that follows it between letters (D143).

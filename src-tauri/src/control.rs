@@ -267,7 +267,7 @@ fn handle(
         // Another start of the app, which leaves once this one says it came
         // forward (D217). Waited for, so it is never said too early.
         Command::Show => match crate::one_player::show(app) {
-            Ok(()) => Response::ok(req.id, serde_json::json!({ "shown": true })),
+            Ok(shown) => Response::ok(req.id, serde_json::json!({ "shown": shown })),
             Err(e) => Response::err(req.id, e),
         },
         // The one command answered here rather than relayed: the pipe is

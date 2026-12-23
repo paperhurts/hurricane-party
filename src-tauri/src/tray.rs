@@ -84,8 +84,9 @@ pub fn reveal_library(app: &AppHandle) {
     crate::layout::ping(app);
 }
 
-/// The same without the keyboard, for a caller that gives it to another
-/// window (D217).
+/// The same without asking for the keyboard, for a caller that gives it to
+/// another window after (D217): on Windows a library that was minimised takes
+/// it as it comes up, asked for or not.
 pub fn bring_back_library(app: &AppHandle) {
     let _ = app.remove_tray_by_id(ID);
     if let Some(w) = app.get_webview_window("library") {

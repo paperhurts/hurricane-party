@@ -119,7 +119,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 
 Every field is optional. A value out of range is refused by name, never clamped: a frame shaped differently from what a rig asked for is worse than an error it can read.
 
-`stream` is a pipe of this subscriber's own, `\\.\pipe\hurricane-party-viz-` and four hex digits; on Linux a socket beside the control one, `$XDG_RUNTIME_DIR/hurricane-party-viz-7f3a.sock`. Open whatever `stream` says. It exists before the reply is sent, and the client has ten seconds to open it. **The subscription belongs to that pipe, not to the control connection:** close the control connection and the frames keep coming; close the viz pipe and the subscription ends. Several subscribers at different sizes and rates are fine. What the frames hold is under [Viz channel](#viz-channel).
+`stream` is a pipe of this subscriber's own, `\\.\pipe\hurricane-party-viz-` and four to eight hex digits in lower case; on Linux a socket beside the control one, `$XDG_RUNTIME_DIR/hurricane-party-viz-7f3a.sock`. Open the name `stream` gives, and never one that is neither of these. It exists before the reply is sent, and the client has ten seconds to open it. **The subscription belongs to that pipe, not to the control connection:** close the control connection and the frames keep coming; close the viz pipe and the subscription ends. Several subscribers at different sizes and rates are fine. What the frames hold is under [Viz channel](#viz-channel).
 
 ### Layout
 
@@ -181,10 +181,11 @@ The 24 colours the analyser draws with right now, darkest first, each `#rrggbb` 
 ← {"id":13, "ok":true, "result":{"shown":true}}
 ```
 
-Bring the player to the front, as starting it a second time does: that second start sends this and leaves (D217). The library comes out of the notification area or the taskbar, the classic windows out of the taskbar, and Main is in front. A classic window the person has switched off stays off, and nothing is played, stopped or changed.
+Bring the player to the front, as starting it a second time does: that second start sends this and leaves (D217). The library comes out of the notification area or the taskbar, the classic windows out of the taskbar, and Main is in front. A classic window the person has switched off stays off, except that on Linux it comes back with the others when the player was minimised. Nothing is played, stopped or changed.
 
-- The reply is sent once the windows have been brought up. A player that is closing, or too busy to do it within a second, answers with an error instead.
+- The reply is sent once the player has done it. `"shown":false` means it was not let to the front, and then nothing else was brought up either. A player that is closing, or too busy to begin within a second, answers with an error instead, and does not do it later.
 - **On Windows it cannot take the keyboard from someone who is typing.** Windows lets a program come to the front only on the word of the one in front, so sent out of the blue this makes the player's taskbar button flash and no more. A client the person has just pressed something in can pass its own turn on, with `AllowSetForegroundWindow` for the pipe server's process.
+- On Linux the window manager decides, and GNOME's says yes to any program that asks, so there it can.
 - It is the one command that brings a minimised player up (D152), so send it for a person's press and for nothing else.
 
 ---

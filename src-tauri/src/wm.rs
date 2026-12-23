@@ -2784,9 +2784,12 @@ fn restore_if_back(app: &AppHandle) {
 
 /// The way back for a person who starts the app again (D217): every classic
 /// window that is in the taskbar comes out of it, by whichever road it went
-/// there. One that is switched off is hidden and stays so, minimised first or
-/// not. On the main thread. The flag is cleared here, not at the watch's next
-/// look, where Main is up already: `raise_group` lifts nothing while it is set.
+/// there. One that is switched off is hidden, and is left so. On the main
+/// thread. Where Main is up by now the flag is cleared here, not at the watch's
+/// next look: `raise_group` lifts nothing while it is set. On X11 it is not up
+/// yet, since the window manager has only been asked, so there the watch does
+/// the rest, as when Main comes back from the taskbar, and `show_hidden` shows
+/// a window that was switched off too.
 pub fn restore_group(app: &AppHandle) {
     let handles = {
         let state = app.state::<Wm>();
