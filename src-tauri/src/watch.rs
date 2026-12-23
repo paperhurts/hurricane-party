@@ -16,7 +16,11 @@
 //!   source, its merge and the MP3's scratch file into the download folder,
 //!   every one named with the video's `[id]`. A file carrying the id of a job
 //!   that is not done is left alone: the pipeline records the finished file
-//!   itself (`jobs::record_media`) before it marks the job done.
+//!   itself (`jobs::record_media`) before it marks the job done. What yt-dlp
+//!   is still making, one stream of a download or the scratch it merges and
+//!   tags through, is not a track with a job or without one: the library
+//!   does not claim it (`localimport`, D216), so a Cancel that leaves one
+//!   behind leaves no track.
 //! - **A row the library already has, at that size, is left as it is.** Only
 //!   what is new or has changed size is read and written, through the same
 //!   `Found` and `upsert` a scan uses. So a download keeps the title and
@@ -447,7 +451,8 @@ fn look(
     // so a download's file is either still its job's or already a row. A
     // cancelled download has no job: a media file it left is read here as
     // one a person put in the folder would be (D204, D206), unless it is a
-    // file a person removed and kept (D213).
+    // file a person removed and kept (D213). A stream or a scratch it left
+    // is not among `files` at all: the library does not claim one (D216).
     let (known, removed, unfinished) = {
         let conn = db.0.lock().unwrap();
         let mut st =
@@ -671,15 +676,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// yt-dlp's fragments and the MP3's scratch file carry the job's id and
-    /// are left to the pipeline. The same id, done, is an ordinary file.
+    /// The source a download fetched, whole, and the MP3's scratch file are
+    /// media files by their names; they carry the job's id and are left to
+    /// the pipeline. The same id, done, is an ordinary file. A stream of a
+    /// video download is not here: it used to be left for its job's id like
+    /// these, and is now no track with a job or without one (D216, below).
     #[test]
     fn a_download_under_way_is_left_to_the_pipeline() {
         let dir = scratch("download");
         let db = library(&dir);
         std::fs::create_dir(dir.join("youtube")).unwrap();
         for f in [
-            "Song [abc123].f137.mp4",
+            "Song [abc123].webm",
             "Song [abc123].part.mp3",
             "Other [zzz].mp3",
         ] {
@@ -735,6 +743,62 @@ mod tests {
         let seen = look(&db, 1, &dir, &paths(&["youtube"]), &free).unwrap();
         assert_eq!(seen.added, 1, "a cancelled download's file");
         assert_eq!(titles(&db), ["Song [abc123]"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D216, the fault as the hand test of 2026-12-22 met it: video downloads
+    /// cancelled part way, and no job with a row. One had its picture whole
+    /// and its sound part way; one was merging, both streams whole and the
+    /// merge part written; one had finished, and Cancel came in its last
+    /// moment (D206). The streams and the merge's scratch are not tracks by
+    /// any way a look comes to them: a file's own path, the folder (how
+    /// Windows reports a change one folder down, D213), the whole root after
+    /// an overflow. Not read, and not held either while another program has
+    /// them open. The whole file comes in as it did, and nothing is deleted.
+    #[test]
+    fn what_a_cancelled_download_was_still_making_is_not_a_track() {
+        let dir = scratch("cancelled-halves");
+        let db = library(&dir);
+        let folder = PathBuf::from("youtube");
+        std::fs::create_dir(dir.join(&folder)).unwrap();
+        let making = [
+            "Song [abc123].f137.mp4",
+            "Song [abc123].f251.webm.part",
+            "Clip [def456].f399.mp4",
+            "Clip [def456].f251-10.webm",
+            "Clip [def456].temp.mp4",
+        ];
+        let whole = "Whole [ghi789].mp4";
+        for f in making.iter().chain([&whole]) {
+            std::fs::write(dir.join(&folder).join(f), b"x").unwrap();
+        }
+
+        let closed: &dyn Fn(&Path) -> bool = &free;
+        let open: &dyn Fn(&Path) -> bool = &|_| true;
+        for f in making {
+            for (way, in_use) in [("closed", closed), ("open", open)] {
+                let own = BTreeSet::from([folder.join(f)]);
+                let seen = look(&db, 1, &dir, &own, in_use).unwrap();
+                assert_eq!(seen, Seen::default(), "{f}, by its own path, {way}");
+            }
+        }
+        assert!(titles(&db).is_empty());
+
+        // The folder, with everything in it still open: only the whole file
+        // is waited for.
+        let seen = look(&db, 1, &dir, &paths(&["youtube"]), open).unwrap();
+        assert_eq!((seen.added, seen.updated), (0, 0));
+        assert_eq!(seen.held, [folder.join(whole)]);
+
+        for (way, changed, added) in [("the folder", "youtube", 1), ("an overflow", "", 0)] {
+            let seen = look(&db, 1, &dir, &paths(&[changed]), closed).unwrap();
+            assert_eq!((seen.added, seen.updated), (added, 0), "{way}");
+            assert!(seen.held.is_empty(), "{way}: {:?}", seen.held);
+            assert_eq!(titles(&db), ["Whole [ghi789]"], "{way}");
+        }
+        for f in making {
+            assert!(dir.join(&folder).join(f).is_file(), "{f} is still on disk");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
