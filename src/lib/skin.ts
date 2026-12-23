@@ -394,6 +394,13 @@ export const MAX_SHEET_BYTES = 64 * 1024 * 1024;
  * everything cut from them. Room for the largest sheet there may be at both
  * scales, and half as much again; a classic skin comes to under 2 MB. */
 export const MAX_SKIN_BYTES = 2 * MAX_SHEET_BYTES;
+/** The most sheets, fonts, or elements in one window or strip, that a manifest
+ * may list, and the longest words it may give an element. Each entry is a
+ * sprite to cut or a box to draw and each character may be a glyph, and a
+ * great many small ones hold a window up as long as a few big ones do.
+ * Eyewall's longest list is 38, and the longest words shipped are 21. */
+export const MAX_ENTRIES = 256;
+export const MAX_WORDS = 256;
 
 /** What a picture comes to once decoded: four bytes a pixel, whatever its
  * file is. A few hundred bytes of PNG can be gigabytes of this. */
@@ -421,6 +428,20 @@ function str(o: Obj, key: string, path: string): string {
   const v = o[key];
   if (typeof v !== "string" || v === "") fail(`${path}.${key}`, "must be a non-empty string");
   return v;
+}
+
+/** An element's literal words. */
+function words(o: Obj, path: string): string {
+  const v = str(o, "value", path);
+  if (v.length > MAX_WORDS) fail(`${path}.value`, `must be no longer than ${MAX_WORDS} characters`);
+  return v;
+}
+
+/** One of a manifest's lists, by name. */
+function entries(v: Obj, path: string): [string, unknown][] {
+  const all = Object.entries(v);
+  if (all.length > MAX_ENTRIES) fail(path, `has ${all.length} entries, and may have ${MAX_ENTRIES}`);
+  return all;
 }
 
 function num(v: unknown, path: string): number {
@@ -556,7 +577,7 @@ function element(
     const where = `${path}.label`;
     const out: Label = {
       font: fontOf(l, where),
-      value: l.value === undefined ? null : str(l, "value", where),
+      value: l.value === undefined ? null : words(l, where),
       bind: bindOf(l, where, false),
       tint: l.tint === undefined ? "text" : token(l.tint, `${where}.tint`),
       opacity: opacityOf(l, where),
@@ -656,7 +677,7 @@ function element(
         type,
         font: fontOf(v, path),
         bind: bindOf(v, path, false),
-        value: v.value === undefined ? null : str(v, "value", path),
+        value: v.value === undefined ? null : words(v, path),
         tint: v.tint === undefined ? "text" : token(v.tint, `${path}.tint`),
         opacity: opacityOf(v, path),
         glow: boolOf(v, "glow", path),
@@ -754,7 +775,7 @@ function elementSet(
 ): ElementSet {
   if (!isObj(v)) fail(path, "must be an object of elements");
   const elements: Element[] = [];
-  for (const [name, e] of Object.entries(v)) {
+  for (const [name, e] of entries(v, path)) {
     elements.push(element(name, e, skin, `${path}.${name}`, warnings));
   }
   const bar = elements.find((e) => e.name === "titlebar");
@@ -810,7 +831,7 @@ function font(v: unknown, sheets: Skin["sheets"], path: string): Font {
 function sheetsOf(v: unknown, authored: Scale, path: string): Skin["sheets"] {
   if (!isObj(v) || Object.keys(v).length === 0) fail(path, "must name at least one sheet");
   const out: Skin["sheets"] = {};
-  for (const [name, f] of Object.entries(v)) {
+  for (const [name, f] of entries(v, path)) {
     if (typeof f === "string" && f !== "") {
       out[name] = { [authored]: f };
     } else if (isObj(f)) {
@@ -925,7 +946,7 @@ export function parseSkin(json: unknown): { skin: Skin; warnings: string[] } {
   const fonts: Record<string, Font> = {};
   if (m.fonts !== undefined) {
     if (!isObj(m.fonts)) fail("fonts", "must be an object");
-    for (const [k, f] of Object.entries(m.fonts)) fonts[k] = font(f, sheets, `fonts.${k}`);
+    for (const [k, f] of entries(m.fonts, "fonts")) fonts[k] = font(f, sheets, `fonts.${k}`);
   }
 
   if (!isObj(m.windows)) fail("windows", "must describe main, equalizer and playlist");
@@ -1040,15 +1061,46 @@ export function sprites(skin: Skin): { path: string; ref: SpriteRef }[] {
 }
 
 /**
+ * How many glyphs a sheet has, its size and the glyph's in the same pixels:
+ * as many across as fit whole, and never none, which is how they are counted
+ * when they are drawn (Sprite.svelte), and as many rows as the sheet has any
+ * of. A classic sheet a pixel short still shows its last row.
+ */
+export function glyphRoom([w, h]: [number, number], [gw, gh]: [number, number]): number {
+  return Math.max(1, Math.floor(w / gw)) * Math.ceil(h / gh);
+}
+
+/**
+ * The bitmap fonts, and how many glyphs each may have cut for it: its whole
+ * map in every tint a text wears it in, since a track's title can hold any of
+ * it, and the characters its texts have of their own, since each is drawn
+ * with its glyph's picture written on it.
+ */
+function glyphs(skin: Skin): { path: string; font: Extract<Font, { type: "bitmap" }>; cut: number }[] {
+  const texts = WINDOWS.flatMap((w) => [...skin.windows[w].full.elements, ...skin.windows[w].shade.elements]).filter(
+    (e) => e.type === "text",
+  );
+  return Object.entries(skin.fonts).flatMap(([name, font]) => {
+    if (font.type !== "bitmap") return [];
+    const worn = texts.filter((e) => e.font === name);
+    const tints = new Set(worn.flatMap((e) => (e.lit ? [e.tint, e.lit.tint] : [e.tint])));
+    const own = worn.reduce((n, e) => n + (e.value?.length ?? 0), 0);
+    return [{ path: `fonts.${name}`, font, cut: font.map.length * tints.size + own }];
+  });
+}
+
+/**
  * Every sprite rect must lie inside its sheet, at every scale the sheet is
- * supplied at. Out of bounds is a hard failure, not a clamp. No sheet may be
- * over the cap, nor all of them together, nor what is cut from them: a sprite
- * is a canvas of its own, and any number may be cut from one sheet. `sizes`
- * maps a file name to its size in pixels.
+ * supplied at, and a bitmap font's map must have a glyph there for each of
+ * its characters. Out of bounds is a hard failure, not a clamp. No sheet may
+ * be over the cap, nor all of them together, nor what is cut from them: a
+ * sprite is a canvas of its own, a glyph is a sprite, and any number may be
+ * cut from one sheet. `sizes` maps a file name to its size in pixels.
  */
 export function checkSheetBounds(skin: Skin, sizes: Record<string, { w: number; h: number }>): string[] {
   const problems: string[] = [];
   const cut = sprites(skin);
+  const fonts = glyphs(skin);
   let sheetBytes = 0;
   let spriteBytes = 0;
   for (const [name, per] of Object.entries(skin.sheets)) {
@@ -1072,6 +1124,17 @@ export function checkSheetBounds(skin: Skin, sizes: Record<string, { w: number; 
           problems.push(`${path}: [${ref.rect}] at ${scale}x leaves ${file} (${size.w}x${size.h})`);
         }
         spriteBytes += decoded(w * scale, h * scale);
+      }
+      for (const { path, font, cut } of fonts) {
+        if (font.sheet !== name) continue;
+        const [w, h] = font.glyphSize;
+        const room = glyphRoom([size.w, size.h], [w * scale, h * scale]);
+        if (font.map.length > room) {
+          problems.push(
+            `${path}.map: names ${font.map.length} glyphs, and at ${scale}x ${file} (${size.w}x${size.h}) has ${room}`,
+          );
+        }
+        spriteBytes += cut * decoded(w * scale, h * scale);
       }
     }
   }

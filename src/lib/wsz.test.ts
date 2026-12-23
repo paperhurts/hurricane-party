@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { elementsOf, parseSkin, placeRect, SkinError, type Element } from "./skin";
+import { checkSheetBounds, elementsOf, parseSkin, placeRect, SkinError, type Element } from "./skin";
 import { colorsFor } from "./theme";
 import { blindToggles, NEAR, parsePledit, parseViscolor, paletteFrom, sayBlind, TOGGLES, wszManifest } from "./wsz";
 
@@ -313,6 +313,33 @@ describe("a classic skin becomes an hp-skin/1 manifest", () => {
     // And it says what it left out, per window.
     expect(warnings.join(" ")).toMatch(/main: this skin's sheets stop short of .*seek/);
     expect(warnings.join(" ")).toMatch(/equalizer: this skin's sheets stop short of/);
+  });
+
+  it("ends a font's map where its sheet does (D225)", () => {
+    const maps = (text: [number, number], numbers: [number, number]) => {
+      const files = ["main.bmp", "titlebar.bmp", "cbuttons.bmp", "text.bmp", "numbers.bmp"];
+      const sizes: Record<string, [number, number]> = {
+        "main.bmp": [275, 116],
+        "titlebar.bmp": [344, 87],
+        "cbuttons.bmp": [136, 36],
+        "text.bmp": text,
+        "numbers.bmp": numbers,
+      };
+      const { manifest, warnings } = wszManifest({ files, name: "Few Letters", sizes });
+      const { skin } = parseSkin(manifest);
+      // Whatever its sheets are, what is written is a skin that can be worn.
+      const measured = Object.fromEntries(Object.entries(sizes).map(([f, [w, h]]) => [f, { w, h }]));
+      expect(checkSheetBounds(skin, measured)).toEqual([]);
+      expect(warnings.join(" ")).not.toMatch(/letters|digits|font/);
+      return [skin.fonts.chrome, skin.fonts.time].map((f) => (f.type === "bitmap" ? f.map : null));
+    };
+    // The sizes nearly every skin has, and a row cut a pixel short.
+    expect(maps([155, 74], [99, 13])).toEqual([expect.stringMatching(/^a.{92}$/), "0123456789"]);
+    expect(maps([155, 17], [99, 12])).toEqual([expect.stringMatching(/^a.{92}$/), "0123456789"]);
+    // No third row, and a clock with six digits.
+    expect(maps([155, 12], [54, 13])).toEqual([expect.stringMatching(/^a.{61}$/), "012345"]);
+    // The single pixel some skins ship to hide a font altogether.
+    expect(maps([1, 1], [1, 1])).toEqual(["a", "0"]);
   });
 
   it("keeps every rectangle when the sheets have not been measured", () => {
