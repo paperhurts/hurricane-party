@@ -11,9 +11,11 @@ import { legible } from "./palette";
 import {
   checkSheetBounds,
   elementsOf,
+  MAX_SHEET_SIDE,
   parseSkin,
   placeRect,
   type Rect,
+  sayProblems,
   sheetFor,
   SkinError,
   sprites,
@@ -564,6 +566,57 @@ describe("parseSkin refuses rather than half-loads", () => {
     refuse((m) => delete m.windows.equalizer.elements.eqCurveWell, /"eqCurveWell".*curve/));
   it("a Main with no visualizer where the analyser goes", () =>
     refuse((m) => delete m.windows.main.elements.vis, /visualizer named "vis".*analyser/));
+
+  // Every object has these two, so a look-up that asks `in` finds a sheet, a
+  // font or a colour where the skin has none, and drawing with it throws.
+  for (const name of ["constructor", "toString"]) {
+    it(`a sprite naming a sheet called ${name}`, () =>
+      refuse((m) => (m.windows.main.elements.shade.sprite.sheet = name), /shade\.sprite\.sheet: names no sheet/));
+    it(`a text naming a font called ${name}`, () =>
+      refuse((m) => (m.windows.main.elements.title.font = name), /title\.font: names no font/));
+    it(`a list and a label naming a font called ${name}`, () => {
+      refuse((m) => (m.windows.playlist.elements.list.font = name), /list\.font: names no font/);
+      refuse((m) => (m.windows.playlist.elements.addButton.label.font = name), /label\.font: names no font/);
+    });
+    it(`a glyph font on a sheet called ${name}`, () =>
+      refuse(
+        (m) => (m.fonts.tag = { type: "bitmap", sheet: name, glyphSize: [5, 6], map: "abc" }),
+        /fonts\.tag\.sheet: names no sheet/,
+      ));
+    it(`a tint called ${name}`, () =>
+      refuse((m) => (m.windows.main.elements.titlebar.sprite.tint = name), /sprite\.tint: must be one of/));
+  }
+  it("a sheet called __proto__, which a manifest can name and no object can hold", () => {
+    const json = JSON.stringify(eyewall)
+      .replace('"sheets":{', '"sheets":{"__proto__":"x.png",')
+      .replace('"sheet":"chrome"', '"sheet":"__proto__"');
+    expect(() => parseSkin(JSON.parse(json))).toThrow(/names no sheet/);
+  });
+
+  it("a nine-slice whose corners do not fit in its sprite", () => {
+    // The frame's sprite is 8 x 8.
+    const frame = (insets: number[]) => (m: any) => (m.windows.main.elements.frame.insets = insets);
+    const said = /frame\.insets: must fit in the sprite, which is 8x8/;
+    refuse(frame([1, 5, 1, 4]), said);
+    refuse(frame([5, 1, 4, 1]), said);
+    refuse(frame([1, 60000, 1, 1]), said);
+    // Meeting in the middle is a frame with no centre, which draws.
+    expect(() => parseSkin(broken(frame([4, 4, 4, 4])))).not.toThrow();
+  });
+
+  it("an analyser bigger than the window, whose canvas is made to fit it", () => {
+    const said = /vis\.rect: must be no bigger than a classic window, 275x116/;
+    refuse((m) => (m.windows.main.elements.vis.rect = [0, 0, 30000, 30000]), said);
+    refuse((m) => (m.windows.main.elements.vis.rect = [0, 0, 275, 117]), said);
+    expect(() => parseSkin(broken((m) => (m.windows.main.elements.vis.rect = [0, 0, 275, 116])))).not.toThrow();
+  });
+
+  it("a glyph bigger than the window, whose canvas is made to fit it", () => {
+    const font = (glyphSize: number[]) => (m: any) =>
+      (m.fonts.tag = { type: "bitmap", sheet: "chrome", glyphSize, map: "abc" });
+    refuse(font([20000, 20000]), /fonts\.tag\.glyphSize: must be no bigger than a classic window, 275x116/);
+    expect(() => parseSkin(broken(font([9, 13])))).not.toThrow();
+  });
 });
 
 describe("element names", () => {
@@ -679,6 +732,41 @@ describe("sheets per scale", () => {
     });
     expect(huge).toHaveLength(1);
     expect(huge[0]).toMatch(/over the cap/);
+  });
+
+  it("a file named like something every object has is not one that was opened", () => {
+    const { skin } = parseSkin(broken((m) => (m.sheets.chrome = "constructor")));
+    expect(checkSheetBounds(skin, {})).toEqual(['sheet "chrome" at 1x: constructor was not decoded']);
+  });
+
+  it("sheets that each pass are refused when together they do not", () => {
+    // The most one sheet may be at both scales is 80 MB; two are over 128.
+    const big = { "a.png": { w: 2048, h: 2048 }, "a@2x.png": { w: MAX_SHEET_SIDE, h: MAX_SHEET_SIDE } };
+    const a = { "1": "a.png", "2": "a@2x.png" };
+    const one = parseSkin(broken((m) => (m.sheets = { chrome: a }))).skin;
+    expect(checkSheetBounds(one, big)).toEqual([]);
+    const two = parseSkin(broken((m) => (m.sheets = { chrome: a, more: a }))).skin;
+    expect(checkSheetBounds(two, big)).toEqual(["its sheets come to 160 MB decoded, over the cap of 128 MB"]);
+  });
+
+  it("sprites cut from one good sheet are refused when together they are too much", () => {
+    // Each is a canvas of its own, 64 MB of it, from a sheet that passes.
+    const whole = { sheet: "chrome", rect: [0, 0, MAX_SHEET_SIDE, MAX_SHEET_SIDE] };
+    const { skin } = parseSkin(
+      broken((m) => {
+        m.sheets.chrome = "chrome.png";
+        for (const e of ["shade", "minimize", "close"]) m.windows.main.elements[e].sprite = whole;
+      }),
+    );
+    const problems = checkSheetBounds(skin, { "chrome.png": { w: MAX_SHEET_SIDE, h: MAX_SHEET_SIDE } });
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toMatch(/^its sprites come to \d+ MB decoded, over the cap of 128 MB$/);
+  });
+
+  it("a refusal says the first two things and how many more there are", () => {
+    expect(sayProblems(["one"])).toBe("one");
+    expect(sayProblems(["one", "two"])).toBe("one; two");
+    expect(sayProblems(["one", "two", "three", "four"])).toBe("one; two (and 2 more)");
   });
 });
 

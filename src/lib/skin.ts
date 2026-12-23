@@ -39,7 +39,7 @@ const WAS_KEY = Object.fromEntries(Object.entries(WAS).map(([was, role]) => [rol
 
 /** A token, by either spelling. */
 function token(v: unknown, path: string): (typeof TOKENS)[number] {
-  if (typeof v === "string" && v in WAS) return WAS[v];
+  if (typeof v === "string" && Object.hasOwn(WAS, v)) return WAS[v];
   return oneOf(v, TOKENS, path);
 }
 
@@ -390,6 +390,20 @@ export const PLAYLIST_STEP: [number, number] = [25, 29];
 /** A decoded sheet must fit in memory and in a texture. */
 export const MAX_SHEET_SIDE = 4096;
 export const MAX_SHEET_BYTES = 64 * 1024 * 1024;
+/** And so must all of a skin's sheets at once, in each of three windows, and
+ * everything cut from them. Room for the largest sheet there may be at both
+ * scales, and half as much again; a classic skin comes to under 2 MB. */
+export const MAX_SKIN_BYTES = 2 * MAX_SHEET_BYTES;
+
+/** What a picture comes to once decoded: four bytes a pixel, whatever its
+ * file is. A few hundred bytes of PNG can be gigabytes of this. */
+const decoded = (w: number, h: number) => w * h * 4;
+
+/** Whether a sheet is too big to draw. Asked of the size its file declares,
+ * and before there is a canvas: making one that big is the harm. */
+export function overCap(w: number, h: number): boolean {
+  return w > MAX_SHEET_SIDE || h > MAX_SHEET_SIDE || decoded(w, h) > MAX_SHEET_BYTES;
+}
 
 // ---- validation ----
 
@@ -451,10 +465,21 @@ function rect(v: unknown, path: string): Rect {
   return r;
 }
 
+/** A canvas is made the size of these two, a glyph's box and the analyser's,
+ * and neither has a sheet to be held inside. The window is the bound. */
+function inWindow(w: number, h: number, path: string) {
+  if (w > CLASSIC_SIZE[0] || h > CLASSIC_SIZE[1]) {
+    fail(path, `must be no bigger than a classic window, ${CLASSIC_SIZE.join("x")}`);
+  }
+}
+
+// A name a manifest gives is looked up with `Object.hasOwn`, here and below,
+// never with `in`: every object has a `constructor` and a `toString`, so a
+// sheet by that name was found where there was none, and drawing it threw.
 function sprite(v: unknown, sheets: Skin["sheets"], path: string): SpriteRef {
   if (!isObj(v)) fail(path, "must be a sprite {sheet, rect}");
   const sheet = str(v, "sheet", path);
-  if (!(sheet in sheets)) fail(`${path}.sheet`, `names no sheet (have ${Object.keys(sheets).join(", ")})`);
+  if (!Object.hasOwn(sheets, sheet)) fail(`${path}.sheet`, `names no sheet (have ${Object.keys(sheets).join(", ")})`);
   const tint = v.tint === undefined ? "text" : token(v.tint, `${path}.tint`);
   return { sheet, rect: rect(v.rect, `${path}.rect`), tint };
 }
@@ -520,7 +545,7 @@ function element(
   };
   const fontOf = (o: Obj, where: string): string => {
     const f = str(o, "font", where);
-    if (!(f in skin.fonts)) fail(`${where}.font`, `names no font (have ${Object.keys(skin.fonts).join(", ")})`);
+    if (!Object.hasOwn(skin.fonts, f)) fail(`${where}.font`, `names no font (have ${Object.keys(skin.fonts).join(", ")})`);
     return f;
   };
   // A button's words (D99), and when it cannot be pressed.
@@ -551,19 +576,26 @@ function element(
       const ins = v.insets;
       if (!Array.isArray(ins) || ins.length !== 4) fail(`${path}.insets`, "must be [top, right, bottom, left]");
       const fill = v.rect === "fill";
+      const s = sprite(v.sprite, skin.sheets, `${path}.sprite`);
+      const insets: [number, number, number, number] = [
+        int(ins[0], `${path}.insets[0]`),
+        int(ins[1], `${path}.insets[1]`),
+        int(ins[2], `${path}.insets[2]`),
+        int(ins[3], `${path}.insets[3]`),
+      ];
+      // Past it, a corner is cut from whatever the sheet has next door, and
+      // from beyond the sheet if they are big enough.
+      const [top, right, bottom, left] = insets;
+      const [, , w, h] = s.rect;
+      if (left + right > w || top + bottom > h) fail(`${path}.insets`, `must fit in the sprite, which is ${w}x${h}`);
       return {
         // A frame with a rect of its own is placed like any element, so the
         // playlist's list edge grows with the window (D30).
         ...(fill ? { name, rect: [0, 0, 0, 0] as Rect } : placed(v, name, path)),
         type,
         fill,
-        sprite: sprite(v.sprite, skin.sheets, `${path}.sprite`),
-        insets: [
-          int(ins[0], `${path}.insets[0]`),
-          int(ins[1], `${path}.insets[1]`),
-          int(ins[2], `${path}.insets[2]`),
-          int(ins[3], `${path}.insets[3]`),
-        ],
+        sprite: s,
+        insets,
         opacity: opacityOf(v, path),
       };
     }
@@ -619,12 +651,10 @@ function element(
       return e;
     }
     case "text": {
-      const font = str(v, "font", path);
-      if (!(font in skin.fonts)) fail(`${path}.font`, `names no font (have ${Object.keys(skin.fonts).join(", ")})`);
       const e: Element = {
         ...placed(v, name, path),
         type,
-        font,
+        font: fontOf(v, path),
         bind: bindOf(v, path, false),
         value: v.value === undefined ? null : str(v, "value", path),
         tint: v.tint === undefined ? "text" : token(v.tint, `${path}.tint`),
@@ -693,7 +723,9 @@ function element(
         if (well < 0 || well > 1) fail(`${path}.well`, "must be between 0 and 1");
       }
       const shape = v.shape === undefined ? "rect" : oneOf(v.shape, ["rect", "round"] as const, `${path}.shape`);
-      return { ...placed(v, name, path), type, well, shape };
+      const at = placed(v, name, path);
+      inWindow(at.rect[2], at.rect[3], `${path}.rect`);
+      return { ...at, type, well, shape };
     }
     case "list":
       // The playlist's rows (D99): the skin's box, metrics and colours; the
@@ -763,11 +795,13 @@ function font(v: unknown, sheets: Skin["sheets"], path: string): Font {
     };
   }
   const sheet = str(v, "sheet", path);
-  if (!(sheet in sheets)) fail(`${path}.sheet`, "names no sheet");
+  if (!Object.hasOwn(sheets, sheet)) fail(`${path}.sheet`, "names no sheet");
+  const glyphSize = pair(v.glyphSize, `${path}.glyphSize`, 1);
+  inWindow(glyphSize[0], glyphSize[1], `${path}.glyphSize`);
   return {
     type,
     sheet,
-    glyphSize: pair(v.glyphSize, `${path}.glyphSize`, 1),
+    glyphSize,
     map: str(v, "map", path),
     tracking: v.tracking === undefined ? 0 : int(v.tracking, `${path}.tracking`, 0),
   };
@@ -1007,34 +1041,56 @@ export function sprites(skin: Skin): { path: string; ref: SpriteRef }[] {
 
 /**
  * Every sprite rect must lie inside its sheet, at every scale the sheet is
- * supplied at. Out of bounds is a hard failure, not a clamp. `sizes` maps a
- * file name to its decoded pixel size.
+ * supplied at. Out of bounds is a hard failure, not a clamp. No sheet may be
+ * over the cap, nor all of them together, nor what is cut from them: a sprite
+ * is a canvas of its own, and any number may be cut from one sheet. `sizes`
+ * maps a file name to its size in pixels.
  */
 export function checkSheetBounds(skin: Skin, sizes: Record<string, { w: number; h: number }>): string[] {
   const problems: string[] = [];
+  const cut = sprites(skin);
+  let sheetBytes = 0;
+  let spriteBytes = 0;
   for (const [name, per] of Object.entries(skin.sheets)) {
     for (const scale of [1, 2] as const) {
       const file = per[scale];
       if (!file) continue;
-      const size = sizes[file];
+      const size = Object.hasOwn(sizes, file) ? sizes[file] : null;
       if (!size) {
         problems.push(`sheet "${name}" at ${scale}x: ${file} was not decoded`);
         continue;
       }
-      if (size.w > MAX_SHEET_SIDE || size.h > MAX_SHEET_SIDE || size.w * size.h * 4 > MAX_SHEET_BYTES) {
+      if (overCap(size.w, size.h)) {
         problems.push(`sheet "${name}" at ${scale}x: ${file} is ${size.w}x${size.h}, over the cap`);
         continue;
       }
-      for (const { path, ref } of sprites(skin)) {
+      sheetBytes += decoded(size.w, size.h);
+      for (const { path, ref } of cut) {
         if (ref.sheet !== name) continue;
         const [x, y, w, h] = ref.rect;
         if ((x + w) * scale > size.w || (y + h) * scale > size.h) {
           problems.push(`${path}: [${ref.rect}] at ${scale}x leaves ${file} (${size.w}x${size.h})`);
         }
+        spriteBytes += decoded(w * scale, h * scale);
       }
     }
   }
+  for (const [what, bytes] of [
+    ["sheets", sheetBytes],
+    ["sprites", spriteBytes],
+  ] as const) {
+    if (bytes <= MAX_SKIN_BYTES) continue;
+    const mb = (n: number) => `${Math.ceil(n / (1024 * 1024))} MB`;
+    problems.push(`its ${what} come to ${mb(bytes)} decoded, over the cap of ${mb(MAX_SKIN_BYTES)}`);
+  }
   return problems;
+}
+
+/** A refusal's reasons as one line for a person: the first two, and how many
+ * more there are. A skin cut for another sheet has one for every sprite. */
+export function sayProblems(problems: string[]): string {
+  const more = problems.length > 2 ? ` (and ${problems.length - 2} more)` : "";
+  return `${problems.slice(0, 2).join("; ")}${more}`;
 }
 
 /**
