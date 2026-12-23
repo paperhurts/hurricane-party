@@ -6,7 +6,7 @@
 // glows in what Main wears. Drawn on the GPU; at more than about two million
 // pixels, at half size and stretched, so full screen stays smooth.
 
-import { compile, drawFull, FULL_VS, fullTriangle, glOf, type Visual } from "./gl";
+import { compile, drawFull, FULL_VS, fullTriangle, glOf, within, type Visual } from "./gl";
 import { autoGain, bassOf, Pulse, rgbOf, type VisualsFrame } from "./visualsframe";
 
 /** How far inside the cardioid's edge c walks: just inside, the sets stay
@@ -179,9 +179,9 @@ export class Fractal implements Visual {
     const u = (n: string) => gl.getUniformLocation(this.julia, n);
     gl.uniform2f(u("c"), cx, cy);
     gl.uniform1f(u("scale"), scale);
-    gl.uniform1f(u("rot"), t * (this.calm ? 0.005 : 0.02));
+    gl.uniform1f(u("rot"), within(t * (this.calm ? 0.005 : 0.02), Math.PI * 2));
     gl.uniform2f(u("aspect"), aspect[0], aspect[1]);
-    gl.uniform1f(u("hue"), this.hue);
+    gl.uniform1f(u("hue"), within(this.hue, this.rampN));
     gl.uniform1f(u("glow"), this.calm ? 0.8 : 0.9 + 0.25 * p);
     gl.uniform3fv(u("ramp"), this.ramp);
     gl.uniform1i(u("rampN"), this.rampN);
