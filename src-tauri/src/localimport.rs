@@ -102,9 +102,10 @@ fn kind_of(p: &Path) -> Option<&'static str> {
 /// `pipeline::video_id_of`) stands directly before the tag, and the tag is
 /// `temp`, or `f` and a format id that begins with a digit, as every one of
 /// YouTube's does (`137`, `251-10`, `140-drc`), and holds only letters,
-/// digits, `-` and `_`, in yt-dlp's own lower case. So `Film [BluRay].fr.mkv`,
-/// `Clip [v2].final.mp4` and `notes.f137.mp4` are claimed as they always
-/// were.
+/// digits, `-` and `_`. The `temp` and the `f` are in yt-dlp's own lower
+/// case; a format id's letters are taken in either. So
+/// `Film [BluRay].fr.mkv`, `Clip [v2].final.mp4` and `notes.f137.mp4` are
+/// claimed as they always were.
 ///
 /// What it costs is a whole file under such a name, left out until it is
 /// renamed. A person's own, named exactly as yt-dlp names one:
@@ -483,7 +484,7 @@ mod tests {
     /// D216: what yt-dlp is still making is not a track. The shapes are the
     /// bundled binary's own (see `is_ytdlp_work_file`), under made-up
     /// titles; the format ids are ones seen on YouTube, in the hand test or
-    /// on a dry run.
+    /// on a dry run, but for `137_x` and `140-DRC`, which are made up.
     #[test]
     fn what_yt_dlp_is_still_making_is_not_claimed() {
         for name in [
@@ -507,6 +508,9 @@ mod tests {
             "Vol. 2 [abc123].temp.mp4",
             // `_` in a format id, which the rule lets through.
             "Song [abc123].f137_x.mp4",
+            // A format id's letters are taken in either case: only `temp`
+            // and the `f` are held to yt-dlp's lower case.
+            "Song [abc123].f140-DRC.m4a",
             // The extension is compared as it always was.
             "Song [abc123].f137.MP4",
             // What the rule costs: a person's own file, named exactly as
