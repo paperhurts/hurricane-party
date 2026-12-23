@@ -2862,8 +2862,7 @@ fn restore_if_back(app: &AppHandle) {
 /// thread. Where Main is up by now the flag is cleared here, not at the watch's
 /// next look: `raise_group` lifts nothing while it is set. On X11 it is not up
 /// yet, since the window manager has only been asked, so there the watch does
-/// the rest, as when Main comes back from the taskbar, and `show_hidden` shows
-/// a window that was switched off too.
+/// the rest, as when Main comes back from the taskbar.
 pub fn restore_group(app: &AppHandle) {
     let handles = {
         let state = app.state::<Wm>();

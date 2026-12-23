@@ -183,7 +183,7 @@ The 24 colours the analyser draws with right now, darkest first, each `#rrggbb` 
 ← {"id":13, "ok":true, "result":{"shown":true}}
 ```
 
-Bring the player to the front, as starting it a second time does: that second start sends this and leaves (D217). The library comes out of the notification area or the taskbar, the classic windows out of the taskbar, and Main is in front. A classic window the person has switched off stays off, except that on Linux it comes back with the others when the player was minimised. Nothing is played, stopped or changed.
+Bring the player to the front, as starting it a second time does: that second start sends this and leaves (D217). The library comes out of the notification area or the taskbar, the classic windows out of the taskbar, and Main is in front. A classic window the person has switched off stays off. Nothing is played, stopped or changed.
 
 - The reply is sent once the player has done it. `"shown":false` means it was not let to the front, and then nothing else was brought up either. A player that is closing, or too busy to begin within a second, answers with an error instead, and does not do it later.
 - **On Windows it cannot take the keyboard from someone who is typing.** Windows lets a program come to the front only on the word of the one in front, so sent out of the blue this makes the player's taskbar button flash and no more. A client the person has just pressed something in can pass its own turn on, with `AllowSetForegroundWindow` for the pipe server's process.
