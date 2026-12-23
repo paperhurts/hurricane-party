@@ -244,6 +244,11 @@
       return;
     }
     stopped = false;
+    // The element holds no error here, so what the strip says is the
+    // engine's, or a refusal's, from an earlier press. This press is the
+    // retry: if it fails too, it says so again. Left standing, "Click Play in
+    // this window once" outlived the click.
+    error = null;
     ensureGraph();
     // A track that has not begun takes the channel from a video here, at the
     // ask, read as paused until it plays (`askSays`, D214).

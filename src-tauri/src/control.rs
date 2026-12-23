@@ -88,6 +88,13 @@ impl Mirror {
     /// the track said last stands until its element says which it is. Only
     /// the ask takes the channel: a failure that comes later is a plain
     /// "paused", and takes nothing from a video started since.
+    ///
+    /// And only a start takes it by playing: a side the mirror already reads
+    /// as playing has started nothing. Both windows say "playing" at every
+    /// tick of their clock until they have acted on the pause they are sent
+    /// (D69), so a tick can land after the other side has taken the channel.
+    /// Taken as a start, that tick gave the channel back to a video about to
+    /// pause, and a track that then would not open was silent on Main.
     fn absorb(&mut self, incoming: PlayerState, started: bool) {
         let video = incoming.kind == "video";
         if started && !video {
@@ -98,12 +105,14 @@ impl Mirror {
             return;
         }
         let state = incoming.state.clone();
-        if video {
-            self.video = incoming;
+        let side = if video {
+            &mut self.video
         } else {
-            self.audio = incoming;
-        }
-        if state == "playing" {
+            &mut self.audio
+        };
+        let began = state == "playing" && side.state != "playing";
+        *side = incoming;
+        if began {
             self.active_video = video;
         } else if video && state == "stopped" {
             self.active_video = false;
@@ -755,6 +764,47 @@ mod tests {
         assert_eq!(m.current().media_id, Some(2));
         m.absorb(says("audio", "stopped", Some(3)), false);
         assert!(m.active_video);
+    }
+
+    /// D214: a window goes on saying "playing", a tick at a time, until it
+    /// has acted on the pause it was sent, and such a tick takes nothing
+    /// back. The track here will not open: with the tick taken for a start,
+    /// the channel was the paused video's again, and nothing on Main said
+    /// what was wrong.
+    #[test]
+    fn a_late_tick_from_the_video_does_not_take_the_channel_back() {
+        let mut m = Mirror::default();
+        m.absorb(says("video", "playing", Some(2)), false);
+        m.absorb(says("audio", "paused", Some(3)), true);
+        m.absorb(says("video", "playing", Some(2)), false);
+        assert_eq!(m.current().media_id, Some(3));
+        m.absorb(says("video", "paused", Some(2)), false);
+        m.absorb(says("audio", "paused", Some(3)), false);
+        assert!(!m.active_video);
+
+        // The video played again, from its pause, is a start.
+        m.absorb(says("video", "playing", Some(2)), false);
+        assert!(m.active_video);
+    }
+
+    /// The same the other way: the track's last tick, landing after a video
+    /// has started over it, does not take the channel from the video.
+    #[test]
+    fn a_late_tick_from_the_track_does_not_take_the_channel_back() {
+        let mut m = Mirror::default();
+        m.absorb(says("audio", "playing", Some(1)), false);
+        m.absorb(says("video", "playing", Some(2)), false);
+        m.absorb(says("audio", "playing", Some(1)), false);
+        assert_eq!(m.current().media_id, Some(2));
+        m.absorb(says("audio", "paused", Some(1)), false);
+        assert!(m.active_video);
+
+        // The track resumed is a start, and so is one track after another
+        // while the track has the channel.
+        m.absorb(says("audio", "playing", Some(1)), false);
+        assert!(!m.active_video);
+        m.absorb(says("audio", "playing", Some(4)), false);
+        assert_eq!(m.current().media_id, Some(4));
     }
 
     /// What a client hears, in order, as the windows say these things.
