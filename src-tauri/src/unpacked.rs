@@ -24,6 +24,13 @@ const HELD: &str = "in-use";
 /// How long the files of a program just ended may take to be let go of.
 const PATIENCE: Duration = Duration::from_secs(2);
 
+/// The name each yt-dlp is given its temp folder under, on both systems.
+pub const TEMP_NAMES: [&str; 3] = ["TMP", "TEMP", "TMPDIR"];
+
+/// How old a folder is before a sweep looks at it. One that is only just made
+/// has nothing in it to say that it is in use yet.
+pub const SETTLED: Duration = Duration::from_secs(60);
+
 /// One yt-dlp's temp folder. Removed, with what is in it, when this is
 /// dropped, so this is dropped after the program has ended.
 pub struct Unpacked {
@@ -76,13 +83,24 @@ impl Drop for Unpacked {
     }
 }
 
-/// Remove what a crash left in `under`, at launch. A folder in use is let be:
-/// a second player may be running on the same machine.
-pub fn sweep(under: &Path) {
+/// Whether this was last changed longer than `age` ago. Not when nobody can
+/// say.
+pub fn older_than(path: &Path, age: Duration) -> bool {
+    let changed = fs::symlink_metadata(path).and_then(|m| m.modified());
+    changed.is_ok_and(|at| at.elapsed().is_ok_and(|e| e >= age))
+}
+
+/// Remove what a crash left in `under`, at launch, if it is older than `age`.
+/// A folder in use is let be: a second player may be running on the same
+/// machine.
+pub fn sweep(under: &Path, age: Duration) {
     let Ok(left) = fs::read_dir(under) else {
         return;
     };
     for dir in left.flatten().map(|e| e.path()) {
+        if !older_than(&dir, age) {
+            continue;
+        }
         let held = OpenOptions::new().write(true).open(dir.join(HELD));
         if held.is_ok_and(|f| f.try_lock().is_err()) {
             continue;
@@ -132,12 +150,16 @@ mod tests {
         let half_made = under.join("1-1");
         fs::create_dir_all(&half_made).unwrap();
 
-        sweep(&under);
+        // They may be another player's, made this moment.
+        sweep(&under, SETTLED);
+        assert!(crashed.exists() && half_made.exists());
+
+        sweep(&under, Duration::ZERO);
         assert!(!crashed.exists() && !half_made.exists());
         assert!(in_use.path().join("a.dll").exists());
 
         drop(in_use);
-        sweep(&under.join("not there"));
+        sweep(&under.join("not there"), Duration::ZERO);
         let _ = fs::remove_dir_all(&under);
     }
 }

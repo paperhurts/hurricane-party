@@ -723,11 +723,23 @@ pub(crate) fn register<C>(
     child: C,
     goes_on: impl FnOnce() -> bool,
 ) -> Result<(), Option<C>> {
-    running.lock().unwrap().insert(id, child);
+    let last = running.lock().unwrap().insert(id, child);
+    drop(last);
     if goes_on() {
         return Ok(());
     }
     Err(running.lock().unwrap().remove(&id))
+}
+
+/// Take a run's last child out of the registry once the run is over.
+///
+/// Here and in `register` a child that has ended is let go of only when the
+/// registry is free again. Its temp folder goes with it (D226), and that can
+/// take two seconds where something still has a file of it open; a Pause waits
+/// for the registry on the thread the windows are on.
+fn let_go<C>(running: &Mutex<std::collections::HashMap<i64, C>>, id: i64) {
+    let last = running.lock().unwrap().remove(&id);
+    drop(last);
 }
 
 /// Stop jobs, in the only order that holds (D206): their rows are written,
@@ -767,8 +779,9 @@ fn stop<C>(
 /// End a child and everything it started (D117). The whole tree, not the
 /// one process: see `WindowPlatform::hold_tree` for the orphan that `kill`
 /// alone leaves behind. Killing a child that has already exited is an error
-/// nobody needs to see. Its temp folder is gone when this returns (D226), so
-/// a quit, which waits for this, leaves none.
+/// nobody needs to see. Its temp folder goes before this returns (D226), so a
+/// quit, which waits for this, leaves none: only one that will not go for two
+/// seconds is left, for the next launch.
 pub(crate) fn kill(child: Child) {
     child.tree.end();
     let _ = child.child.kill();
@@ -1393,7 +1406,7 @@ async fn run_one(app: AppHandle, job: Job) {
             let _ = came_to_nothing(&conn, &holds, job.id, &e);
         }
     }
-    app.state::<Running>().0.lock().unwrap().remove(&job.id);
+    let_go(&app.state::<Running>().0, job.id);
     let _ = app.emit("jobs-changed", ());
 }
 
@@ -2121,9 +2134,33 @@ mod tests {
                 );
                 drop(starting);
             });
+            let from = Instant::now();
             assert!(holds.wait_for_stops(Duration::from_secs(5)));
+            assert!(from.elapsed() < Duration::from_secs(4), "nobody woke it");
         });
         assert!(running.lock().unwrap().is_empty());
+    }
+
+    /// D226: letting a child go takes its temp folder with it, which can take
+    /// a while, and a Pause waits for the registry on the windows' thread.
+    #[test]
+    fn a_child_is_let_go_of_when_the_registry_is_free() {
+        type Registry = Arc<Mutex<std::collections::HashMap<i64, Child>>>;
+        struct Child(Registry, Arc<Mutex<Vec<bool>>>);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0.try_lock().is_ok());
+            }
+        }
+        let running = Registry::default();
+        let free = Arc::new(Mutex::new(Vec::new()));
+        let child = || Child(running.clone(), free.clone());
+        assert!(register(&running, 1, child(), || true).is_ok());
+        // Its next stage, and then the end of the run.
+        assert!(register(&running, 1, child(), || true).is_ok());
+        assert_eq!(*free.lock().unwrap(), [true]);
+        let_go(&running, 1);
+        assert_eq!(*free.lock().unwrap(), [true, true]);
     }
 
     /// D221: a quit takes every child there is, each counted as owed, and

@@ -417,7 +417,7 @@ mod tests {
         let unpacked = crate::unpacked::Unpacked::new(&under).unwrap();
         let folder = unpacked.path().to_path_buf();
         let mut ytdlp = Command::new(exe)
-            .envs(["TMP", "TEMP"].map(|name| (name, &folder)))
+            .envs(crate::unpacked::TEMP_NAMES.map(|name| (name, &folder)))
             .args(["--ignore-config", "--no-plugin-dirs", "--simulate", "--"])
             .arg(url)
             .creation_flags(CREATE_NO_WINDOW)

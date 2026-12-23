@@ -674,7 +674,7 @@ pub fn stores_with_session() -> Vec<String> {
         let Some((db, query)) = store_db(&s) else {
             continue;
         };
-        let copy = tmp.join(format!("hp-cookie-peek-{}-{i}.db", std::process::id()));
+        let copy = tmp.join(format!("{COOKIE_PEEK}{}-{i}.db", std::process::id()));
         if std::fs::copy(&db, &copy).is_err() {
             continue;
         }
@@ -735,6 +735,20 @@ const COOKIE_READ: &str = "cookies.reading.txt";
 /// (D221), at launch: a browser's cookies, kept for nothing.
 pub fn forget_cookie_read(data: &Path) {
     let _ = std::fs::remove_file(data.join(COOKIE_READ));
+}
+
+/// What the app's own copies of a browser's cookie database are called, in
+/// the temp folder (`stores_with_session`).
+const COOKIE_PEEK: &str = "hp-cookie-peek-";
+
+/// And those (D226): the app may go while it looks at one.
+fn forget_cookie_peeks(tmp: &Path, age: std::time::Duration) {
+    for e in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let ours = e.file_name().to_string_lossy().starts_with(COOKIE_PEEK);
+        if ours && unpacked::older_than(&e.path(), age) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Read a browser's cookie store with yt-dlp and write the jar into the app's
@@ -1183,11 +1197,16 @@ fn unpacks_under(app: &AppHandle) -> Option<PathBuf> {
     Some(app.path().app_cache_dir().ok()?.join("yt-dlp"))
 }
 
-/// Remove what a crash left there, at launch, on a thread of its own.
+/// Remove what a crash left there and in the temp folder, at launch, on a
+/// thread of its own.
 pub fn sweep_unpacked(app: &AppHandle) {
-    if let Some(under) = unpacks_under(app) {
-        std::thread::spawn(move || unpacked::sweep(&under));
-    }
+    let under = unpacks_under(app);
+    std::thread::spawn(move || {
+        if let Some(under) = under {
+            unpacked::sweep(&under, unpacked::SETTLED);
+        }
+        forget_cookie_peeks(&std::env::temp_dir(), unpacked::SETTLED);
+    });
 }
 
 /// Start the bundled yt-dlp, held for as long as it runs (`track_child`),
@@ -1213,7 +1232,7 @@ fn start_ytdlp(
         .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
         .args(args);
     if let Some(unpacked) = &unpacked {
-        command = command.envs(["TMP", "TEMP", "TMPDIR"].map(|name| (name, unpacked.path())));
+        command = command.envs(unpacked::TEMP_NAMES.map(|name| (name, unpacked.path())));
     }
     let (rx, child) = command
         .spawn()
@@ -3253,6 +3272,30 @@ mod tests {
             })
             .count();
         assert_eq!(left, 0);
+    }
+
+    /// D221, D226: a browser's cookies are not kept because the app went while
+    /// it was reading them. A jar, and what is not the app's, are left alone.
+    #[test]
+    fn what_a_cookie_read_left_goes_at_the_next_launch() {
+        let dir = std::env::temp_dir().join(format!("hp-cookies-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let at = dir.join(name);
+            std::fs::write(&at, b"x").unwrap();
+            at
+        };
+        let (jar, read) = (file("cookies.txt"), file("cookies.reading.txt"));
+        let (peek, other) = (file("hp-cookie-peek-1-0.db"), file("cookie-peek.db"));
+
+        forget_cookie_read(&dir);
+        assert!(jar.exists() && !read.exists());
+
+        forget_cookie_peeks(&dir, unpacked::SETTLED);
+        assert!(peek.exists(), "it may be in use by a player there is");
+        forget_cookie_peeks(&dir, std::time::Duration::ZERO);
+        assert!(jar.exists() && other.exists() && !peek.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
