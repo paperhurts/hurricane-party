@@ -40,12 +40,12 @@
 //! `media` row.
 
 use crate::db::{self, Db, DbError};
+use crate::drives::Presence;
 use lofty::file::{AudioFile, FileType};
 use lofty::probe::Probe;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -348,14 +348,20 @@ impl Pass {
     /// instead. So `None` is the only way a pass ends, and no caller has to
     /// tell an empty lot from the end of the list, which is the mistake the
     /// old loop made.
-    fn next(&mut self, conn: &Connection, limit: usize) -> Result<Option<Vec<Row>>, DbError> {
+    ///
+    /// `there` is what each root last answered: this runs with the database
+    /// held, which is no time to ask a disk (D218).
+    fn next(
+        &mut self,
+        conn: &Connection,
+        limit: usize,
+        there: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<Vec<Row>>, DbError> {
         let mut st = conn.prepare(
             "SELECT r.path AS root, m.relpath, m.sha256, m.duration_s, IFNULL(m.filesize, 0) AS size
              FROM media m JOIN library_roots r ON r.id = m.root_id
              WHERE m.id = ?1 AND m.integrity IS NULL",
         )?;
-        // A root is asked whether it is there once a call, not once a row.
-        let mut here: HashMap<String, bool> = HashMap::new();
         loop {
             let batch: Vec<i64> = self.rest.by_ref().take(limit.max(1)).collect();
             if batch.is_empty() {
@@ -383,15 +389,7 @@ impl Pass {
                         continue;
                     }
                 };
-                let present = match here.get(&root) {
-                    Some(p) => *p,
-                    None => {
-                        let p = Path::new(&root).is_dir();
-                        here.insert(root.clone(), p);
-                        p
-                    }
-                };
-                if !present {
+                if !there(&root) {
                     continue;
                 }
                 rows.push(Row {
@@ -590,7 +588,8 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
         let rows = {
             let state = app.state::<Db>();
             let conn = state.0.lock().unwrap();
-            match pass.next(&conn, BATCH) {
+            let presence = app.state::<Presence>();
+            match pass.next(&conn, BATCH, &|root| presence.there(root)) {
                 Ok(Some(rows)) => rows,
                 // The end of the list is the end of the pass, and the only
                 // end: a lot is never empty.
@@ -820,6 +819,11 @@ fn accept_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A root's answer, asked of the disk itself.
+    fn on_disk(root: &str) -> bool {
+        Path::new(root).is_dir()
+    }
     use std::cell::Cell;
     use std::sync::Mutex;
 
@@ -961,7 +965,7 @@ mod tests {
 
         let mut pass = Pass::begin(&conn).unwrap();
         let ids: Vec<i64> = pass
-            .next(&conn, 10)
+            .next(&conn, 10, &on_disk)
             .unwrap()
             .unwrap()
             .iter()
@@ -969,7 +973,7 @@ mod tests {
             .collect();
         assert_eq!(ids, [2, 1, 3]);
         assert!(
-            pass.next(&conn, 10).unwrap().is_none(),
+            pass.next(&conn, 10, &on_disk).unwrap().is_none(),
             "and then it is over"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -987,7 +991,7 @@ mod tests {
         let mut pass = Pass::begin(conn).unwrap();
         let mut seen = Vec::new();
         let mut lots = 0;
-        while let Some(batch) = pass.next(conn, BATCH).unwrap() {
+        while let Some(batch) = pass.next(conn, BATCH, &on_disk).unwrap() {
             assert!(
                 !batch.is_empty(),
                 "a lot with nothing in it is not handed out"
@@ -1144,14 +1148,14 @@ mod tests {
             .unwrap();
 
         let ids: Vec<i64> = pass
-            .next(&conn, 10)
+            .next(&conn, 10, &on_disk)
             .unwrap()
             .unwrap()
             .iter()
             .map(|r| r.id)
             .collect();
         assert_eq!(ids, [1, 4]);
-        assert!(pass.next(&conn, 10).unwrap().is_none());
+        assert!(pass.next(&conn, 10, &on_disk).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1249,7 +1253,7 @@ mod tests {
         loop {
             let rows = {
                 let conn = db.0.lock().unwrap();
-                pass.next(&conn, BATCH).unwrap()
+                pass.next(&conn, BATCH, &on_disk).unwrap()
             };
             let Some(rows) = rows else { break };
             lots += 1;

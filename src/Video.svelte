@@ -83,9 +83,12 @@
   /** Take the row out of the library (#78). The window stays (D69), and says so. */
   function removeMissing() {
     if (!track) return;
-    invoke("remove_from_library", { id: track.id })
-      .then(() => letGo("Removed from the library."))
-      .catch((e) => (error = String(e)));
+    const id = track.id;
+    // The drive is asked first, and another video may be on by the time it
+    // has answered (D218): that one is not let go of.
+    invoke("remove_from_library", { id })
+      .then(() => track?.id === id && letGo("Removed from the library."))
+      .catch((e) => track?.id === id && (error = String(e)));
   }
 
   /** The track is no longer ours to show. */

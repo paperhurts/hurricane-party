@@ -12,11 +12,12 @@
 //! like it works.
 
 use crate::db::{self, Db, DbError};
+use crate::drives::{self, Asking, Presence};
 use crate::pipeline::{self, Progress};
 use crate::unpacked::Unpacked;
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -351,6 +352,21 @@ fn first_ready(
     (None, waiting)
 }
 
+/// The folder of every queued download that may be tried now, each once: what
+/// the runner asks the disk about before it claims one (D218).
+fn folders_queued(conn: &Connection, default_root: &Path) -> Result<Vec<drives::Known>, DbError> {
+    let mut st = conn.prepare(
+        "SELECT DISTINCT IFNULL(download_root, ?1) FROM jobs
+         WHERE status = 'queued' AND IFNULL(not_before, 0) <= ?2",
+    )?;
+    let rows = st.query_map(params![default_root.to_string_lossy(), db::now()], |r| {
+        r.get::<_, String>(0)
+    })?;
+    rows.filter_map(|r| r.ok())
+        .map(|dir| drives::at(conn, &dir))
+        .collect()
+}
+
 /// The words on a download that is waiting for its folder.
 fn waiting_for(dir: &Path) -> String {
     format!(
@@ -368,10 +384,17 @@ fn waiting_for(dir: &Path) -> String {
 /// paused run is still unwinding leaves the row `queued` until that run is
 /// back, and so does a new download given a cancelled one's id. This is the
 /// only place that writes `running`, so a row that says it is the one run's.
+///
+/// `present` is what each folder said, asked before the lock was taken
+/// (D218, `said`). One that has not said is passed over until it has: it is
+/// neither waited for here nor called missing. And a folder that has been
+/// asked and is there has been let into the asset scope (`drives::check`), so
+/// what lands in it plays.
 fn claim_next(
     conn: &Connection,
     default_root: &Path,
     busy: &HashSet<i64>,
+    present: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<Claim, DbError> {
     let all: Vec<(i64, Option<String>, Option<i64>)> = {
         let mut st = conn.prepare(
@@ -392,11 +415,12 @@ fn claim_next(
         .into_iter()
         .filter(|(_, _, not_before)| not_before.is_none_or(|t| t <= now))
         .map(|(id, root, _)| (id, root))
+        .filter(|(_, root)| present(root.as_deref().map_or(default_root, Path::new)).is_some())
         .collect();
     if queued.is_empty() {
         return Ok(Claim::Waiting);
     }
-    let (ready, waiting) = first_ready(&queued, default_root, |p| p.is_dir());
+    let (ready, waiting) = first_ready(&queued, default_root, |p| present(p) == Some(true));
     for (id, dir) in &waiting {
         conn.execute(
             "UPDATE jobs SET error = ?2 WHERE id = ?1 AND status = 'queued' AND IFNULL(error, '') != ?2",
@@ -437,9 +461,14 @@ fn claim_next(
 /// next, so no job starts a run behind a claim's back; and a claim that
 /// finds a kill owed, or a run not back, is brought round again by that
 /// kill's notify, or that run's.
-fn claim(conn: &Connection, default_root: &Path, holds: &Holds) -> Result<Claim, DbError> {
+fn claim(
+    conn: &Connection,
+    default_root: &Path,
+    holds: &Holds,
+    present: &dyn Fn(&Path) -> Option<bool>,
+) -> Result<Claim, DbError> {
     match holds.busy() {
-        Some(busy) => claim_next(conn, default_root, &busy),
+        Some(busy) => claim_next(conn, default_root, &busy, present),
         None => Ok(Claim::Empty),
     }
 }
@@ -1410,12 +1439,52 @@ async fn run_one(app: AppHandle, job: Job) {
     let _ = app.emit("jobs-changed", ());
 }
 
+/// Ask the folders the queue is for whether they are there, with the database
+/// let go and off the async threads: a folder on a server that has gone can
+/// take longer to answer than the runner waits (D218). By path, and only the
+/// ones that answered.
+async fn ask_the_folders(
+    app: &AppHandle,
+    asking: &Arc<Asking<()>>,
+    default_root: &Path,
+) -> HashMap<String, bool> {
+    let folders = {
+        let db = app.state::<Db>();
+        let conn = db.0.lock().unwrap();
+        folders_queued(&conn, default_root).unwrap_or_default()
+    };
+    if folders.is_empty() {
+        return HashMap::new();
+    }
+    let (app, asking) = (app.clone(), asking.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        drives::check_all(&app, &asking, folders, |_, _| ())
+            .into_iter()
+            .map(|(k, there, ())| (k.path, there))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// What a folder says to a download that wants to start in it: what it
+/// answered in the round just asked, or that it is out, when that is the last
+/// that was heard of it. One that was there and is slow to say so again may
+/// be going, and has not said; nor has one still to answer for the first time
+/// since the launch.
+fn said(round: &HashMap<String, bool>, presence: &Presence, dir: &Path) -> Option<bool> {
+    let dir = dir.to_string_lossy();
+    let answered = round.get(&*dir).copied();
+    answered.or_else(|| presence.out(&dir).then_some(false))
+}
+
 /// The runner loop. One task, spawning up to `concurrency` jobs at a time.
 pub fn spawn_runner(app: AppHandle) {
     let handle = app.state::<RunnerHandle>();
     let notify = handle.notify.clone();
     let active = handle.active.clone();
     let in_flight = handle.in_flight.clone();
+    let asking = Arc::new(Asking::default());
 
     tauri::async_runtime::spawn(async move {
         loop {
@@ -1431,11 +1500,19 @@ pub fn spawn_runner(app: AppHandle) {
             }
 
             let default_root = pipeline::default_root(&app).ok();
+            let there = match &default_root {
+                Some(d) => ask_the_folders(&app, &asking, d).await,
+                None => HashMap::new(),
+            };
             let claimed = {
                 let db = app.state::<Db>();
                 let conn = db.0.lock().unwrap();
                 match &default_root {
-                    Some(d) => claim(&conn, d, &in_flight).unwrap_or(Claim::Empty),
+                    Some(d) => {
+                        let presence = app.state::<Presence>();
+                        let present = |dir: &Path| said(&there, &presence, dir);
+                        claim(&conn, d, &in_flight, &present).unwrap_or(Claim::Empty)
+                    }
                     None => Claim::Empty,
                 }
             };
@@ -1494,6 +1571,19 @@ mod tests {
             params![id, want_video as i64, !want_video as i64, status, video_id],
         )
         .unwrap();
+    }
+
+    /// A claim with every folder asked, as the runner asks them just before.
+    fn claim_next(
+        conn: &Connection,
+        default_root: &Path,
+        busy: &HashSet<i64>,
+    ) -> Result<Claim, DbError> {
+        super::claim_next(conn, default_root, busy, &|p| Some(p.is_dir()))
+    }
+
+    fn claim(conn: &Connection, default_root: &Path, holds: &Holds) -> Result<Claim, DbError> {
+        super::claim(conn, default_root, holds, &|p| Some(p.is_dir()))
     }
 
     /// No run in flight, which is what a claim sees in every test but the
@@ -2965,5 +3055,120 @@ mod tests {
             (run.done, run.written, run.expected, run.unknown),
             (1, 7_000, 7_000, 0)
         );
+    }
+
+    /// D218: a download goes only into a folder that has said it is there,
+    /// which is also when the folder is let in to play from. One that has not
+    /// said is passed over: the claim does not wait for it, and its row is
+    /// not told that the folder is missing.
+    #[test]
+    fn a_folder_that_has_not_answered_is_passed_over_and_not_called_missing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        let default = Path::new("/app/library");
+        for (id, dir) in [(1, Some("/server/music")), (2, None), (3, Some("/stick"))] {
+            job(&conn, id, "queued", false, None);
+            conn.execute(
+                "UPDATE jobs SET download_root = ?2, created_at = ?1 WHERE id = ?1",
+                params![id, dir],
+            )
+            .unwrap();
+        }
+        let said = |id: i64| -> Option<String> {
+            conn.query_row("SELECT error FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        let server = |p: &Path| (p != Path::new("/server/music")).then_some(p == default);
+        match super::claim_next(&conn, default, &idle(), &server).unwrap() {
+            Claim::Job(j) => assert_eq!(j.id, 2),
+            _ => panic!("the app's own folder answered, and nothing was claimed"),
+        }
+        assert_eq!(said(1), None);
+
+        // Only the stick has answered, and it is out.
+        assert!(matches!(
+            super::claim_next(&conn, default, &idle(), &server).unwrap(),
+            Claim::Waiting
+        ));
+        assert_eq!(said(1), None);
+        assert!(said(3).unwrap().contains("stick"));
+
+        // Nobody has answered: every one waits, and none is claimed.
+        assert!(matches!(
+            super::claim_next(&conn, default, &idle(), &|_| None).unwrap(),
+            Claim::Waiting
+        ));
+    }
+
+    /// D218: the download folder's drive is asleep when the app starts. Its
+    /// download waits, and its row says nothing until the folder has: that it
+    /// is not there, or, by starting, that it is.
+    #[test]
+    fn a_folder_that_is_waking_at_launch_is_not_called_missing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        job(&conn, 1, "queued", false, None);
+        conn.execute("UPDATE jobs SET download_root = '/asleep'", [])
+            .unwrap();
+        let presence = Presence::default();
+        let claim = |round: &[(&str, bool)]| {
+            let round = round.iter().map(|(p, t)| (p.to_string(), *t)).collect();
+            let present = |dir: &Path| said(&round, &presence, dir);
+            super::claim_next(&conn, Path::new("/app/library"), &idle(), &present).unwrap()
+        };
+        let words = || -> Option<String> {
+            conn.query_row("SELECT error FROM jobs", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        presence.expect("/asleep");
+        assert!(matches!(claim(&[]), Claim::Waiting));
+        assert_eq!(words(), None);
+
+        // It has said that it is not there, and is being asked again.
+        presence.note("/asleep", false);
+        assert!(matches!(claim(&[]), Claim::Waiting));
+        assert!(words().unwrap().contains("asleep"));
+
+        // It was there, and does not say so again: it may be going.
+        presence.note("/asleep", true);
+        assert!(matches!(claim(&[]), Claim::Waiting));
+        assert!(matches!(claim(&[("/asleep", true)]), Claim::Job(_)));
+    }
+
+    /// What the runner asks about before a claim: the folder of every
+    /// download that may be tried now, once each, the app's own for a job
+    /// with none, and with the drive a root remembers.
+    #[test]
+    fn the_folders_a_claim_needs_are_asked_about_once_each() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        conn.execute(
+            "INSERT INTO library_roots (id, label, path, volume) VALUES (5, 'hp', '/stick', '1A2B')",
+            [],
+        )
+        .unwrap();
+        let rows = [
+            (1, Some("/stick"), "queued", 0),
+            (2, Some("/stick"), "queued", 0),
+            (3, None, "queued", 0),
+            (4, Some("/later"), "queued", db::now() + 60),
+            (5, Some("/paused"), "paused", 0),
+        ];
+        for (id, dir, status, not_before) in rows {
+            job(&conn, id, status, false, None);
+            conn.execute(
+                "UPDATE jobs SET download_root = ?2, not_before = ?3 WHERE id = ?1",
+                params![id, dir, not_before],
+            )
+            .unwrap();
+        }
+        let mut folders = folders_queued(&conn, Path::new("/app/library")).unwrap();
+        folders.sort_by(|a, b| a.path.cmp(&b.path));
+        let folders: Vec<(&str, Option<&str>)> = folders
+            .iter()
+            .map(|k| (k.path.as_str(), k.volume.as_deref()))
+            .collect();
+        assert_eq!(folders, [("/app/library", None), ("/stick", Some("1A2B"))]);
     }
 }

@@ -11,7 +11,20 @@ use rusqlite::{Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// The one connection, behind one lock, and the thread that serves every
+/// window takes it too. So nothing waits on a disk with it held (D218): read
+/// the paths, let it go, ask, and take it again to write.
 pub struct Db(pub Mutex<Connection>);
+
+/// Give a test's bare connection to something that takes the database whole.
+#[cfg(test)]
+pub fn lend<T>(conn: &mut Connection, f: impl FnOnce(&Db) -> T) -> T {
+    let spare = Connection::open_in_memory().unwrap();
+    let db = Db(Mutex::new(std::mem::replace(conn, spare)));
+    let out = f(&db);
+    *conn = db.0.into_inner().unwrap();
+    out
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {

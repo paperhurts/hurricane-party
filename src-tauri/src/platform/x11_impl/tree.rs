@@ -54,6 +54,11 @@ impl Watcher {
     fn add(&mut self, rel: &Path, report: bool) {
         let mut todo = vec![rel.to_path_buf()];
         while let Some(rel) = todo.pop() {
+            // Nothing in a bin is the library's (D218), and each folder in
+            // one is a watch out of a number that runs out.
+            if crate::localimport::in_bin(&rel) {
+                continue;
+            }
             let full = self.root.join(&rel);
             let Ok(c) = CString::new(full.as_os_str().as_bytes()) else {
                 continue;

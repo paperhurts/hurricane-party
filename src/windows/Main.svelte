@@ -477,9 +477,12 @@
 
   function removeMissing() {
     if (!track) return;
-    invoke("remove_from_library", { id: track.id })
-      .then(unload)
-      .catch((e) => (error = String(e)));
+    const id = track.id;
+    // The drive is asked first, and another track may be on by the time it
+    // has answered (D218): that one is not let go of.
+    invoke("remove_from_library", { id })
+      .then(() => track?.id === id && unload())
+      .catch((e) => track?.id === id && (error = String(e)));
   }
 
   $effect(() => {

@@ -84,6 +84,19 @@
   let picturePlace = $state<PicturePlace | null>(null);
   let making = $state(false);
   let painting = $state(false);
+  // One import at a time, a skin's or a companion's: the window goes on
+  // answering while a slow drive is read (D218), and the same skin picked
+  // again meanwhile would be unpacked into the first one's folder.
+  let importing = $state(false);
+  async function oneImport(run: () => Promise<void>) {
+    if (importing) return;
+    importing = true;
+    try {
+      await run();
+    } finally {
+      importing = false;
+    }
+  }
 
   /** Wear a theme (#147): every window hears it. A theme that ships with a
    * skin puts it on, and leaving it takes it off (D132), so the picker
@@ -719,6 +732,7 @@
       listen<boolean>("chrome:glow", (e) => (glow = e.payload), target),
       listen<RadarStatus>("radar:updated", (e) => heard(e.payload), target),
       listen("jobs-changed", refreshDownloadDir, target),
+      listen("library-changed", refreshDownloadDir, target),
     ];
     const onFocus = () => refreshCompanions().catch(() => {});
     window.addEventListener("focus", onFocus);
@@ -770,7 +784,7 @@
           </label>
         {/if}
         <div class="acts">
-          <button class="link" onclick={importSkin} title="A .wsz, a zip of a skin, or a painted skin's manifest.json">Import skin…</button>
+          <button class="link" onclick={() => oneImport(importSkin)} disabled={importing} title="A .wsz, a zip of a skin, or a painted skin's manifest.json">Import skin…</button>
           <button class="link" onclick={makeSkin} disabled={making} title="Pick any picture and get a skin in its colours, with the picture behind the windows">
             {making ? "Making…" : "Make a skin from a picture…"}
           </button>
@@ -854,7 +868,7 @@
           <button class="link" onclick={paintCompanion} disabled={paintingCompanion} title="A folder with a blank companion sheet to paint, 64 px a frame, and a guide to every row">
             {paintingCompanion ? "Writing…" : "Paint a companion…"}
           </button>
-          <button class="link" onclick={importCompanion} title="A companion of your own: its companion.json or a zip, a folder of frames named idle-0.png, walk-0.png…, or an Aseprite sprite-sheet export with a tag per state">Import companion…</button>
+          <button class="link" onclick={() => oneImport(importCompanion)} disabled={importing} title="A companion of your own: its companion.json or a zip, a folder of frames named idle-0.png, walk-0.png…, or an Aseprite sprite-sheet export with a tag per state">Import companion…</button>
         </div>
       </section>
 

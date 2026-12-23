@@ -16,10 +16,17 @@
 //! no process spawn per file when scanning thousands.
 
 use crate::db::{self, Db, DbError};
-use lofty::file::{AudioFile, TaggedFileExt};
+use crate::drives::{self, Presence};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::prelude::ItemKey;
 use lofty::probe::Probe;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -164,6 +171,7 @@ fn is_ytdlp_work_file(p: &Path) -> bool {
 }
 
 /// What we could learn about a file without opening a subprocess.
+#[derive(Debug)]
 struct Tags {
     title: String,
     artist: Option<String>,
@@ -171,25 +179,82 @@ struct Tags {
     bitrate_kbps: Option<u32>,
 }
 
+impl Tags {
+    /// What there is to go by when a file says nothing of itself.
+    fn from_name(path: &Path) -> Tags {
+        Tags {
+            title: path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Unknown")
+                .to_string(),
+            artist: None,
+            duration_s: None,
+            bitrate_kbps: None,
+        }
+    }
+}
+
+/// A file that remembers whether the disk failed to give up a byte of it.
+/// The tag reader reports that and a file it can make nothing of the same
+/// way, and only the first is about the drive.
+struct Heard<'a, R> {
+    file: R,
+    failed: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for Heard<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let got = self.file.read(buf);
+        if let Err(e) = &got {
+            // Interrupted is asked again by whoever is reading.
+            if e.kind() != io::ErrorKind::Interrupted {
+                self.failed.set(true);
+            }
+        }
+        got
+    }
+}
+
+impl<R: Seek> Seek for Heard<'_, R> {
+    // A seek that fails is the tag reader following a broken file's own
+    // numbers somewhere there is nothing, not the disk.
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
 /// Read tags, falling back to the filename for the title.
 ///
 /// A missing tag is normal, not an error: plenty of real libraries are full of
 /// untagged rips. Falling back to the stem means the row is still usable, which
 /// matters more than being pure about metadata.
-fn read_tags(path: &Path) -> Tags {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Unknown")
-        .to_string();
+///
+/// A file that cannot be opened, or that the disk stops giving up part way,
+/// is an error: it has said nothing about its tags, and a row that already
+/// has them keeps them (D218).
+fn read_tags(path: &Path) -> io::Result<Tags> {
+    tags_of(File::open(path)?, path)
+}
 
-    let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) else {
-        return Tags {
-            title: stem,
-            artist: None,
-            duration_s: None,
-            bitrate_kbps: None,
-        };
+fn tags_of(file: impl Read + Seek, path: &Path) -> io::Result<Tags> {
+    let failed = Cell::new(false);
+    let file = Heard {
+        file,
+        failed: &failed,
+    };
+    let mut probe = Probe::new(BufReader::new(file));
+    // By its extension, as `Probe::open` has it.
+    if let Some(kind) = FileType::from_path(path) {
+        probe = probe.set_file_type(kind);
+    }
+    let tagged = probe.read();
+    if failed.get() {
+        return Err(io::Error::other("the disk would not read it"));
+    }
+    let named = Tags::from_name(path);
+    let Ok(tagged) = tagged else {
+        return Ok(named);
     };
 
     let props = tagged.properties();
@@ -202,30 +267,55 @@ fn read_tags(path: &Path) -> Tags {
             t.get_string(ItemKey::TrackTitle)
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(stem),
+                .unwrap_or(named.title),
             t.get_string(ItemKey::TrackArtist)
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| t.get_string(ItemKey::AlbumArtist).map(str::to_string)),
         ),
-        None => (stem, None),
+        None => (named.title, None),
     };
 
-    Tags {
+    Ok(Tags {
         title,
         artist,
         duration_s,
         bitrate_kbps,
-    }
+    })
+}
+
+/// Whether a folder is where a system keeps what was thrown away: Windows'
+/// at the top of every drive, macOS's and freedesktop's on a stick that has
+/// been to one (`.Trash-1000`, by the person's user number). A drive goes
+/// between systems, so every one of them is known on every one.
+fn is_bin(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || name == ".Trash"
+        || name == ".Trashes"
+        || name
+            .strip_prefix(".Trash-")
+            .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a path below a root is a bin, or in one (D218). What a person
+/// threw away is not in their library: a root at the top of a drive took it
+/// all in, under the names the bin gives files (`$RABC123.mp3`).
+pub fn in_bin(rel: &Path) -> bool {
+    rel.components().any(|c| is_bin(c.as_os_str()))
 }
 
 /// Every file under `dir` the library claims, in walk order: what a scan of a
 /// root walks, and what the watcher walks when a folder inside one changes
-/// (#111).
+/// (#111). A bin below it is not walked into; `dir` itself is taken as asked
+/// for, whatever it is called.
 pub fn media_files(dir: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
     walkdir::WalkDir::new(dir)
         .follow_links(false) // a symlink loop would walk forever
         .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_bin(e.file_name()))
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file() && kind_of(e.path()).is_some())
 }
@@ -241,21 +331,31 @@ pub fn claims(path: &Path) -> bool {
 pub struct Found {
     relpath: String,
     kind: &'static str,
-    tags: Tags,
+    /// `None` when the file would not be read, which says nothing about it.
+    tags: Option<Tags>,
     container: Option<String>,
     filesize: Option<i64>,
 }
 
 impl Found {
     /// Read a file under `root`: `None` for a file the library does not
-    /// claim, or one that is not under `root`.
+    /// claim, one that is not under `root`, or one that has gone since it was
+    /// found.
     pub fn read(root: &Path, path: &Path, filesize: Option<i64>) -> Option<Found> {
         let kind = kind_of(path)?;
         let relpath = path.strip_prefix(root).ok()?.to_string_lossy().to_string();
+        let tags = match read_tags(path) {
+            Ok(tags) => Some(tags),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("couldn't read {}: {e}", path.display());
+                None
+            }
+        };
         Some(Found {
             relpath,
             kind,
-            tags: read_tags(path),
+            tags,
             container: path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -265,13 +365,102 @@ impl Found {
     }
 }
 
+/// How a scan and a look read a file: `Found::read`, or what a test puts in
+/// its place to see to things while one is being read.
+pub type Reads<'a> = dyn Fn(&Path, &Path, Option<i64>) -> Option<Found> + 'a;
+
+/// How many files are read, or written, before the other is done. The
+/// database is held for one batch of writes at a time (D218).
+pub const BATCH: usize = 200;
+
+/// What the library has at a path: a row, a removal the person asked for
+/// (D213), or nothing. The removal is only looked for where there is no row,
+/// so whatever writes a row brings a track back without knowing it is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Had {
+    Row { id: i64, filesize: Option<i64> },
+    Removed { filesize: i64 },
+    Nothing,
+}
+
+/// What the library has at `(root_id, relpath)`.
+pub fn had(conn: &Connection, root_id: i64, relpath: &str) -> Result<Had, DbError> {
+    let row = conn
+        .prepare_cached("SELECT id, filesize FROM media WHERE root_id = ?1 AND relpath = ?2")?
+        .query_row(rusqlite::params![root_id, relpath], |r| {
+            Ok(Had::Row {
+                id: r.get(0)?,
+                filesize: r.get(1)?,
+            })
+        })
+        .optional()?;
+    Ok(match row {
+        Some(row) => row,
+        None => match crate::library::removed_size(conn, root_id, relpath)? {
+            Some(filesize) => Had::Removed { filesize },
+            None => Had::Nothing,
+        },
+    })
+}
+
+/// The root at `path`, by the id it has now. Asked again at every write: a
+/// root whose drive came back under another letter takes in the one added by
+/// hand at that letter (`drives::follow`), and a scan of it goes on into the
+/// root that is left. `None` when no root is there any more.
+pub fn root_at(conn: &Connection, path: &Path) -> Result<Option<i64>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM library_roots WHERE path = ?1",
+            [path.to_string_lossy()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// What became of a file that was read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Put {
+    Added(i64),
+    Updated(i64),
+    /// The row was left as it is.
+    Kept(i64),
+    /// There is no row, and none was made.
+    LeftOut,
+}
+
+/// Write what was read of a file, if the library still has for it what it
+/// had `before` the reading (D218).
+///
+/// A file is read with the database let go, and a person or a download may
+/// have got to it first. A track removed meanwhile stays out: the removal is
+/// the later word (D213). A row written meanwhile keeps what it says, as a
+/// download's title and artist, and the file is as good as found.
+///
+/// And a file that would not be read has nothing to say to a row that is
+/// already there. With no row it goes in by its name, as it always has.
+pub fn put(conn: &Connection, root_id: i64, f: &Found, before: &Had) -> Result<Put, DbError> {
+    let now = had(conn, root_id, &f.relpath)?;
+    Ok(match now {
+        Had::Row { id, .. } if now != *before || f.tags.is_none() => Put::Kept(id),
+        _ if now != *before => Put::LeftOut,
+        _ => match upsert(conn, root_id, f)? {
+            (id, true) => Put::Added(id),
+            (id, false) => Put::Updated(id),
+        },
+    })
+}
+
 /// Write a file's row, upserted on `(root_id, relpath)` (D28). Returns its id
 /// and whether it is new.
-pub fn upsert(
-    conn: &rusqlite::Connection,
-    root_id: i64,
-    f: &Found,
-) -> Result<(i64, bool), DbError> {
+fn upsert(conn: &Connection, root_id: i64, f: &Found) -> Result<(i64, bool), DbError> {
+    let named;
+    let tags = match &f.tags {
+        Some(tags) => tags,
+        None => {
+            named = Tags::from_name(Path::new(&f.relpath));
+            &named
+        }
+    };
     // Ask first, because the counts are reported to the user and an UPSERT
     // cannot tell them apart: SQLite reports one changed row whether the
     // conflict clause inserted or updated, so counting `execute`'s return
@@ -298,11 +487,11 @@ pub fn upsert(
             root_id,
             f.relpath,
             f.kind,
-            f.tags.title,
-            f.tags.artist,
-            f.tags.duration_s,
+            tags.title,
+            tags.artist,
+            tags.duration_s,
             f.container,
-            f.tags.bitrate_kbps,
+            tags.bitrate_kbps,
             f.filesize,
             db::now(),
         ],
@@ -321,34 +510,67 @@ pub fn upsert(
 /// Re-scanning an already-known root is safe and expected — it's how you pick
 /// up files added since. Rows are upserted on `(root_id, relpath)`.
 pub fn scan_root(app: &AppHandle, root: &Path, label: &str) -> Result<ScanReport, DbError> {
-    let root = root.canonicalize().map_err(|e| {
-        // A folder that is not there at all is most often a drive that is
-        // out (D143), and the OS's words for it ("the system cannot find the
-        // path specified") send a person looking for the wrong thing.
-        DbError::Io(if root.exists() {
-            format!("can't read {}: {e}", root.display())
-        } else {
-            format!(
-                "{} is not there. If it is on a drive, plug the drive in and it comes back.",
-                root.display()
-            )
-        })
-    })?;
+    // A folder that is not there at all is most often a drive that is out
+    // (D143), and the OS's words for it ("the system cannot find the path
+    // specified") send a person looking for the wrong thing. Asked first and
+    // as the root it was given as, so a root the library still shows as there
+    // is shown as it is when this fails, and a server that has gone is waited
+    // for once. The drive is not brought into the question: the person has
+    // just pointed at it.
+    let there = |path: &str| {
+        if drives::check(app, path, None) {
+            return Ok(());
+        }
+        Err(DbError::Io(format!(
+            "{path} is not there. If it is on a drive, plug the drive in and it comes back."
+        )))
+    };
+    let given = db::plain_path(&root.to_string_lossy());
+    there(&given)?;
+    let root = root
+        .canonicalize()
+        .map_err(|e| DbError::Io(format!("can't read {given}: {e}")))?;
     // Plain, not verbatim (`\\?\C:\...`): the download pipeline registers the
     // same folder plain, and a root is one row per string (#78).
-    let root = PathBuf::from(db::plain_path(&root.to_string_lossy()));
-
-    let root_id = {
-        let state = app.state::<Db>();
-        let conn = state.0.lock().unwrap();
-        db::ensure_root(&conn, label, &root.to_string_lossy())?
-    };
+    let path = db::plain_path(&root.to_string_lossy());
+    let root = PathBuf::from(&path);
 
     // The asset protocol scope is declared statically in tauri.conf.json and
     // only covers app data. A folder the user just picked is outside it, so the
     // webview could not load the file for playback without this.
-    allow_root(app, &root);
+    there(&path)?;
 
+    let db = app.state::<Db>();
+    {
+        let conn = db.0.lock().unwrap();
+        db::ensure_root(&conn, label, &path)?;
+    }
+
+    let report = scan(&db, &root, &Found::read);
+    // Said however it ended: a scan that stopped part way has kept what it
+    // found up to there.
+    let _ = app.emit("library-changed", ());
+    report
+}
+
+/// Walk a root and bring the library up to date with it.
+///
+/// The database is held to read what the library has under the root, once, and
+/// then for each batch of writes; never while the folder is walked or a file
+/// is read (D218). It used to be held from the first file to the last, and a
+/// big folder on a slow drive stopped every window for as long as it took.
+///
+/// What the library had is read before the walk and not batch by batch, so a
+/// track removed at any time during the scan stays out. One removed before it
+/// comes back, which is what a click on a root is for (D83, D95), and so does
+/// one removed under another root this one is folded into on the way.
+fn scan(db: &Db, root: &Path, read: &Reads) -> Result<ScanReport, DbError> {
+    let gone = || DbError::Io(format!("{} is not in the library any more", root.display()));
+    let (root_id, mut before) = {
+        let conn = db.0.lock().unwrap();
+        let root_id = root_at(&conn, root)?.ok_or_else(gone)?;
+        (root_id, had_under(&conn, root_id)?)
+    };
     let mut report = ScanReport {
         root: root.to_string_lossy().to_string(),
         root_id,
@@ -360,65 +582,105 @@ pub fn scan_root(app: &AppHandle, root: &Path, label: &str) -> Result<ScanReport
         ids: Vec::new(),
     };
 
-    let state = app.state::<Db>();
-    let mut conn = state.0.lock().unwrap();
-    let tx = conn.transaction()?;
-
-    for entry in media_files(&root) {
-        report.found += 1;
-        let filesize = entry.metadata().map(|m| m.len() as i64).ok();
-        let Some(found) = Found::read(&root, entry.path(), filesize) else {
-            report.skipped += 1;
-            continue;
-        };
-        let (id, added) = upsert(&tx, root_id, &found)?;
-        if added {
-            report.added += 1;
-        } else {
-            report.updated += 1;
+    let mut files = media_files(root).peekable();
+    while files.peek().is_some() {
+        let mut batch = Vec::with_capacity(BATCH);
+        for entry in files.by_ref().take(BATCH) {
+            report.found += 1;
+            let filesize = entry.metadata().map(|m| m.len() as i64).ok();
+            match read(root, entry.path(), filesize) {
+                Some(found) => batch.push(found),
+                None => report.skipped += 1,
+            }
         }
-        report.ids.push(id);
+        let mut conn = db.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let root_id = root_at(&tx, root)?.ok_or_else(gone)?;
+        if root_id != report.root_id {
+            // The watcher folded this root into one whose drive had come
+            // back (D143). What was removed under that one was removed before
+            // this click. What has gone from this one since is in `before` as
+            // the row it was, and is left at that.
+            for (relpath, removed) in removed_under(&tx, root_id)? {
+                before.entry(relpath).or_insert(removed);
+            }
+            report.root_id = root_id;
+        }
+        for found in &batch {
+            let had = before.get(&found.relpath).unwrap_or(&Had::Nothing);
+            match put(&tx, report.root_id, found, had)? {
+                Put::Added(id) => {
+                    report.added += 1;
+                    report.ids.push(id);
+                }
+                // A row left as it is was known already, like one read again.
+                Put::Updated(id) | Put::Kept(id) => {
+                    report.updated += 1;
+                    report.ids.push(id);
+                }
+                Put::LeftOut => report.skipped += 1,
+            }
+        }
+        tx.commit()?;
     }
 
-    // Counted after the upserts, so a file the walk just found is never in
+    // Counted after the writes, so a file the walk just found is never in
     // the count and a row it did not find is. A root that is not there
     // reports nothing (D28): unplugged is not missing.
-    report.missing = crate::library::missing(&tx, root_id)?.len();
+    report.missing = crate::library::missing(db, report.root_id)?.len();
     // A click on a root is where a person is sent for what the watch did not
     // hear (D137), so a removal under this root whose file has gone is
     // forgotten here as well as at a look (D213).
-    crate::library::forget_gone(&tx, root_id)?;
-
-    tx.commit()?;
-    drop(conn);
-    let _ = app.emit("library-changed", ());
+    crate::library::forget_gone(db, report.root_id)?;
     Ok(report)
 }
 
-/// Extend the runtime asset scope to a library root so its files can play.
-pub fn allow_root(app: &AppHandle, root: &Path) {
-    let scope = app.asset_protocol_scope();
-    if let Err(e) = scope.allow_directory(root, true) {
-        eprintln!("couldn't grant asset access to {}: {e}", root.display());
-    }
+/// The removals on record under a root (D213), by relpath.
+fn removed_under(conn: &Connection, root_id: i64) -> Result<HashMap<String, Had>, DbError> {
+    let mut st = conn.prepare("SELECT relpath, filesize FROM removed WHERE root_id = ?1")?;
+    let removed = st.query_map([root_id], |r| {
+        Ok((
+            r.get(0)?,
+            Had::Removed {
+                filesize: r.get(1)?,
+            },
+        ))
+    })?;
+    Ok(removed.filter_map(|r| r.ok()).collect())
 }
 
-/// On launch, re-grant every known root. Scope is runtime state and does not
-/// survive a restart the way the `library_roots` rows do.
-pub fn allow_known_roots(app: &AppHandle) {
-    let paths: Vec<String> = {
-        let state = app.state::<Db>();
-        let Ok(conn) = state.0.lock() else { return };
-        let Ok(mut st) = conn.prepare("SELECT path FROM library_roots") else {
-            return;
-        };
-        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
-            return;
-        };
-        rows.filter_map(|r| r.ok()).collect()
-    };
-    for p in paths {
-        allow_root(app, Path::new(&p));
+/// What the library has under a root, by relpath. A path that is not in it
+/// has nothing.
+fn had_under(conn: &Connection, root_id: i64) -> Result<HashMap<String, Had>, DbError> {
+    // The rows last: a row outranks a removal at its path (`had`).
+    let mut out = removed_under(conn, root_id)?;
+    let mut st = conn.prepare("SELECT relpath, id, filesize FROM media WHERE root_id = ?1")?;
+    let rows = st.query_map([root_id], |r| {
+        Ok((
+            r.get(0)?,
+            Had::Row {
+                id: r.get(1)?,
+                filesize: r.get(2)?,
+            },
+        ))
+    })?;
+    out.extend(rows.filter_map(|r| r.ok()));
+    Ok(out)
+}
+
+/// Extend the runtime asset scope to a library root so its files can play.
+///
+/// For `drives::check`, which has just found the root there: granting one
+/// that is not would hold up every file the scope is asked about meanwhile,
+/// and would not work. A root the scope already allows is left at that, since
+/// this runs whenever a root answers.
+pub fn allow_root(app: &AppHandle, root: &Path) {
+    let scope = app.asset_protocol_scope();
+    if scope.is_allowed(root) {
+        return;
+    }
+    if let Err(e) = scope.allow_directory(root, true) {
+        eprintln!("couldn't grant asset access to {}: {e}", root.display());
     }
 }
 
@@ -436,7 +698,9 @@ pub struct Root {
     pub present: bool,
 }
 
-pub fn list_roots(conn: &rusqlite::Connection) -> Result<Vec<Root>, DbError> {
+/// Every root, for the library window. Whether each is there is what it last
+/// answered (D218): this is asked on the thread that draws the windows.
+pub fn list_roots(conn: &Connection, presence: &Presence) -> Result<Vec<Root>, DbError> {
     let mut st = conn.prepare(
         "SELECT r.id, r.label, r.path,
                 (SELECT COUNT(*) FROM media m WHERE m.root_id = r.id) AS count,
@@ -449,7 +713,7 @@ pub fn list_roots(conn: &rusqlite::Connection) -> Result<Vec<Root>, DbError> {
         Ok(Root {
             id: r.get("id")?,
             label: r.get("label")?,
-            present: PathBuf::from(&path).is_dir(),
+            present: presence.there(&path),
             path,
             count: r.get("count")?,
             bytes: r.get("bytes")?,
@@ -645,9 +909,393 @@ mod tests {
         let f = tmp.join("Some Old Rip.mp3");
         std::fs::write(&f, b"not really an mp3").unwrap();
 
-        let t = read_tags(&f);
+        let t = read_tags(&f).unwrap();
         assert_eq!(t.title, "Some Old Rip");
         assert!(t.artist.is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A file the disk stops giving up part way. The stand-in answers as a
+    /// drive pulled mid-read does: some bytes, and then an error.
+    struct Pulled(io::Cursor<Vec<u8>>);
+    impl Read for Pulled {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 if !buf.is_empty() => Err(io::Error::other("the device is not ready")),
+                n => Ok(n),
+            }
+        }
+    }
+    impl Seek for Pulled {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    /// D218: "could not be read" is not "has no tags". A file that would not
+    /// open, or that the disk stopped giving up, is an error; one read to its
+    /// end that says nothing is named after itself, as it always was.
+    #[test]
+    fn a_file_that_would_not_be_read_is_told_from_one_without_tags() {
+        let named = Path::new("Some Old Rip.mp3");
+        let bytes = b"not really an mp3".to_vec();
+        let pulled = tags_of(Pulled(io::Cursor::new(bytes.clone())), named);
+        assert!(pulled.is_err(), "{pulled:?}");
+        let whole = tags_of(io::Cursor::new(bytes), named).unwrap();
+        assert_eq!(whole.title, "Some Old Rip");
+
+        // A folder where the file was is a file that will not be read, on
+        // either system: one refuses to open it and the other to read it.
+        let dir = scratch("unreadable");
+        std::fs::create_dir(dir.join("Beach.mp3")).unwrap();
+        let found = Found::read(&dir, &dir.join("Beach.mp3"), Some(9)).unwrap();
+        assert!(found.tags.is_none());
+        // And one that has gone since it was found is not a row at all.
+        assert!(Found::read(&dir, &dir.join("Left.mp3"), None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hp-import-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A library with one root, at `dir`, holding these files.
+    fn library(dir: &Path, files: &[&str]) -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::schema_for_tests()).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        db::ensure_root(&conn, "Music", &dir.to_string_lossy()).unwrap();
+        for f in files {
+            let at = dir.join(f);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, b"x").unwrap();
+        }
+        Db(std::sync::Mutex::new(conn))
+    }
+
+    /// Every row, by its path: root, relpath, title, artist.
+    fn rows(db: &Db) -> Vec<(i64, String, String, Option<String>)> {
+        let conn = db.0.lock().unwrap();
+        let mut st = conn
+            .prepare("SELECT root_id, relpath, title, uploader FROM media ORDER BY relpath")
+            .unwrap();
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn titles(db: &Db) -> Vec<String> {
+        rows(db).into_iter().map(|r| r.2).collect()
+    }
+
+    /// D218, the fault: the database was held from the first file of a scan
+    /// to the last, and every window waits for whoever holds it. It is free
+    /// at every file, on both sides of a batch, and every file is a row.
+    #[test]
+    fn a_scan_lets_the_database_go_while_it_reads() {
+        let dir = scratch("scan-lock");
+        let names: Vec<String> = (0..BATCH + 3).map(|n| format!("{n:04}.mp3")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let db = library(&dir, &names);
+        let read = Cell::new(0);
+        let report = scan(&db, &dir, &|root, path, size| {
+            assert!(db.0.try_lock().is_ok(), "held at file {}", read.get());
+            read.set(read.get() + 1);
+            Found::read(root, path, size)
+        })
+        .unwrap();
+        assert_eq!(read.get(), names.len());
+        assert_eq!((report.found, report.added), (names.len(), names.len()));
+        assert_eq!(report.ids.len(), names.len());
+        assert_eq!(rows(&db).len(), names.len());
+
+        // Again, and they are known.
+        let report = scan(&db, &dir, &Found::read).unwrap();
+        assert_eq!((report.added, report.updated), (0, names.len()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218: what a person or a download does while a scan reads is the later
+    /// word. A track removed then stays out, whether or not the scan had got
+    /// to it, and the scan does not bring it back as it brings back one that
+    /// was removed before the click (D83, D95, D213). A download that lands
+    /// then keeps the title and artist it was given.
+    #[test]
+    fn what_happens_during_a_scan_outranks_it() {
+        let dir = scratch("scan-races");
+        let db = library(
+            &dir,
+            &["before.mp3", "during.mp3", "landed.mp3", "plain.mp3"],
+        );
+        // `plain` is the only one that is no row yet.
+        for name in ["before", "during"] {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media (root_id, relpath, kind, title, filesize, added_at)
+                 VALUES (1, ?1, 'audio', ?2, 1, 0)",
+                [format!("{name}.mp3"), name.to_string()],
+            )
+            .unwrap();
+        }
+        let id_of = |title: &str| -> i64 {
+            let conn = db.0.lock().unwrap();
+            conn.query_row("SELECT id FROM media WHERE title = ?1", [title], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        crate::library::remove(&db, id_of("before")).unwrap();
+        let during = id_of("during");
+
+        let first = Cell::new(true);
+        let report = scan(&db, &dir, &|root, path, size| {
+            if first.replace(false) {
+                crate::library::remove(&db, during).unwrap();
+                let conn = db.0.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO media (root_id, relpath, kind, title, uploader, filesize, added_at)
+                     VALUES (1, 'landed.mp3', 'audio', 'Named by the pipeline', 'Its artist', 1, 0)",
+                    [],
+                )
+                .unwrap();
+            }
+            Found::read(root, path, size)
+        })
+        .unwrap();
+        assert_eq!(titles(&db), ["before", "Named by the pipeline", "plain"]);
+        assert_eq!(rows(&db)[1].3.as_deref(), Some("Its artist"));
+        // The landed track counts as known, and is there for ADD to put in a
+        // list; the one taken out is neither.
+        assert_eq!((report.added, report.updated, report.skipped), (2, 1, 1));
+        assert_eq!(report.ids.len(), 3);
+        // The removal is on record still: the watch leaves the file alone.
+        let conn = db.0.lock().unwrap();
+        assert_eq!(
+            had(&conn, 1, "during.mp3").unwrap(),
+            Had::Removed { filesize: 1 }
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218, D143: a stick back under a new letter, and its folder added by
+    /// hand before the watcher looked. The scan is under way when the watcher
+    /// folds the new root into the one that was lost. It goes on into the
+    /// root that is left, which keeps the words its rows had.
+    #[test]
+    fn a_scan_goes_on_into_the_root_its_own_was_folded_into() {
+        let dir = scratch("scan-folded");
+        let db = library(&dir, &["Beach.mp3", "Swamp.mp3"]);
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO library_roots (id, label, path) VALUES (7, 'hp', 'Q:/not/there');
+                 INSERT INTO media (root_id, relpath, kind, title, uploader, filesize, added_at)
+                 VALUES (7, 'Beach.mp3', 'audio', 'Beach', 'Its artist', 1, 0);",
+            )
+            .unwrap();
+        }
+        let report = scan(&db, &dir, &|root, path, size| {
+            let mut conn = db.0.lock().unwrap();
+            let lost = drives::known(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|k| k.id == 7);
+            if let Some(lost) = lost.filter(|k| k.path.starts_with("Q:")) {
+                drives::follow(&mut conn, &lost, &dir.to_string_lossy()).unwrap();
+            }
+            drop(conn);
+            Found::read(root, path, size)
+        })
+        .unwrap();
+        assert_eq!(report.root_id, 7);
+        assert_eq!((report.added, report.updated), (1, 1));
+        let artist = Some("Its artist".to_string());
+        assert_eq!(
+            rows(&db),
+            [
+                (7, "Beach.mp3".to_string(), "Beach".to_string(), artist),
+                (7, "Swamp.mp3".to_string(), "Swamp".to_string(), None),
+            ]
+        );
+
+        // A root that is nowhere any more ends the scan, with a reason.
+        let gone = scan(&db, Path::new("Q:/not/there"), &Found::read).unwrap_err();
+        assert!(gone.to_string().contains("not in the library"), "{gone}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218, D213: the same, with a track the person had removed while the
+    /// stick was under its old letter. Adding the folder by hand is what
+    /// brings it back, and it does so whether the fold comes before the
+    /// file's turn or after it. One removed under the new root while the scan
+    /// runs stays out all the same.
+    #[test]
+    fn a_removal_under_the_root_that_is_left_is_from_before_the_click() {
+        let dir = scratch("scan-folded-removal");
+        let db = library(&dir, &["back.mp3", "during.mp3"]);
+        let during = {
+            let conn = db.0.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO library_roots (id, label, path) VALUES (7, 'hp', 'Q:/not/there');
+                 INSERT INTO removed (root_id, relpath, filesize) VALUES (7, 'back.mp3', 1);
+                 INSERT INTO media (root_id, relpath, kind, title, filesize, added_at)
+                 VALUES (1, 'during.mp3', 'audio', 'during', 1, 0);",
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let first = Cell::new(true);
+        let report = scan(&db, &dir, &|root, path, size| {
+            if first.replace(false) {
+                crate::library::remove(&db, during).unwrap();
+                let mut conn = db.0.lock().unwrap();
+                let lost = drives::known(&conn).unwrap().pop().unwrap();
+                drives::follow(&mut conn, &lost, &dir.to_string_lossy()).unwrap();
+            }
+            Found::read(root, path, size)
+        })
+        .unwrap();
+        assert_eq!(report.root_id, 7);
+        assert_eq!(titles(&db), ["back"]);
+        assert_eq!((report.added, report.skipped), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D213, D218: a track removed once and brought back has a row, and the
+    /// old removal is on record under it. A rescan goes by the row: gone by
+    /// the removal, the row looked like one written during the scan, and no
+    /// click on the root ever read its tags again.
+    #[test]
+    fn a_track_that_was_brought_back_is_read_again_by_a_rescan() {
+        let dir = scratch("scan-row-outranks");
+        let db = library(&dir, &["Song.mp3"]);
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO removed (root_id, relpath, filesize) VALUES (1, 'Song.mp3', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        for tagged in ["Song", "Song, tagged"] {
+            scan(&db, &dir, &|root, path, size| {
+                let mut found = Found::read(root, path, size)?;
+                found.tags.as_mut()?.title = tagged.to_string();
+                Some(found)
+            })
+            .unwrap();
+            assert_eq!(titles(&db), [tagged]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218: a rescan of a file that will not open, held by another program
+    /// or on a drive that is going, wrote its file name over the title a
+    /// download or a tag had given it, and took the artist and the length
+    /// with it. The row is left as it was, its size too, so the watch still
+    /// sees a file that has changed. A file with no row goes in by its name.
+    #[test]
+    fn a_file_that_will_not_be_read_leaves_its_row_alone() {
+        let dir = scratch("unread-row");
+        let db = library(&dir, &["known.mp3", "new.mp3"]);
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media (root_id, relpath, kind, title, uploader, duration_s, filesize, added_at)
+                 VALUES (1, 'known.mp3', 'audio', 'At Port', 'Ian Stocker', 61.5, 8, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let report = scan(&db, &dir, &|root, path, size| {
+            Found::read(root, path, size).map(|found| Found {
+                tags: None,
+                ..found
+            })
+        })
+        .unwrap();
+        assert_eq!((report.added, report.updated), (1, 1));
+        assert_eq!(report.ids.len(), 2);
+        assert_eq!(titles(&db), ["At Port", "new"]);
+        let kept: (String, f64, i64) =
+            db.0.lock()
+                .unwrap()
+                .query_row(
+                    "SELECT uploader, duration_s, filesize FROM media WHERE title = 'At Port'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(kept, ("Ian Stocker".to_string(), 61.5, 8));
+
+        // Read this time, the file is what it says.
+        scan(&db, &dir, &Found::read).unwrap();
+        assert_eq!(titles(&db), ["known", "new"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218: a root at the top of a drive has the drive's bin under it, by
+    /// whichever name the system that filled it gave it. A folder that only
+    /// looks like one is a person's own, and so is one they pointed at.
+    #[test]
+    fn what_was_thrown_away_is_not_walked_into() {
+        let dir = scratch("bins");
+        let kept = [
+            "Album/Beach.mp3",
+            "Recycle Bin/Swamp.mp3",
+            ".Trash-talk/Port.mp3",
+        ];
+        let thrown = [
+            "$RECYCLE.BIN/S-1-5-21/$R1ABCD.mp3",
+            "$Recycle.Bin/S-1-5-22/$R2ABCD.mp3",
+            ".Trash/1000/files/a.mp3",
+            ".Trash-1000/files/b.mp3",
+            ".Trashes/501/c.mp3",
+            "Album/.Trash-1000/files/d.mp3",
+        ];
+        let db = library(&dir, &[&kept[..], &thrown[..]].concat());
+        let report = scan(&db, &dir, &Found::read).unwrap();
+        assert_eq!(report.found, kept.len());
+        assert_eq!(titles(&db), ["Port", "Beach", "Swamp"]);
+
+        for t in thrown {
+            assert!(in_bin(Path::new(t)), "{t}");
+        }
+        for k in kept.iter().chain(&["", "Song.mp3", ".Trash-/x.mp3"]) {
+            assert!(!in_bin(Path::new(k)), "{k}");
+        }
+        let asked_for = media_files(&dir.join(".Trash-1000")).count();
+        assert_eq!(asked_for, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218: the lists the windows draw say what each root last answered, and
+    /// do not ask. The root here is a folder that is there and has not
+    /// answered yet, as at launch, and then one that has gone and has not
+    /// been asked since.
+    #[test]
+    fn the_roots_are_listed_by_what_they_last_answered() {
+        let dir = scratch("listed");
+        let db = library(&dir, &[]);
+        let conn = db.0.lock().unwrap();
+        let path = dir.to_string_lossy();
+        let presence = Presence::default();
+        let present = || {
+            let (roots, asked) =
+                drives::during::asks(|_| {}, || list_roots(&conn, &presence).unwrap());
+            assert_eq!(asked, 0);
+            roots[0].present
+        };
+        assert!(present());
+        presence.note(&path, false);
+        assert!(!present());
+        std::fs::remove_dir_all(&dir).unwrap();
+        presence.note(&path, true);
+        assert!(present());
     }
 }
