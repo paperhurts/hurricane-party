@@ -196,28 +196,38 @@ pub fn visuals_frame(beat: bool, peak: u8, rms: u8, bands: &[f32], wave: &[u8]) 
 }
 
 /// Re-derive demand from the subscriber list and tell Main if it changed.
-fn notify_demand(app: &AppHandle, hub: &Arc<Mutex<Inner>>) {
-    let (changed, d) = {
-        let mut g = hub.lock().unwrap();
-        let d = compute_demand(&g);
-        let changed = d != g.demand;
-        g.demand = d;
-        if changed && !d.active {
-            g.beat.reset();
-            if let Some(t) = &mut g.trace {
-                t.reset();
-            }
-        }
-        (changed, d)
-    };
-    if changed {
+fn notify_demand(app: &AppHandle, hub: &Mutex<Inner>) {
+    retell(hub, |d| {
         eprintln!(
             "hp-viz: capture {} at {} Hz",
             if d.active { "on" } else { "off" },
             d.rate_hz
         );
         let _ = app.emit_to("main", "viz:capture", d);
+    });
+}
+
+/// `notify_demand` without the app. `tell` runs with the hub still locked,
+/// so Main hears of the changes in the order they were made: told after, a
+/// rig that closed its stream and one that opened another could each find a
+/// change and tell of it the other way round, and Main would stop capturing
+/// under the one that is listening. It must not come back to the hub, or
+/// wait for the UI thread, which may be waiting here: an emit only posts to
+/// it (tauri would make it wait with its `tracing` feature, which is off).
+fn retell(hub: &Mutex<Inner>, tell: impl FnOnce(Demand)) {
+    let mut g = hub.lock().unwrap();
+    let d = compute_demand(&g);
+    if d == g.demand {
+        return;
     }
+    g.demand = d;
+    if !d.active {
+        g.beat.reset();
+        if let Some(t) = &mut g.trace {
+            t.reset();
+        }
+    }
+    tell(d);
 }
 
 /// What Main should be doing right now.
@@ -783,6 +793,31 @@ mod tests {
         );
         assert_eq!(demand_for([15, 30].into_iter(), true).rate_hz, 60);
         assert_eq!(demand_for([15].into_iter(), false).rate_hz, 15);
+    }
+
+    /// The order Main hears is the order things changed in, because nothing
+    /// can change while it is being told.
+    #[test]
+    fn main_is_told_before_anyone_else_can_change_what_is_wanted() {
+        let hub = VizHub::default().0;
+        let mut told = Vec::new();
+        let mut now = |on: bool| {
+            hub.lock().unwrap().visuals = on.then(|| Visuals {
+                channel: Channel::new(|_| Ok(())),
+                edges: None,
+                scratch: Vec::new(),
+            });
+            retell(&hub, |d| {
+                assert!(hub.try_lock().is_err(), "told once the hub was let go");
+                told.push(d.active);
+            });
+        };
+        now(true);
+        now(true);
+        now(false);
+        now(false);
+        now(true);
+        assert_eq!(told, [true, false, true], "each change once");
     }
 
     #[test]

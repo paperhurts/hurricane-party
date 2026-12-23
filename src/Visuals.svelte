@@ -12,7 +12,7 @@
   import { turns } from "./lib/wearing";
   import { Flow } from "./lib/flow";
   import { Fractal } from "./lib/fractal";
-  import type { Visual } from "./lib/gl";
+  import { Stage } from "./lib/stage";
   import { parseVisualsFrame, silentFrame, type VisualsFrame } from "./lib/visualsframe";
 
   const LABEL = "visuals";
@@ -42,9 +42,11 @@
   let bar = $state(true);
   /** Why a style could not start, by style: shown while it is picked. */
   let broken = $state<Partial<Record<StyleId, string>>>({});
+  /** The machine can take the graphics away, and may be slow to return them. */
+  let graphics = $state<"here" | "lost" | "gone">("here");
 
   let frame: VisualsFrame = silentFrame();
-  const visuals: Partial<Record<StyleId, Visual>> = {};
+  let stage: Stage<StyleId>;
   let calmSetting = false;
   let reduced = false;
 
@@ -58,7 +60,7 @@
   }
 
   function applyCalm() {
-    for (const v of Object.values(visuals)) v.calm = calmSetting || reduced;
+    stage.setCalm(calmSetting || reduced);
   }
 
   async function toggleFull(on?: boolean) {
@@ -99,25 +101,21 @@
       worn = skin;
       const theme: ThemeName = isWearable(t) ? t : "eyewall";
       applyTheme(theme);
-      const ramp = rampWorn(skin, theme);
-      for (const v of Object.values(visuals)) v.setRamp(ramp);
+      stage.setRamp(rampWorn(skin, theme));
     });
   }
 
   onMount(() => {
     // Every style shares the canvas's one context; one that cannot start
     // says why when it is picked, and the others still work.
-    const makers: Record<StyleId, (c: HTMLCanvasElement) => Visual> = {
-      flow: (c) => new Flow(c),
-      fractal: (c) => new Fractal(c),
-    };
-    for (const { id } of STYLES) {
-      try {
-        visuals[id] = makers[id](canvas);
-      } catch (e) {
-        broken[id] = e instanceof Error ? e.message : String(e);
-      }
-    }
+    stage = new Stage<StyleId>(
+      canvas,
+      {
+        flow: () => new Flow(canvas),
+        fractal: () => new Fractal(canvas),
+      },
+      (t) => ({ broken, graphics } = t),
+    );
     loadColours();
     invoke<boolean>("get_calm").then((c) => {
       calmSetting = c;
@@ -146,7 +144,7 @@
       const h = Math.max(1, Math.round(box ? box.blockSize : e.contentRect.height * devicePixelRatio));
       canvas.width = w;
       canvas.height = h;
-      for (const v of Object.values(visuals)) v.resize(w, h);
+      stage.resize(w, h);
     });
     try {
       sizer.observe(canvas, { box: "device-pixel-content-box" });
@@ -159,7 +157,7 @@
     const loop = (now: number) => {
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
-      visuals[style]?.render(frame, now / 1000, dt);
+      stage.render(style, frame, now / 1000, dt);
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
@@ -179,7 +177,7 @@
       sizer.disconnect();
       motion.removeEventListener("change", onMotion);
       subs.forEach((s) => s.then((un) => un()));
-      for (const v of Object.values(visuals)) v.dispose();
+      stage.dispose();
     };
   });
 </script>
@@ -187,8 +185,13 @@
 <svelte:window onkeydown={onKey} onmousemove={woke} />
 
 <main class:rest={!bar}>
-  <canvas bind:this={canvas} ondblclick={() => toggleFull()}></canvas>
-  {#if broken[style]}
+  <canvas bind:this={canvas} class:lost={graphics !== "here"} ondblclick={() => toggleFull()}></canvas>
+  {#if graphics === "gone"}
+    <p class="broken">
+      This machine's graphics stopped and have not come back. The visuals carry on here if they do; if they don't, close
+      this window and open it again.
+    </p>
+  {:else if broken[style]}
     <p class="broken">This style would not start on this machine's graphics: {broken[style]}</p>
   {/if}
   <nav class:hidden={!bar} aria-label="Visuals">
@@ -221,6 +224,11 @@
     display: block;
     width: 100%;
     height: 100%;
+  }
+  /* A canvas whose graphics are lost is painted white, with a sad face. Clear
+     rather than hidden, so a double-click on it still leaves full screen. */
+  canvas.lost {
+    opacity: 0;
   }
   nav {
     position: absolute;
