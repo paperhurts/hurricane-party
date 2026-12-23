@@ -326,6 +326,10 @@ Packs are untrusted input from the internet even without code in them. Same rule
 - **Validate against the schema and refuse to load rather than half-load.** A partially-valid skin is a support burden and an unreproducible bug report
 - **Cap sheet dimensions and total decoded size.** A 16k × 16k PNG is a denial of service dressed as a skin. The `.wsz` importer's caps are 200 entries, 8 MB a file and 32 MB unpacked (D105), and it writes only `.bmp` and `.txt`, by basename — which is also what closes zip slip
 - **Every `sprite.rect` must lie inside its sheet.** Out-of-bounds is a hard failure, not a clamp
+- **The caps on what is drawn** (D225): a sheet is at most 4096 px on a side and so 64 MB decoded, a skin's sheets at both scales come to at most 128 MB together, and so do the sprites cut from them. All of it is read from the files' own sizes before anything is drawn
+- **What has no sheet to be held inside is held to a classic window**, 275 × 116 (D225): a bitmap font's `glyphSize` and a `visualizer`'s `rect`, each of which has a canvas made to fit it
+- **A nine-slice's `insets` must fit in its sprite**: left and right together no wider, top and bottom together no taller. Meeting in the middle is allowed, and is a frame with no centre
+- **A skin is checked whole before it is put on**, whether it was imported, made, picked from the list or already on at launch. One that is refused changes nothing: the windows keep the skin they have, or wear Eyewall at launch, and the reason is said (D225)
 - **Unknown keys are ignored, not errors**, so `hp-skin/2` degrades rather than dying
 - **Missing required elements are a hard failure.** Missing *optional* ones fall back to the default skin's art for that element, so a skin that forgets the balance slider still loads. *As built*, nothing is borrowed from Eyewall: an optional element a skin leaves out is simply not drawn, which is what lets a `.wsz` with a short sheet wear (D106)
 
