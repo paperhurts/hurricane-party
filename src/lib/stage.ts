@@ -26,6 +26,8 @@ export class Stage<Id extends string> {
   private ramp: string[] | null = null;
   private calm = false;
   private size: [number, number] | null = null;
+  /** What is on the canvas: the style and its last frame. */
+  private shown: [Id, VisualsFrame, number] | null = null;
   private lost = false;
   private patience: ReturnType<typeof setTimeout> | null = null;
 
@@ -52,13 +54,23 @@ export class Stage<Id extends string> {
     this.each((v) => (v.calm = calm));
   }
 
-  /** The canvas's drawing buffer is now `w` x `h` physical pixels. */
+  /**
+   * The canvas's drawing buffer is now `w` x `h` physical pixels, and empty:
+   * a canvas given a size loses what was on it. So its last frame is drawn
+   * again at once. The next one may be a while: coming back from full screen,
+   * the webview has held them for close to four seconds, all of it black.
+   */
   resize(w: number, h: number): void {
     this.size = [w, h];
     this.each((v) => v.resize(w, h));
+    if (this.shown) {
+      const [style, f, t] = this.shown;
+      this.render(style, f, t, 0);
+    }
   }
 
   render(style: Id, f: VisualsFrame, t: number, dt: number): void {
+    this.shown = [style, f, t];
     if (!this.lost) this.visuals[style]?.render(f, t, dt);
   }
 

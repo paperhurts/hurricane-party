@@ -102,6 +102,10 @@ function sizeAt(url: string): Size | null {
   return app.disk[id]?.sheets[file] ?? null;
 }
 
+/** What this window has opened, by address: a webview answers one it has
+ * opened before from here, and does not ask the disk again. */
+const opened = new Map<string, Size>();
+
 class FakeImage {
   naturalWidth = 0;
   naturalHeight = 0;
@@ -109,8 +113,9 @@ class FakeImage {
   onerror = () => {};
   set src(url: string) {
     wait(url).then(() => {
-      const size = sizeAt(url);
+      const size = opened.get(url) ?? sizeAt(url);
       if (!size) return this.onerror();
+      opened.set(url, size);
       [this.naturalWidth, this.naturalHeight] = size;
       this.onload();
     });
@@ -171,6 +176,7 @@ function windowOf() {
 beforeEach(() => {
   Object.assign(app, { skin: "eyewall", theme: "eyewall", disk: {}, shipped: true, torn: 0, told: [], canvases: [] });
   holds.clear();
+  opened.clear();
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
@@ -319,6 +325,19 @@ describe("a skin is checked before it is worn (D225)", () => {
     expect(await putOn("good")).toEqual({ theme: "eyewall", at: null });
     expect(app.told).toEqual(["good"]);
     expect(app.canvases).toEqual([]);
+  });
+
+  it("one that was good a moment ago, in this same window, is looked at again", async () => {
+    install("was");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    const main = windowOf();
+    expect(await putOn("was")).not.toBeNull();
+    await main.reload();
+    app.disk.was.sheets["chrome.png"] = null;
+    clock.mockReturnValue(2000);
+    await expect(putOn("was")).rejects.toThrow(/chrome\.png was not decoded/);
+    expect(app.told).toEqual(["was"]);
+    clock.mockRestore();
   });
 
   it("nothing stands between a person and a skin that ships", async () => {

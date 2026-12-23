@@ -102,6 +102,19 @@ describe("the visuals' stage", () => {
     expect([s.made[2].ramp, s.made[2].calm, s.made[2].size]).toEqual([RAMP, true, [1920, 1080]]);
   });
 
+  it("draws what was on at once when the size changes, which empties the canvas", () => {
+    const s = setup();
+    s.stage.resize(800, 600);
+    expect(s.made.map((v) => v.drawn)).toEqual([0, 0]);
+    s.draw("fractal");
+    s.stage.resize(1920, 1080);
+    expect(s.made.map((v) => v.drawn)).toEqual([0, 2]);
+    // Not on graphics that are gone.
+    s.lose();
+    s.stage.resize(800, 600);
+    expect(s.made.map((v) => v.drawn)).toEqual([0, 2]);
+  });
+
   it("says so when they do not come back, and takes it back when they do", () => {
     const s = setup();
     expect(s.trouble().graphics).toBe("here");

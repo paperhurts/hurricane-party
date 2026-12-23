@@ -130,11 +130,19 @@ async function onDisk(id: string): Promise<{ on: SkinOnDisk; written: Record<str
  * cannot be read or its manifest is refused. An imported skin's sheets come
  * over the asset protocol, which is scoped to the app's own data directories
  * (`tauri.conf.json`).
+ *
+ * `anew` gives each of its sheets an address this window has not opened, so
+ * it is read from the disk. One it has opened is answered with the picture it
+ * got then, whatever has become of the file.
  */
-export async function readSkin(id: string): Promise<Wearable> {
+export async function readSkin(id: string, anew = false): Promise<Wearable> {
   if (isShipped(id)) return SHIPPED[id];
   const { on, written } = await onDisk(id);
-  const own = (file: string) => convertFileSrc(`${on.dir}/${file}`);
+  const read = anew ? `read=${Date.now()}` : "";
+  const own = (file: string, shape = "") => {
+    const query = [shape, read].filter(Boolean).join("&");
+    return convertFileSrc(`${on.dir}/${file}`) + (query && `?${query}`);
+  };
   // A manifest is not the skin, it is what this importer made of it, so an
   // importer that has learned something rebuilds it from the art rather
   // than leaving a person with what an older one managed (D107).
@@ -165,8 +173,8 @@ export async function readSkin(id: string): Promise<Wearable> {
   const shape = again ? pictureOf(again) : null;
   const resolve = again
     ? (file: string) =>
-        FILES[file] ?? (file.startsWith("picture") ? `${own(file)}?sheet=${shape!.sheet}.${shape!.top}` : own(file))
-    : own;
+        FILES[file] ?? own(file, file.startsWith("picture") ? `sheet=${shape!.sheet}.${shape!.top}` : "")
+    : (file: string) => own(file);
   return { skin: parsed.skin, resolve };
 }
 
@@ -175,10 +183,15 @@ export async function readSkin(id: string): Promise<Wearable> {
  * window reads it, every sheet opened and measured, and nothing drawn. Throws
  * the reason. A shipped skin is not asked: it is what a refusal falls back
  * to, so nothing may stand between a person and it.
+ *
+ * The sheets are read from the disk each time. The window that asks may have
+ * opened them before, and then a sheet that has gone since was still there to
+ * it: the skin was said to be on, and the other windows, which had to open
+ * it, kept what they wore.
  */
 export async function checkSkin(id: string): Promise<void> {
   if (isShipped(id)) return;
-  const { skin, resolve } = await readSkin(id);
+  const { skin, resolve } = await readSkin(id, true);
   await openSheets(skin, resolve);
 }
 
