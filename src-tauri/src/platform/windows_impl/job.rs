@@ -412,7 +412,12 @@ mod tests {
         let url = format!("http://{}/video", quiet.local_addr().unwrap());
         let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("binaries/yt-dlp-x86_64-pc-windows-msvc.exe");
+        // And what it unpacks goes with it (D226).
+        let under = std::env::temp_dir().join(format!("hp-real-{}", std::process::id()));
+        let unpacked = crate::unpacked::Unpacked::new(&under).unwrap();
+        let folder = unpacked.path().to_path_buf();
         let mut ytdlp = Command::new(exe)
+            .envs(["TMP", "TEMP"].map(|name| (name, &folder)))
             .args(["--ignore-config", "--no-plugin-dirs", "--simulate", "--"])
             .arg(url)
             .creation_flags(CREATE_NO_WINDOW)
@@ -437,5 +442,12 @@ mod tests {
             alive(&tree).is_empty()
         });
         println!("{names:?} ended in {:?}", pressed.elapsed());
+        let files = std::fs::read_dir(&folder).unwrap().count();
+        assert!(files > 1, "it unpacked itself somewhere else");
+        let pressed = Instant::now();
+        drop(unpacked);
+        assert!(!folder.exists(), "what it unpacked is still there");
+        println!("what it unpacked went in {:?}", pressed.elapsed());
+        let _ = std::fs::remove_dir(&under);
     }
 }

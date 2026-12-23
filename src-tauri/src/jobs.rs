@@ -13,6 +13,7 @@
 
 use crate::db::{self, Db, DbError};
 use crate::pipeline::{self, Progress};
+use crate::unpacked::Unpacked;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -634,13 +635,17 @@ pub struct Running(pub std::sync::Mutex<std::collections::HashMap<i64, Child>>);
 pub struct Child {
     tree: Box<dyn crate::platform::ProcessTree>,
     child: CommandChild,
+    /// Its temp folder, for a yt-dlp (D226). Last, so that it is removed when
+    /// the program has been let go of.
+    _unpacked: Option<Unpacked>,
 }
 
 impl Child {
-    pub fn new(child: CommandChild) -> Child {
+    pub fn new(child: CommandChild, unpacked: Option<Unpacked>) -> Child {
         Child {
             tree: crate::platform::platform().hold_tree(child.pid()),
             child,
+            _unpacked: unpacked,
         }
     }
 }
@@ -658,13 +663,13 @@ pub(crate) struct Reading {
 
 impl Reading {
     /// `None` when the app is closing, and the program has been ended.
-    pub(crate) fn of(app: &AppHandle, child: CommandChild, starting: Starting) -> Option<Reading> {
+    pub(crate) fn of(app: &AppHandle, child: Child, starting: Starting) -> Option<Reading> {
         /// Below nothing: a job's number is its row's, and those start at 1.
         static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
         let key = NEXT.fetch_sub(1, Ordering::Relaxed);
         let holds = &app.state::<RunnerHandle>().in_flight;
         let running = app.state::<Running>();
-        let held = register(&running.0, key, Child::new(child), || !holds.is_leaving());
+        let held = register(&running.0, key, child, || !holds.is_leaving());
         let held = match held {
             Ok(()) => Some(Reading {
                 app: app.clone(),
@@ -762,7 +767,8 @@ fn stop<C>(
 /// End a child and everything it started (D117). The whole tree, not the
 /// one process: see `WindowPlatform::hold_tree` for the orphan that `kill`
 /// alone leaves behind. Killing a child that has already exited is an error
-/// nobody needs to see.
+/// nobody needs to see. Its temp folder is gone when this returns (D226), so
+/// a quit, which waits for this, leaves none.
 pub(crate) fn kill(child: Child) {
     child.tree.end();
     let _ = child.child.kill();

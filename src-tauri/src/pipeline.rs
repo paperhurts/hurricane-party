@@ -10,6 +10,7 @@
 //!   deno   — JS runtime for yt-dlp's EJS challenges, passed via --js-runtimes
 //!   ffmpeg — MP3 extraction (D3): yt-dlp's own build, or a person's own
 
+use crate::unpacked::{self, Unpacked};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
@@ -772,17 +773,9 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
     let _ = std::fs::remove_file(&out);
 
     let args = cookie_read_args(&source.spec, &out);
-    let starting = crate::jobs::starting(app).ok_or(PipelineError::Stopped)?;
-    let (mut rx, child) = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args)
-        .spawn()
-        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // No Pause for this one, but a quit ends it (D221): what it is writing
     // is a browser's cookies.
-    let _held = track_child(app, None, child, starting)?;
+    let (mut rx, _held) = start_ytdlp(app, None, args)?;
 
     let mut tail = Tail::new();
     while let Some(ev) = rx.recv().await {
@@ -1165,18 +1158,16 @@ fn goes_on(app: &AppHandle, job_id: Option<i64>) -> Result<()> {
 fn track_child(
     app: &AppHandle,
     job_id: Option<i64>,
-    child: tauri_plugin_shell::process::CommandChild,
+    child: crate::jobs::Child,
     starting: crate::jobs::Starting,
 ) -> Result<Option<crate::jobs::Reading>> {
-    use crate::jobs::{kill, register, Child, Reading, Running};
+    use crate::jobs::{kill, register, Reading, Running};
     let Some(id) = job_id else {
         let held = Reading::of(app, child, starting);
         return held.map(Some).ok_or(PipelineError::Stopped);
     };
     let running = app.state::<Running>();
-    let tracked = register(&running.0, id, Child::new(child), || {
-        goes_on(app, job_id).is_ok()
-    });
+    let tracked = register(&running.0, id, child, || goes_on(app, job_id).is_ok());
     let tracked = tracked.map_err(|child| {
         if let Some(child) = child {
             kill(child);
@@ -1185,6 +1176,50 @@ fn track_child(
     });
     drop(starting);
     tracked.map(|()| None)
+}
+
+/// Where the yt-dlps unpack themselves, one folder each (D226).
+fn unpacks_under(app: &AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_cache_dir().ok()?.join("yt-dlp"))
+}
+
+/// Remove what a crash left there, at launch, on a thread of its own.
+pub fn sweep_unpacked(app: &AppHandle) {
+    if let Some(under) = unpacks_under(app) {
+        std::thread::spawn(move || unpacked::sweep(&under));
+    }
+}
+
+/// Start the bundled yt-dlp, held for as long as it runs (`track_child`),
+/// with a temp folder of its own that goes when it does (D226). Where one
+/// cannot be made it has the system's, as it always had.
+fn start_ytdlp(
+    app: &AppHandle,
+    job_id: Option<i64>,
+    args: Vec<String>,
+) -> Result<(
+    tauri::async_runtime::Receiver<CommandEvent>,
+    Option<crate::jobs::Reading>,
+)> {
+    let starting = crate::jobs::starting(app).ok_or(PipelineError::Stopped)?;
+    let unpacked = unpacks_under(app).and_then(|under| {
+        Unpacked::new(&under)
+            .inspect_err(|e| eprintln!("yt-dlp unpacks into the system's temp folder: {e}"))
+            .ok()
+    });
+    let mut command = app
+        .shell()
+        .sidecar("yt-dlp")
+        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
+        .args(args);
+    if let Some(unpacked) = &unpacked {
+        command = command.envs(["TMP", "TEMP", "TMPDIR"].map(|name| (name, unpacked.path())));
+    }
+    let (rx, child) = command
+        .spawn()
+        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
+    let child = crate::jobs::Child::new(child, unpacked);
+    Ok((rx, track_child(app, job_id, child, starting)?))
 }
 
 /// Phase 1 — probe. No download. Cheap enough to run on paste.
@@ -1214,16 +1249,8 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
         url.to_string(),
     ]);
 
-    let starting = crate::jobs::starting(app).ok_or(PipelineError::Stopped)?;
-    let (mut rx, child) = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args)
-        .spawn()
-        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    let _held = track_child(app, job_id, child, starting)?;
+    let (mut rx, _held) = start_ytdlp(app, job_id, args)?;
 
     let mut json = String::new();
     let mut tail = Tail::new();
@@ -1469,16 +1496,8 @@ pub async fn probe_playlist(app: &AppHandle, url: &str) -> Result<PlaylistProbe>
         "--".into(),
         url.clone(),
     ]);
-    let starting = crate::jobs::starting(app).ok_or(PipelineError::Stopped)?;
-    let (mut rx, child) = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args)
-        .spawn()
-        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Kept for as long as it runs (D221).
-    let _held = track_child(app, None, child, starting)?;
+    let (mut rx, _held) = start_ytdlp(app, None, args)?;
 
     let mut json = String::new();
     let mut tail = Tail::new();
@@ -1660,16 +1679,8 @@ async fn download_media(
         url.to_string(),
     ]);
 
-    let starting = crate::jobs::starting(app).ok_or(PipelineError::Stopped)?;
-    let (mut rx, child) = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args)
-        .spawn()
-        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    let _held = track_child(app, job_id, child, starting)?;
+    let (mut rx, _held) = start_ytdlp(app, job_id, args)?;
 
     let mut tail = Tail::new();
     let mut code = 0;
@@ -2158,6 +2169,7 @@ async fn extract_mp3(
     // the run does not leave on the spot: it waits below until ffmpeg has
     // gone, as it does for one stopped later, so that the scratch is no
     // longer open in ffmpeg when it is removed.
+    let child = crate::jobs::Child::new(child, None);
     let (stopped, _held) = match track_child(app, job_id, child, starting) {
         Ok(held) => (None, held),
         Err(stop) => (Some(stop), None),

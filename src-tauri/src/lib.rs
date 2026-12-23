@@ -23,6 +23,7 @@ mod skins;
 mod smart;
 mod storage;
 mod tray;
+mod unpacked;
 mod video;
 mod viz;
 mod watch;
@@ -1162,6 +1163,7 @@ async fn set_ffmpeg(app: AppHandle, path: String) -> Result<String, String> {
                 let (mut rx, child) = cmd.spawn().map_err(|e| format!("it would not run: {e}"))?;
                 // With whatever it starts (D221): a package manager's ffmpeg
                 // is often a small program that starts the real one.
+                let child = jobs::Child::new(child, None);
                 let held = jobs::Reading::of(&app, child, starting).ok_or_else(closing)?;
                 let mut out = Vec::new();
                 // An ffmpeg answers these in well under a second. One that
@@ -2126,6 +2128,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let data = handle.path().app_data_dir().expect("no app data dir");
             pipeline::forget_cookie_read(&data);
+            pipeline::sweep_unpacked(&handle);
             let path = data.join("hurricane-party.db");
             let mut conn = db::open(&path).expect("couldn't open the database");
 
