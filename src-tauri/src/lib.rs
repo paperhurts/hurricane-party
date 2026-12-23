@@ -433,12 +433,11 @@ fn audio_from_video(app: AppHandle, id: i64) -> Result<FromVideo, String> {
     let url = {
         let state = app.state::<Db>();
         let conn = state.0.lock().unwrap();
-        conn.query_row(
-            "SELECT url FROM jobs WHERE video_id = ?1 ORDER BY id DESC LIMIT 1",
-            [&video_id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
+        // The answer Download again… goes by: a video is about to be deleted
+        // for what this link sends (D227).
+        again::link_of(&conn, &file)
+            .map_err(|e| e.to_string())?
+            .map(|(url, _)| url)
     }
     .or_else(|| {
         // Downloads nest by extractor (`youtube\Song [id].mp4`); a row whose
@@ -583,6 +582,13 @@ async fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, S
         if !dir.is_absolute() {
             return Err("that path is not absolute".into());
         }
+        // Chosen again with its drive out, a root is out all the same, however
+        // much of a folder its mount point is (#275).
+        let volume = {
+            let state = app.state::<Db>();
+            let conn = state.0.lock().unwrap();
+            drives::at(&conn, p).map_err(|e| e.to_string())?.volume
+        };
         let (app2, path) = (app.clone(), p.to_string());
         off_the_windows(move || {
             if !drives::here(&path, None) {
@@ -591,7 +597,7 @@ async fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, S
             let probe = dir.join(".hurricane-party-write-test");
             std::fs::write(&probe, b"").map_err(|e| format!("the app cannot write there: {e}"))?;
             let _ = std::fs::remove_file(&probe);
-            drives::check(&app2, &path, None);
+            drives::check(&app2, &path, volume.as_deref());
             Ok(())
         })
         .await
@@ -611,12 +617,16 @@ async fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, S
 /// is the one downloads go to, so a page that asks can open that and nothing
 /// else. `library_root` makes the app's own folder again if it has gone, as a
 /// download would.
+///
+/// Whether there is a folder to open is all it asks, and it tells nobody.
+/// That is not whether the root is there: on Linux a mount point is a folder
+/// with its drive out too (#275), and an answer from here put its tracks back
+/// as ones that play.
 #[tauri::command]
 async fn open_library_folder(app: AppHandle) -> Result<(), String> {
     let dir = pipeline::library_root(&app).map_err(|e| e.to_string())?;
     let path = dir.to_string_lossy().into_owned();
-    let app2 = app.clone();
-    if !off_the_windows(move || drives::check(&app2, &path, None))
+    if !off_the_windows(move || drives::here(&path, None))
         .await
         .map_err(|e| e.to_string())?
     {

@@ -479,3 +479,20 @@ pub fn platform() -> &'static dyn WindowPlatform {
 pub fn platform() -> &'static dyn WindowPlatform {
     &stub::StubPlatform
 }
+
+/// A link to a folder, made as anybody can make one (D227): a junction on
+/// Windows, which takes no rights, and a symlink anywhere else.
+#[cfg(all(test, windows))]
+pub fn link_folder(to: &std::path::Path, at: &std::path::Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([at, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+#[cfg(all(test, not(windows)))]
+pub fn link_folder(to: &std::path::Path, at: &std::path::Path) {
+    std::os::unix::fs::symlink(to, at).unwrap();
+}

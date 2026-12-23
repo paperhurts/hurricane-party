@@ -72,20 +72,41 @@ fn track_of(conn: &Connection, id: i64) -> Result<Option<Track>, DbError> {
 /// called `live`. It is matched to the letter, since two ids can differ in
 /// nothing but case. A file is about to be deleted on the strength of it, and
 /// the row offers it by the same answer (`integrity::failures`).
+///
+/// Since D227 an id is one video's. Before it, two links to files of one name
+/// had one id between them, and those files and jobs are still here. A file
+/// of that kind lies under `generic`, and when two links claim its id there
+/// is no telling which it came from, so there is none: another show's episode
+/// is not what a person agreed to. Of any other file a YouTube link that is
+/// this very video goes before a link that only ends in its id.
 pub fn link_of(conn: &Connection, file: &Path) -> Result<Option<(String, String)>, DbError> {
     let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
         return Ok(None);
     };
-    Ok(conn
-        .query_row(
-            "SELECT url, video_id FROM jobs
-              WHERE video_id IS NOT NULL
-                AND substr(?1, -(length(video_id) + 2)) = '[' || video_id || ']'
-              ORDER BY id DESC LIMIT 1",
-            [stem],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+    let mut st = conn.prepare(
+        "SELECT url, video_id FROM jobs
+          WHERE video_id IS NOT NULL
+            AND substr(?1, -(length(video_id) + 2)) = '[' || video_id || ']'
+          ORDER BY id DESC",
+    )?;
+    let mut links = st
+        .query_map([stem], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let on_no_site = file
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .is_some_and(|dir| dir == "generic");
+    if on_no_site {
+        if links.iter().any(|(url, _)| *url != links[0].0) {
+            return Ok(None);
+        }
+    } else if let Some(own) = links
+        .iter()
+        .position(|(url, id)| pipeline::youtube_video_id(url).as_ref() == Some(id))
+    {
+        links.swap(0, own);
+    }
+    Ok(links.into_iter().next())
 }
 
 /// Where other tracks' files are that a download of this video would find and
@@ -113,7 +134,7 @@ fn copies_of(
         let finished = if track.kind == "video" {
             pipeline::is_video_container(p)
         } else {
-            p.extension().is_some_and(|e| e == "mp3")
+            pipeline::is_mp3(p)
         };
         let stem = p.file_stem().and_then(|s| s.to_str());
         let same = stem.is_some_and(|s| s.ends_with(&ends));
@@ -672,6 +693,51 @@ mod tests {
             let link = link_of(&conn, &file).unwrap().map(|(_, id)| id);
             assert_eq!(link.as_deref(), id, "{name}");
         }
+    }
+
+    /// D227: before it, two links to files of one name had one id. Which of
+    /// them such a file came from cannot be told, and the newest was taken:
+    /// the damaged episode was deleted and another show's put in its place.
+    #[test]
+    fn an_id_two_links_claim_is_no_link() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::schema_for_tests()).unwrap();
+        let video = "dQw4w9WgXcQ";
+        let tube = format!("https://www.youtube.com/watch?v={video}");
+        for (url, id) in [
+            ("https://host.example/show-1/01.mp3", "01"),
+            ("https://host.example/show-2/01.mp3", "01"),
+            ("https://host.example/once.mp3", "once"),
+            ("https://host.example/once.mp3", "once"),
+            (tube.as_str(), video),
+            ("https://evil.example/dQw4w9WgXcQ.mp3", video),
+            ("https://sound.example/a?from=list", "77"),
+            ("https://sound.example/a", "77"),
+        ] {
+            conn.execute(
+                "INSERT INTO jobs (url, status, video_id, created_at, updated_at)
+                 VALUES (?1, 'done', ?2, 0, 0)",
+                [url, id],
+            )
+            .unwrap();
+        }
+        let link = |rel: &str| {
+            let of = link_of(&conn, &Path::new("D:/Music").join(rel)).unwrap();
+            of.map(|(url, _)| url)
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(link("generic/01 [01].mp3"), None);
+        assert_eq!(
+            link("generic/once [once].mp3"),
+            some("https://host.example/once.mp3"),
+            "one link, queued twice"
+        );
+        // The video's own link, though a page's file took its id later on;
+        // and of that file, nothing to say.
+        assert_eq!(link(&format!("youtube/Song [{video}].mp3")), Some(tube));
+        assert_eq!(link(&format!("generic/x [{video}].mp3")), None);
+        // A site's id is one video's, however its link was written.
+        assert_eq!(link("sound/A [77].mp3"), some("https://sound.example/a"));
     }
 
     /// D220: a file that cannot be deleted leaves everything as it was, the

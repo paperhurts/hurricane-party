@@ -470,7 +470,12 @@ fn look(
     } else {
         // What happens in a bin is nothing coming in, and nothing leaving:
         // the file that went into it was heard leaving where it was (D218).
-        let mine = paths.iter().filter(|p| !localimport::in_bin(p));
+        // Nor is a link anything coming in: a scan goes into none, and what
+        // one leads to is in the library where it lies, or is not a part of
+        // it (D227). One that has gone is heard as anything that has.
+        let mine = paths
+            .iter()
+            .filter(|p| !localimport::in_bin(p) && !localimport::through_link(root, p));
         mine.map(|p| root.join(p)).collect()
     };
     let mut files = BTreeSet::new();
@@ -667,6 +672,48 @@ mod tests {
         assert_eq!((seen.added, seen.updated), (2, 0));
         assert_eq!(seen.missing, None);
         assert_eq!(titles(&db), ["Loose Track", "One"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D227: a link that turns up in a root brings nothing in, as a scan of
+    /// it would not: the files behind it are in the library where they lie,
+    /// or are no part of it. The watch walked into one, since a walk follows
+    /// the path it starts from, and every song was there twice.
+    #[test]
+    fn a_link_in_a_root_brings_nothing_in() {
+        let dir = scratch("link");
+        let root = dir.join("Music");
+        for (folder, song) in [("Music/Songs", "ours.mp3"), ("Elsewhere", "theirs.mp3")] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join(song), b"x").unwrap();
+        }
+        let db = library(&root);
+        look(&db, 1, &root, &paths(&["Songs"]), &free).unwrap();
+        assert_eq!(titles(&db), ["ours"]);
+
+        let links = [("Songs", "Fav"), ("../Elsewhere", "Out")];
+        for (to, at) in links {
+            crate::platform::link_folder(&root.join(to).canonicalize().unwrap(), &root.join(at));
+        }
+        for heard in [
+            "Fav",
+            "Out",
+            "Fav/ours.mp3",
+            "Out/theirs.mp3",
+            // The whole root, as when too much changed to list.
+            "",
+        ] {
+            let seen = look(&db, 1, &root, &paths(&[heard]), &free).unwrap();
+            assert_eq!((seen.added, seen.updated), (0, 0), "{heard}");
+            assert_eq!(titles(&db), ["ours"], "{heard}");
+        }
+        for (_, at) in links {
+            let at = root.join(at);
+            let _ = std::fs::remove_dir(&at).or_else(|_| std::fs::remove_file(&at));
+        }
+        // Gone again, it is heard as anything that goes is.
+        let seen = look(&db, 1, &root, &paths(&["Fav"]), &free).unwrap();
+        assert_eq!(seen.missing, Some(BTreeSet::new()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

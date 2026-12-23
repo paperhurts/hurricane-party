@@ -307,10 +307,26 @@ pub fn in_bin(rel: &Path) -> bool {
     rel.components().any(|c| is_bin(c.as_os_str()))
 }
 
+/// Whether the way from `root` down to `rel` goes through a link: a symlink,
+/// or on Windows a junction or a drive mounted on a folder too (D227).
+///
+/// What is behind one is not in the library. A scan goes into none, since
+/// one can lead back to where it lies, and a file has one place: taken in
+/// under a second name it is two tracks, and deleting the one deletes the
+/// other. The root itself may be a link. It is the folder a person chose.
+pub fn through_link(root: &Path, rel: &Path) -> bool {
+    let mut at = root.to_path_buf();
+    rel.components().any(|part| {
+        at.push(part);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+    })
+}
+
 /// Every file under `dir` the library claims, in walk order: what a scan of a
 /// root walks, and what the watcher walks when a folder inside one changes
-/// (#111). A bin below it is not walked into; `dir` itself is taken as asked
-/// for, whatever it is called.
+/// (#111). A bin below it is not walked into, nor a link; `dir` itself is
+/// taken as asked for, whatever it is, so the watcher asks `in_bin` and
+/// `through_link` before it comes here.
 pub fn media_files(dir: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
     walkdir::WalkDir::new(dir)
         .follow_links(false) // a symlink loop would walk forever

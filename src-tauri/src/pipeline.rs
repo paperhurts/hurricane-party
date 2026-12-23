@@ -12,6 +12,7 @@
 
 use crate::unpacked::{self, Unpacked};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_shell::process::CommandEvent;
@@ -162,7 +163,12 @@ type Result<T> = std::result::Result<T, PipelineError>;
 /// What the probe found. Shown to the user before anything is downloaded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Probed {
+    /// What its file is named by, and found by from then on.
     pub id: String,
+    /// Whether that is an id of the app's own making (`made_id`), and not the
+    /// one yt-dlp would write.
+    #[serde(skip)]
+    pub id_is_made: bool,
     /// The song when the video is one (#156, D134), else the video's title.
     pub title: String,
     /// Who it is by: the song's artists when the video is the song, else the
@@ -1345,7 +1351,61 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
     let v: serde_json::Value =
         serde_json::from_str(json.trim()).map_err(|e| PipelineError::Metadata(e.to_string()))?;
 
-    probed_from(one_video(&v)?)
+    Ok(told_apart(url, probed_from(one_video(&v)?)?))
+}
+
+/// A download under the id its file is named by and found by (D49).
+///
+/// Invariant (D227): two links have one id only when they are one video. A
+/// file that carries the id is the finished download, so with one id between
+/// two of them the second was called done on the strength of the first one's
+/// file, and never fetched. A site's own id keeps that. Of a link to a file,
+/// on no site it knows, yt-dlp makes an id from the last part of the address,
+/// and `show-1/01.mp3` and `show-2/01.mp3` are both `01`; a page could give
+/// its file any video's id. So that one's is told by its link as well.
+///
+/// So is an id with a character no file name holds. yt-dlp writes another in
+/// its place, and a download that was whole was looked for under a name it
+/// did not have, and failed, however often it was tried.
+fn told_apart(url: &str, probed: Probed) -> Probed {
+    let no_site = ["generic", "unknown"]
+        .iter()
+        .any(|e| probed.extractor.eq_ignore_ascii_case(e));
+    let no_name = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
+    if !no_site && !probed.id.contains(no_name) {
+        return probed;
+    }
+    // It goes into the name as it stands here, so it is kept to what every
+    // file system takes, yt-dlp reads as nothing but itself, and
+    // `video_id_of` knows for an id.
+    let word: String = probed
+        .id
+        .chars()
+        .take(40)
+        .map(|c| match c {
+            '-' | '_' => c,
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '_',
+        })
+        .collect();
+    let link = Sha256::digest(url.as_bytes());
+    let link: String = link.iter().take(5).map(|b| format!("{b:02x}")).collect();
+    Probed {
+        id: format!("{word}-{link}"),
+        id_is_made: true,
+        ..probed
+    }
+}
+
+/// Where yt-dlp is to write a download: grouped by extractor, flat within it
+/// (D49), under the id it will be looked for by.
+fn out_template(root: &Path, probed: &Probed) -> PathBuf {
+    let id = if probed.id_is_made {
+        &probed.id
+    } else {
+        "%(id)s"
+    };
+    root.join(format!("%(extractor)s/%(title)s [{id}].%(ext)s"))
 }
 
 /// The one video a probe's answer is about, or the refusal of a link that is
@@ -1438,9 +1498,11 @@ fn probed_from(node: &serde_json::Value) -> Result<Probed> {
         uploader,
         album,
         duration_s: node.get("duration").and_then(|x| x.as_f64()),
+        // The one entry of a list of one names its site in `ie_key` alone.
         extractor: node
             .get("extractor_key")
             .or_else(|| node.get("extractor"))
+            .or_else(|| node.get("ie_key"))
             .and_then(|x| x.as_str())
             .unwrap_or("unknown")
             .to_string(),
@@ -1449,6 +1511,7 @@ fn probed_from(node: &serde_json::Value) -> Result<Probed> {
             .and_then(|x| x.as_u64())
             .or_else(|| node.get("filesize").and_then(|x| x.as_u64())),
         id,
+        id_is_made: false,
     })
 }
 
@@ -1719,7 +1782,7 @@ async fn download_media(
     // produced roughly one folder per file for no navigational gain. It is
     // still captured on `media.uploader`, so nothing is lost — and the app's
     // own browser is a DB query (O6), not a directory listing.
-    let outtmpl = root.join("%(extractor)s/%(title)s [%(id)s].%(ext)s");
+    let outtmpl = out_template(root, probed);
 
     let mut args = ytdlp_base(app);
     // Point yt-dlp at our ffmpeg rather than letting it search PATH: the
@@ -1997,6 +2060,14 @@ fn find_video_by_id(root: &Path, id: &str) -> Option<PathBuf> {
     find_by_id_where(root, id, is_video_container)
 }
 
+/// An MP3, in whatever capitals its name ends. One that a person put in the
+/// folder may end in `.MP3`, and taken for a source to convert it was
+/// written over by a copy of itself (D227).
+pub(crate) fn is_mp3(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+}
+
 /// The containers the video path produces, and only those.
 pub(crate) fn is_video_container(p: &Path) -> bool {
     matches!(
@@ -2033,7 +2104,7 @@ fn find_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<Pa
                 .is_some_and(|stem| stem.ends_with(marker))
             {
                 // Prefer the finished MP3 if both it and its source are here.
-                if p.extension().and_then(|s| s.to_str()) == Some("mp3") {
+                if is_mp3(&p) {
                     return Some(p);
                 }
                 best.get_or_insert(p);
@@ -2206,10 +2277,10 @@ async fn extract_mp3(
     probed: &Probed,
     job_id: Option<i64>,
 ) -> Result<PathBuf> {
-    let dest = src.with_extension("mp3");
-    if dest == src {
-        return Ok(dest); // already an mp3
+    if is_mp3(src) {
+        return Ok(src.to_path_buf());
     }
+    let dest = src.with_extension("mp3");
     // The download has ended, or was found whole, and no child is running:
     // a Pause or a Cancel since then had nothing to kill (D206).
     goes_on(app, job_id)?;
@@ -2469,9 +2540,7 @@ pub async fn import_job(
     }
 
     let existing = find_by_id(&root, &probed.id);
-    let already_mp3 = existing
-        .as_deref()
-        .is_some_and(|p| p.extension().and_then(|s| s.to_str()) == Some("mp3"));
+    let already_mp3 = existing.as_deref().is_some_and(is_mp3);
 
     let (mp3, source) = match existing {
         // The finished MP3 survived; the kill happened after conversion. Or
@@ -3236,6 +3305,114 @@ mod tests {
         // No query at all is a plain URL, which is a job like any other.
         assert!(names_a_video("https://example.com/song.mp3"));
         assert!(!names_a_video("https://www.youtube.com/watch?v=&list=PL1"));
+    }
+
+    /// D227: a file is taken for a finished download by its id, so two
+    /// links have one id only when they are one video. The ids and titles
+    /// are what the bundled binary (2026.08.19) gives for a link to a file.
+    #[test]
+    fn two_links_to_files_of_one_name_are_two_downloads() {
+        let probed = |url: &str, id: &str, extractor: &str| {
+            let v = serde_json::json!({"id": id, "title": id, "extractor_key": extractor, "extractor": extractor.to_lowercase()});
+            told_apart(url, probed_from(&v).unwrap())
+        };
+        let root = std::env::temp_dir().join("hp-227-one-name");
+        let _ = std::fs::remove_dir_all(&root);
+        let one = probed("https://host.example/show-1/01.mp3", "01", "Generic");
+        let two = probed("https://host.example/show-2/01.mp3", "01", "Generic");
+        assert_ne!(one.id, two.id);
+        assert!(one.id.starts_with("01-"), "{}", one.id);
+        // The same link finds its own again, or a kill would start it over.
+        let again = probed("https://host.example/show-1/01.mp3", "01", "Generic");
+        assert_eq!(one.id, again.id);
+
+        // The name yt-dlp is told to write is the one that is looked for.
+        let template = out_template(&root, &one).to_string_lossy().into_owned();
+        assert!(!template.contains("%(id)s"), "{template}");
+        let written = PathBuf::from(
+            template
+                .replace("%(extractor)s", "generic")
+                .replace("%(title)s", "01")
+                .replace("%(ext)s", "mp3"),
+        );
+        std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+        std::fs::write(&written, b"x").unwrap();
+        assert_eq!(find_by_id(&root, &one.id), Some(written));
+        assert_eq!(find_by_id(&root, &two.id), None, "taken for the other");
+
+        // Nor can a page name its file after a video.
+        let video = "dQw4w9WgXcQ";
+        let posing = probed(
+            &format!("https://evil.example/{video}.mp3"),
+            video,
+            "Generic",
+        );
+        std::fs::write(
+            root.join("generic").join(format!("x [{}].mp3", posing.id)),
+            b"x",
+        )
+        .unwrap();
+        assert_eq!(find_by_id(&root, video), None);
+
+        // Whatever is in the address, the name is one a file can have, and
+        // nothing in it is a field to yt-dlp or a step to another folder.
+        let odd = probed(
+            "https://host.example/x",
+            &format!("a%(title)s/..\\b:*?\u{e9} {}", "z".repeat(300)),
+            "Generic",
+        );
+        assert!(odd.id.len() < 60, "{}", odd.id);
+        let named = PathBuf::from(format!("x [{}].mp3", odd.id));
+        assert_eq!(video_id_of(&named), Some(odd.id));
+
+        // A site's id is its own, and its files keep the names they have.
+        let tube = probed("https://youtu.be/dQw4w9WgXcQ", video, "Youtube");
+        assert_eq!(tube.id, video);
+        assert!(out_template(&root, &tube)
+            .to_string_lossy()
+            .ends_with("[%(id)s].%(ext)s"));
+        // The same of a list of one, whose entry says less of itself.
+        let entry =
+            serde_json::json!({"_type": "url", "ie_key": "Youtube", "id": video, "title": "x"});
+        let entry = told_apart("https://a.example/list", probed_from(&entry).unwrap());
+        assert_eq!((entry.id.as_str(), entry.id_is_made), (video, false));
+
+        // But not one that no name holds: yt-dlp writes `a:b` as another, and
+        // the file was never found.
+        let site = |id: &str| probed(&format!("https://site.example/{id}"), id, "Site");
+        for id in ["a:b", "what?", "a/b", "a|b"] {
+            let made = site(id);
+            assert!(made.id_is_made, "{id}");
+            let template = out_template(&root, &made);
+            assert!(template.to_string_lossy().contains(&made.id), "{id}");
+            assert!(!made.id.contains([':', '?', '/', '|']), "{}", made.id);
+        }
+        assert_ne!(site("a:b").id, site("a|b").id);
+        assert_eq!(site("a b.c").id, "a b.c");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D227: an MP3 is one however its name ends.
+    #[test]
+    fn an_mp3_in_capitals_is_not_a_source_to_convert() {
+        for (name, mp3) in [
+            ("Song [abc123].mp3", true),
+            ("Song [abc123].MP3", true),
+            ("Song [abc123].Mp3", true),
+            ("Song [abc123].mp4", false),
+            ("mp3", false),
+        ] {
+            assert_eq!(is_mp3(Path::new(name)), mp3, "{name}");
+        }
+        let root = std::env::temp_dir().join("hp-227-capitals");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // First by the name, and still the finished file.
+        std::fs::write(root.join("A Song [abc123].m4a"), b"x").unwrap();
+        let theirs = root.join("Song [abc123].MP3");
+        std::fs::write(&theirs, b"x").unwrap();
+        assert_eq!(find_by_id(&root, "abc123"), Some(theirs));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// D222: a link is one job only when yt-dlp's answer is one video. The

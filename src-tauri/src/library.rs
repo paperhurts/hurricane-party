@@ -247,7 +247,7 @@ fn root_at(conn: &Connection, root_id: i64) -> Result<Option<(String, Option<Str
 /// A track whose new file is on its way (D220): Download again… took the old
 /// one, and this row is what the new one lands on. Paused is still on its
 /// way. Failed is not, and then the row is like any other.
-const COMING: &str = "EXISTS (SELECT 1 FROM jobs j WHERE j.replaces = m.id
+pub(crate) const COMING: &str = "EXISTS (SELECT 1 FROM jobs j WHERE j.replaces = m.id
                                AND j.status IN ('queued', 'running', 'paused'))";
 
 /// The rows under `root_id` whose files are not on disk, as id and relpath.
@@ -371,7 +371,8 @@ pub fn prune(db: &Db, root_id: i64) -> Result<usize, DbError> {
     Ok(dropped)
 }
 
-/// Delete a file from disk. Only inside a library root, only a file.
+/// Delete a file from disk. Only inside a library root, only a file, and only
+/// by its own name.
 ///
 /// The path arrives from the webview, so the check is not a formality: a
 /// track title is untrusted text, and the webview already gets no shell.
@@ -381,7 +382,13 @@ pub fn prune(db: &Db, root_id: i64) -> Result<usize, DbError> {
 /// compared is where the file really is. A root that is not mounted cannot
 /// be canonicalized and simply does not vouch for anything.
 ///
-/// The first root that vouches is enough, so the ones after it are not asked.
+/// Invariant (D227): what is deleted is the file the person was asked about.
+/// A path that goes through a link below its root names another file, whose
+/// own name was in no dialog, and is refused.
+///
+/// The root it is written under vouches, the innermost where one lies in
+/// another. Every row's path begins with its root's as it is stored, and no
+/// other drive is asked (D218).
 pub fn delete_file(db: &Db, path: &str) -> Result<(), DbError> {
     let roots = root_paths(&db.0.lock().unwrap())?;
     delete_in(roots, path)
@@ -397,17 +404,24 @@ pub fn root_paths(conn: &Connection) -> Result<Vec<String>, DbError> {
 /// `delete_file`, for a caller that has the roots already: Download again…
 /// deletes with the database held (D220).
 pub fn delete_in(roots: Vec<String>, path: &str) -> Result<(), DbError> {
-    let roots = its_own_first(roots, Path::new(path));
+    let outside = || {
+        DbError::Io(format!(
+            "{path} is not inside a library folder, so this app will not delete it"
+        ))
+    };
+    let Some((root, rel)) = under(&roots, Path::new(path)) else {
+        return Err(outside());
+    };
     let real = std::fs::canonicalize(path)
         .map_err(|e| DbError::Io(format!("{path} is not there: {e}")))?;
-    let inside = roots
-        .iter()
-        .filter_map(|r| std::fs::canonicalize(r).ok())
-        .any(|r| real.starts_with(&r));
-    if !inside {
+    if crate::localimport::through_link(root, rel) {
         return Err(DbError::Io(format!(
-            "{path} is not inside a library folder, so this app will not delete it"
+            "{path} is a link to {}, or lies behind one, so nothing was deleted. The file itself can be deleted where it is.",
+            crate::db::plain_path(&real.to_string_lossy())
         )));
+    }
+    if !std::fs::canonicalize(root).is_ok_and(|root| real.starts_with(root)) {
+        return Err(outside());
     }
     if !real.is_file() {
         return Err(DbError::Io(format!("{path} is not a file")));
@@ -418,13 +432,14 @@ pub fn delete_in(roots: Vec<String>, path: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-/// The roots a path is written under, and then the rest: the order to ask them
-/// in, so deleting from one drive does not wait for another that is out
-/// (D218). It decides nothing else, since any root the file is really inside
-/// will do.
-fn its_own_first(mut roots: Vec<String>, path: &Path) -> Vec<String> {
-    roots.sort_by_key(|root| !path.starts_with(root));
+/// The root a path is written under, the innermost when one is inside
+/// another, and the rest of the path.
+fn under<'a>(roots: &'a [String], path: &'a Path) -> Option<(&'a Path, &'a Path)> {
     roots
+        .iter()
+        .map(Path::new)
+        .filter_map(|root| Some((root, path.strip_prefix(root).ok()?)))
+        .min_by_key(|(_, rel)| rel.components().count())
 }
 
 /// Which kinds of a video the library already holds (#137, D139).
@@ -798,20 +813,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
-    /// D218: a delete asks the root its path is written under before the
-    /// others, one of which may be a server that has gone. A root whose name
-    /// only begins the same is one of the others.
+    /// D227: a delete takes the file it was asked about, by that file's own
+    /// name. Behind a link in the library lies a file whose name was in no
+    /// dialog, and it was that one that went.
     #[test]
-    fn a_delete_asks_its_own_root_first() {
-        let roots = || ["/server", "/stick/hp", "/stick/hp2"].map(String::from);
-        let first = |path: &str| {
-            let asked = its_own_first(roots().to_vec(), Path::new(path));
-            assert_eq!(asked.len(), 3);
-            asked[0].clone()
-        };
-        assert_eq!(first("/stick/hp2/a.mp3"), "/stick/hp2");
-        assert_eq!(first("/stick/hp/a.mp3"), "/stick/hp");
-        assert_eq!(first("/elsewhere/a.mp3"), "/server");
+    fn a_delete_does_not_go_through_a_link() {
+        let dir = scratch("delete-link");
+        let root = dir.join("Music");
+        for folder in ["Music/Songs", "Elsewhere"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let song = root.join("Songs").join("song.mp3");
+        let theirs = dir.join("Elsewhere").join("song.mp3");
+        for file in [&song, &theirs] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let links = [
+            (root.join("Songs"), root.join("Fav")),
+            (dir.join("Elsewhere"), root.join("Out")),
+            (root.clone(), dir.join("Chosen")),
+        ];
+        for (to, at) in &links {
+            crate::platform::link_folder(to, at);
+        }
+        let (mut conn, _) = fixture(&root.to_string_lossy(), 0);
+
+        for way in ["Fav", "Out"] {
+            let asked = root.join(way).join("song.mp3");
+            assert!(asked.is_file(), "the link does not work");
+            let said = delete_file(&mut conn, &asked.to_string_lossy())
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("is a link to"), "{said}");
+            assert!(song.is_file() && theirs.is_file(), "{way}");
+        }
+
+        // A root may be a link itself: it is the folder a person chose.
+        let (mut chosen, _) = fixture(&dir.join("Chosen").to_string_lossy(), 0);
+        let asked = dir.join("Chosen").join("Songs").join("song.mp3");
+        // Written under no root of this library, wherever it leads.
+        assert!(delete_file(&mut conn, &asked.to_string_lossy()).is_err());
+        assert!(song.is_file());
+        delete_file(&mut chosen, &asked.to_string_lossy()).unwrap();
+        assert!(!song.exists());
+
+        for (_, at) in &links {
+            let _ = std::fs::remove_dir(at).or_else(|_| std::fs::remove_file(at));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218: a delete asks the root its path is written under and no other,
+    /// one of which may be a server that has gone. A root whose name only
+    /// begins the same is one of the others, and of two that hold the path it
+    /// is the inner one.
+    #[test]
+    fn a_delete_asks_its_own_root_only() {
+        let roots = ["/server", "/stick/hp", "/stick/hp2", "/stick/hp/in"].map(String::from);
+        let its = |path| under(&roots, Path::new(path)).map(|(root, _)| root.to_str().unwrap());
+        assert_eq!(its("/stick/hp2/a.mp3"), Some("/stick/hp2"));
+        assert_eq!(its("/stick/hp/a.mp3"), Some("/stick/hp"));
+        assert_eq!(its("/stick/hp/in/a.mp3"), Some("/stick/hp/in"));
+        assert_eq!(its("/elsewhere/a.mp3"), None);
     }
 
     fn id_of(conn: &Connection, title: &str) -> i64 {

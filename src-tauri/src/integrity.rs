@@ -454,6 +454,45 @@ fn record(conn: &Connection, id: i64, outcome: &Outcome) -> Result<(), DbError> 
     Ok(())
 }
 
+/// Write what a pass came to, if the row still is what the pass read: at that
+/// path, unmarked, and with the fingerprint the bytes were held to. Says
+/// whether it is.
+///
+/// Invariant (D227): a verdict is written on what was read and on nothing
+/// else. A pass takes its rows some at a time and is minutes reading a film,
+/// or hours waiting for a queue of downloads. In that time a person accepts
+/// a file, or downloads it again onto the same row, or takes a track out and
+/// its id is handed to the next one that lands. By its id alone, the old
+/// file's verdict marked the good new one as damaged, and what the library
+/// offers beside such a mark is to delete it. What is dropped here is only
+/// this look: the next pass takes the row as it is then.
+///
+/// A row another pass has given these very bytes in the meantime stands.
+fn settle(conn: &Connection, row: &Row, outcome: &Outcome) -> Result<bool, DbError> {
+    let now = conn
+        .query_row(
+            "SELECT m.sha256, m.integrity IS NOT NULL FROM media m WHERE m.id = ?1",
+            [row.id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    let Some((sha, marked)) = now else {
+        return Ok(false);
+    };
+    let these_bytes = match outcome {
+        Outcome::Passed { sha256 } => sha.as_ref() == Some(sha256),
+        _ => false,
+    };
+    if marked
+        || !(sha == row.sha256 || these_bytes)
+        || file_of(conn, row.id)?.as_ref() != Some(&row.path)
+    {
+        return Ok(false);
+    }
+    record(conn, row.id, outcome)?;
+    Ok(true)
+}
+
 /// How many of the files a pass could not read its report names. The library
 /// shows them in one notice, each with its path and the system's reason, so
 /// the first three in the pass's order are named and the rest are counted.
@@ -618,8 +657,15 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
             .await
             .unwrap_or(Outcome::Unreadable("the check itself failed".into()));
             read += bytes_read(&outcome, row.size);
-            let failed = report.count(&row.path, &outcome);
-            if let Outcome::NotRead(why) = &outcome {
+            // Settled before it is counted or told: a look at a file the row
+            // no longer names is news about nothing (D227).
+            let stands = {
+                let state = app.state::<Db>();
+                let conn = state.0.lock().unwrap();
+                settle(&conn, &row, &outcome).unwrap_or(true)
+            };
+            let failed = stands && report.count(&row.path, &outcome);
+            if let (true, Outcome::NotRead(why)) = (stands, &outcome) {
                 // For whoever is running a debug build beside a console.
                 eprintln!("integrity: row {} was not read: {why}", row.id);
                 // A person is told by the report, which names the first of
@@ -634,11 +680,6 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
                 if pace == Pace::Quiet && quiet_says(&report, Moment::Found) {
                     let _ = app.emit("integrity:quiet", report.clone());
                 }
-            }
-            {
-                let state = app.state::<Db>();
-                let conn = state.0.lock().unwrap();
-                let _ = record(&conn, row.id, &outcome);
             }
             // The library reads its list of failures again for this, so it is
             // sent for the file that failed, not for every file after it.
@@ -707,7 +748,17 @@ pub fn at_import(app: &AppHandle, media_id: i64, path: &Path, expected_s: Option
     let outcome = examine(path, None, expected_s);
     let state = app.state::<Db>();
     let Ok(conn) = state.0.lock() else { return };
-    let _ = record(&conn, media_id, &outcome);
+    let _ = record_file(&conn, media_id, path, &outcome);
+}
+
+/// `record`, on a row that still names the file that was read (D227). The
+/// download that landed can have been taken out of the library while it was
+/// hashed, and its id given to the next one.
+fn record_file(conn: &Connection, id: i64, path: &Path, outcome: &Outcome) -> Result<(), DbError> {
+    if file_of(conn, id)?.as_deref() == Some(path) {
+        record(conn, id, outcome)?;
+    }
+    Ok(())
 }
 
 /// A row a check marked, for the library's line.
@@ -797,6 +848,36 @@ fn file_of(conn: &Connection, id: i64) -> Result<Option<PathBuf>, DbError> {
         .optional()?)
 }
 
+/// What a row says while a person accepts its file: where that is, what a
+/// check made of it, and whether another is on its way to take its place.
+#[derive(Debug, PartialEq)]
+struct Accepting {
+    path: PathBuf,
+    mark: Option<String>,
+    note: Option<String>,
+    coming: bool,
+}
+
+fn accepting(conn: &Connection, id: i64) -> Result<Option<Accepting>, DbError> {
+    let Some(path) = file_of(conn, id)? else {
+        return Ok(None);
+    };
+    let sql = format!(
+        "SELECT integrity, integrity_note, {} FROM media m WHERE id = ?1",
+        crate::library::COMING
+    );
+    Ok(conn
+        .query_row(&sql, [id], |r| {
+            Ok(Accepting {
+                path,
+                mark: r.get(0)?,
+                note: r.get(1)?,
+                coming: r.get(2)?,
+            })
+        })
+        .optional()?)
+}
+
 /// `accept`, reading the file with `hash`, which is `hash_file` everywhere
 /// but in a test that wants to stand where the read happens.
 fn accept_with(
@@ -808,14 +889,18 @@ fn accept_with(
     // There is one connection behind one lock, a film is minutes to hash,
     // and every window waits on that lock. So it is taken to find the file,
     // let go for the read, and taken again to write, as the pass does.
-    let found = {
-        let conn = db.0.lock().unwrap();
-        file_of(&conn, id)?
-    };
-    let Some(path) = found else {
+    let found = accepting(&db.0.lock().unwrap(), id)?;
+    let Some(was) = found else {
         return Ok(());
     };
-    let sha = hash(&path).map_err(|e| {
+    let path = &was.path;
+    if was.coming {
+        return Err(DbError::Io(format!(
+            "{} is being downloaded again, so there is nothing to take yet. Cancel that download first to keep a file you have put there.",
+            path.display()
+        )));
+    }
+    let sha = hash(path).map_err(|e| {
         DbError::Io(if path.is_file() {
             format!(
                 "{} could not be read, so it is left as it was: {e}",
@@ -829,11 +914,20 @@ fn accept_with(
     // The library carried on while the file was read. What was read is
     // written only on a row that still names that file: a row that went is
     // nothing to write on, and an id handed out again is another file's.
-    match file_of(&conn, id)? {
-        Some(now) if now == path => record(&conn, id, &Outcome::Passed { sha256: sha }),
-        Some(_) => Err(DbError::Io(format!(
-            "{} was moved in the library while it was read, so nothing was taken",
-            path.display()
+    // And only on one that says of it what it said then (D227). Download
+    // again… keeps the row and deletes the file, which this goes on reading
+    // to its end all the same, and the mark cleared then is the one that
+    // offers the download once more.
+    match accepting(&conn, id)? {
+        Some(now) if now == was => record(&conn, id, &Outcome::Passed { sha256: sha }),
+        Some(now) => Err(DbError::Io(format!(
+            "{} {} while it was read, so nothing was taken",
+            path.display(),
+            if now.path == *path {
+                "changed in the library"
+            } else {
+                "was moved in the library"
+            }
         ))),
         None => Ok(()),
     }
@@ -1863,6 +1957,129 @@ mod tests {
         assert_eq!(written(&db.0.lock().unwrap()), before);
         // A row that is not in the library is nothing to take, as before.
         accept(&db, 99).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D227: a pass holds a row for minutes, and by the time it has read the
+    /// file the row can be about another one. Its verdict is written only on
+    /// what it read.
+    #[test]
+    fn a_verdict_is_written_only_on_what_was_read() {
+        let dir = scratch("settle");
+        let conn = library(&dir);
+        for name in ["a.mp3", "b.mp3"] {
+            std::fs::write(dir.join(name), b"bytes").unwrap();
+        }
+        let start = || {
+            conn.execute("DELETE FROM media", []).unwrap();
+            row(&conn, 1, 1, "a.mp3", Some("old"), Some(1));
+            let mut pass = Pass::begin(&conn).unwrap();
+            pass.next(&conn, 32, &on_disk).unwrap().unwrap().remove(0)
+        };
+        let sql = |s: &str| conn.execute(s, []).unwrap();
+        let changed = Outcome::Changed;
+        let passed = |sha: &str| Outcome::Passed { sha256: sha.into() };
+
+        // Nothing happened meanwhile: it is written, and counted.
+        let held = start();
+        assert!(settle(&conn, &held, &changed).unwrap());
+        assert_eq!(written(&conn)[0].3.as_deref(), Some("changed"));
+
+        // Accepted, or downloaded again onto its own row: the fingerprint is
+        // the new bytes', and the old verdict is about bytes that are gone.
+        for new in [
+            "UPDATE media SET sha256 = 'new'",
+            "UPDATE media SET sha256 = NULL",
+            // Marked by another pass, or by Download again… as deleted.
+            "UPDATE media SET integrity = 'unreadable', integrity_note = 'deleted'",
+            // The id is another track's now, never hashed or hashed alike.
+            "UPDATE media SET relpath = 'b.mp3'",
+            "DELETE FROM media",
+        ] {
+            for outcome in [&changed, &passed("old")] {
+                let held = start();
+                sql(new);
+                let before = written(&conn);
+                assert!(!settle(&conn, &held, outcome).unwrap(), "{new}");
+                assert_eq!(written(&conn), before, "{new}");
+            }
+        }
+
+        // Another pass got there first with the same bytes: that is the same
+        // news, and it stands.
+        conn.execute("DELETE FROM media", []).unwrap();
+        row(&conn, 1, 1, "a.mp3", None, None);
+        let mut pass = Pass::begin(&conn).unwrap();
+        let held = pass.next(&conn, 32, &on_disk).unwrap().unwrap().remove(0);
+        sql("UPDATE media SET sha256 = 'these'");
+        assert!(settle(&conn, &held, &passed("these")).unwrap());
+        assert!(!settle(&conn, &held, &passed("others")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D227: a film taken out of the library while it is hashed as it lands,
+    /// and its id given to the song that landed next.
+    #[test]
+    fn a_landing_is_fingerprinted_on_its_own_row_only() {
+        let dir = scratch("landing");
+        let conn = library(&dir);
+        row(&conn, 1, 1, "song.mp3", Some("song's"), Some(1));
+        let film = Outcome::Passed {
+            sha256: "film's".into(),
+        };
+        let before = written(&conn);
+        record_file(&conn, 1, &dir.join("film.mp4"), &film).unwrap();
+        record_file(&conn, 2, &dir.join("film.mp4"), &film).unwrap();
+        assert_eq!(written(&conn), before);
+        record_file(&conn, 1, &dir.join("song.mp3"), &film).unwrap();
+        assert_eq!(written(&conn)[0].1.as_deref(), Some("film's"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D220, D227: Download again… deletes the file and keeps the row, and a
+    /// file open for reading is read to its end after that. The mark it left
+    /// is what offers the download once more, so an Accept that was still
+    /// reading must not clear it.
+    #[test]
+    fn accept_does_not_clear_the_mark_of_a_file_deleted_under_it() {
+        let dir = scratch("accept-again");
+        let db = Db(Mutex::new(library(&dir)));
+        std::fs::write(dir.join("song.mp3"), b"bytes").unwrap();
+        let sql = |s: &str| db.0.try_lock().unwrap().execute(s, []).unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "song.mp3", Some("was"), Some(1));
+            record(&conn, 1, &Outcome::Changed).unwrap();
+        }
+        let queue = || {
+            sql("UPDATE media SET integrity = 'unreadable', integrity_note = 'deleted'");
+            sql(
+                "INSERT INTO jobs (url, status, replaces, created_at, updated_at)
+                 VALUES ('https://x', 'queued', 1, 0, 0)",
+            );
+        };
+        let mark = || written(&db.0.try_lock().unwrap()).remove(0);
+
+        let why = accept_with(&db, 1, |path| {
+            let sha = hash_file(path);
+            queue();
+            sha
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(why.contains("changed in the library while"), "{why}");
+        assert_eq!(mark().3.as_deref(), Some("unreadable"));
+
+        // Pressed while that download is on its way: nothing is read.
+        let why = accept_with(&db, 1, |_| panic!("read for nothing"))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("is being downloaded again"), "{why}");
+
+        // Cancelled, and a file put back by hand: that one can be taken.
+        sql("DELETE FROM jobs");
+        accept(&db, 1).unwrap();
+        assert_eq!(mark().3, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
