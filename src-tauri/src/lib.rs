@@ -1391,11 +1391,18 @@ fn get_concurrency(app: AppHandle) -> usize {
     db::concurrency(&conn)
 }
 
+/// How many downloads run at once. The runner is woken for it: with every
+/// slot taken it sleeps until one frees, and a person who raised the number
+/// saw nothing start until a film had ended (D222).
 #[tauri::command]
 fn set_concurrency(app: AppHandle, n: usize) -> Result<(), db::DbError> {
-    let state = app.state::<Db>();
-    let conn = state.0.lock().unwrap();
-    db::set_setting(&conn, "download.concurrency", &n.clamp(1, 4).to_string())
+    {
+        let state = app.state::<Db>();
+        let conn = state.0.lock().unwrap();
+        db::set_setting(&conn, "download.concurrency", &n.clamp(1, 4).to_string())?;
+    }
+    app.state::<jobs::RunnerHandle>().notify.notify_one();
+    Ok(())
 }
 
 /// Shuffle and repeat (#115, D97). The library holds them while it runs and
