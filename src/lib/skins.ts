@@ -14,7 +14,8 @@ import chrome2 from "../../skins/eyewall/chrome@2x.png";
 import purricaneManifest from "../../skins/purricane/manifest.json";
 import purricane1 from "../../skins/purricane/chrome.png";
 import purricane2 from "../../skins/purricane/chrome@2x.png";
-import { parseSkin, type Skin, type WindowName } from "./skin";
+import { overCap, parseSkin, type Skin, type WindowName } from "./skin";
+import { openSheets } from "./skinsheet";
 import { blindToggles, wszManifest, WSZ_GENERATION, type Toggle } from "./wsz";
 import {
   canMove,
@@ -58,7 +59,7 @@ const PURRICANE_FILES: Record<string, string> = {
 
 /** The skins inside the app, by id. Nothing on disk can take these ids
  * (`skins.rs` SHIPPED), so an id here is always this skin. */
-const SHIPPED: Record<string, Omit<Wearable, "id" | "instead">> = {
+const SHIPPED: Record<string, Wearable> = {
   eyewall: { skin: EYEWALL, resolve: eyewallFile },
   purricane: {
     skin: PURRICANE,
@@ -75,75 +76,110 @@ export function isShipped(id: string): boolean {
   return Object.hasOwn(SHIPPED, id);
 }
 
-/** A skin ready to load: its art, where each sheet's file lives, and why it
- * is not the skin that was asked for, when it is not. */
+/** A skin ready to load: its art, and where each sheet's file lives. */
 export type Wearable = {
-  id: string;
   skin: Skin;
   resolve: (file: string) => string;
-  /** The skin the person chose, and what went wrong reading it. */
-  instead?: { id: string; reason: string };
 };
 
+/** Which skin the person has picked (#107). With no backend (a browser, a
+ * test) the shipped skin is the only one there. */
+export function pickedSkin(): Promise<string> {
+  return invoke<string>("get_skin").catch(() => "eyewall");
+}
+
 /**
- * The skin the person is wearing (#107). Eyewall is bundled and always the
- * fallback: a skin that will not parse, or a folder that has gone from disk,
- * leaves the windows dressed rather than bare, and says why in the console.
- * An imported skin's sheets come over the asset protocol, which is scoped to
- * the app's own data directories (`tauri.conf.json`).
+ * The skin the person is wearing (#107), for a window that only takes its
+ * colours. One that will not parse, or whose folder has gone from disk, leaves
+ * that window as it leaves the classic ones (D225), with the skin it has, which
+ * it hands in as `on`. Eyewall is bundled and is what it has at first.
  */
-export async function currentSkin(): Promise<Wearable> {
-  let id = "eyewall";
+export async function currentSkin(on: Skin = EYEWALL): Promise<Skin> {
+  const id = await pickedSkin();
   try {
-    id = await invoke<string>("get_skin");
-  } catch {
-    // No backend (a browser, a test): the shipped skin is the only one there.
-    return { id, skin: EYEWALL, resolve: eyewallFile };
-  }
-  if (isShipped(id)) return { id, ...SHIPPED[id] };
-  try {
-    const on = await invoke<SkinOnDisk>("read_skin", { id });
-    const own = (file: string) => convertFileSrc(`${on.dir}/${file}`);
-    const written = JSON.parse(on.manifest) as { generator?: number };
-    // A manifest is not the skin, it is what this importer made of it, so an
-    // importer that has learned something rebuilds it from the art rather
-    // than leaving a person with what an older one managed (D107). The same
-    // path catches a manifest that no longer parses at all.
-    // Only a manifest the .wsz importer wrote carries `generator` (D107). A
-    // made skin or a hand-written one has none and is worn as it is: rebuilding
-    // it would re-import art it never came from (#131).
-    const stale = typeof written.generator === "number" && written.generator !== WSZ_GENERATION;
-    // A made skin is made again from Eyewall's current layout every time it is
-    // worn, so it has whatever Eyewall has now (D124), and the folder is
-    // brought up to date when that changed anything.
-    const again = remade(written as Record<string, any>);
-    if (again) {
-      const json = JSON.stringify(again, null, 1);
-      if (json !== on.manifest) {
-        await invoke("write_skin_manifest", { id, json }).catch(() => {});
-        console.info(`${id}: made skin brought up to Eyewall's current layout`);
-      }
-    }
-    const parsed = again ? parseSkin(again) : stale ? await rebuild(id, on, "an older import") : parseSkin(written);
-    for (const w of parsed.warnings) console.warn(`${id}: ${w}`);
-    // And it wears Eyewall's sheets as they are now, not the copies made with
-    // it (D126): a layout from today on a sheet from the day it was made
-    // reads sprites that have since moved or changed strength. The copies stay
-    // in the folder, so the folder is still a whole skin wherever it goes.
-    // Its picture's address carries the sheet's shape (D127): the same file
-    // name redrawn taller must not be answered from the webview's cache of
-    // the shorter one, which would refuse the skin for sprites past its end.
-    const shape = again ? pictureOf(again) : null;
-    const resolve = again
-      ? (file: string) =>
-          FILES[file] ?? (file.startsWith("picture") ? `${own(file)}?sheet=${shape!.sheet}.${shape!.top}` : own(file))
-      : own;
-    return { id, skin: parsed.skin, resolve };
+    return (await readSkin(id)).skin;
   } catch (e) {
-    const reason = e instanceof Error ? e.message : String(e);
-    console.error(`skin "${id}" could not be worn; wearing Eyewall instead:`, e);
-    return { id: "eyewall", skin: EYEWALL, resolve: eyewallFile, instead: { id, reason } };
+    console.error(`skin "${id}" could not be read; keeping the colours of ${on.name}:`, e);
+    return on;
   }
+}
+
+/**
+ * A skin's folder and its manifest, as Rust has them. A manifest is written
+ * straight over the old one, and at the first launch after Eyewall or the
+ * importer changed, every window writes it as it opens (D107, D124). So a read
+ * can land inside another window's write and come back cut short, and cut
+ * short it never parses. That is a moment, not a broken skin, and it is given
+ * a few more before it is believed: what is refused at launch loses its place
+ * as the skin that is on (D225).
+ */
+async function onDisk(id: string): Promise<{ on: SkinOnDisk; written: Record<string, any> }> {
+  for (let left = 3; ; left--) {
+    const on = await invoke<SkinOnDisk>("read_skin", { id });
+    try {
+      return { on, written: JSON.parse(on.manifest) ?? {} };
+    } catch (e) {
+      if (left === 0) throw e;
+    }
+    await new Promise((again) => setTimeout(again, 50));
+  }
+}
+
+/**
+ * Read a skin, by id, as a window will wear it. Throws the reason when it
+ * cannot be read or its manifest is refused. An imported skin's sheets come
+ * over the asset protocol, which is scoped to the app's own data directories
+ * (`tauri.conf.json`).
+ */
+export async function readSkin(id: string): Promise<Wearable> {
+  if (isShipped(id)) return SHIPPED[id];
+  const { on, written } = await onDisk(id);
+  const own = (file: string) => convertFileSrc(`${on.dir}/${file}`);
+  // A manifest is not the skin, it is what this importer made of it, so an
+  // importer that has learned something rebuilds it from the art rather
+  // than leaving a person with what an older one managed (D107).
+  // Only a manifest the .wsz importer wrote carries `generator` (D107). A
+  // made skin or a hand-written one has none and is worn as it is: rebuilding
+  // it would re-import art it never came from (#131).
+  const stale = typeof written.generator === "number" && written.generator !== WSZ_GENERATION;
+  // A made skin is made again from Eyewall's current layout every time it is
+  // worn, so it has whatever Eyewall has now (D124), and the folder is
+  // brought up to date when that changed anything.
+  const again = remade(written);
+  if (again) {
+    const json = JSON.stringify(again, null, 1);
+    if (json !== on.manifest) {
+      await invoke("write_skin_manifest", { id, json }).catch(() => {});
+      console.info(`${id}: made skin brought up to Eyewall's current layout`);
+    }
+  }
+  const parsed = again ? parseSkin(again) : stale ? await rebuild(id, on, "an older import") : parseSkin(written);
+  for (const w of parsed.warnings) console.warn(`${id}: ${w}`);
+  // And it wears Eyewall's sheets as they are now, not the copies made with
+  // it (D126): a layout from today on a sheet from the day it was made
+  // reads sprites that have since moved or changed strength. The copies stay
+  // in the folder, so the folder is still a whole skin wherever it goes.
+  // Its picture's address carries the sheet's shape (D127): the same file
+  // name redrawn taller must not be answered from the webview's cache of
+  // the shorter one, which would refuse the skin for sprites past its end.
+  const shape = again ? pictureOf(again) : null;
+  const resolve = again
+    ? (file: string) =>
+        FILES[file] ?? (file.startsWith("picture") ? `${own(file)}?sheet=${shape!.sheet}.${shape!.top}` : own(file))
+    : own;
+  return { skin: parsed.skin, resolve };
+}
+
+/**
+ * Whether a skin can be worn, found out before anything wears it: read as a
+ * window reads it, every sheet opened and measured, and nothing drawn. Throws
+ * the reason. A shipped skin is not asked: it is what a refusal falls back
+ * to, so nothing may stand between a person and it.
+ */
+export async function checkSkin(id: string): Promise<void> {
+  if (isShipped(id)) return;
+  const { skin, resolve } = await readSkin(id);
+  await openSheets(skin, resolve);
 }
 
 /** What Rust hands back for a skin on disk: its manifest, its folder, and
@@ -190,32 +226,14 @@ async function rebuild(id: string, on: SkinOnDisk, why: string) {
  * since it is the one that will draw them.
  *
  * A file that will not decode is left out rather than guessed at; the caller
- * then keeps every rectangle for it, and `parseSkin` refuses the skin with
+ * then keeps every rectangle for it, and `checkSkin` refuses the skin with
  * the reason, which is the honest outcome for art nothing can read.
  */
 export async function measureSheets(dir: string, files: string[]): Promise<Record<string, [number, number]>> {
-  return measure(
-    dir,
-    files.filter((f) => f.endsWith(".bmp")),
-  );
-}
-
-/**
- * The size of every sheet a native manifest names, in the form the bounds
- * check takes (#146). A painted or zipped `hp-skin/1` skin is checked against
- * its own art before it is worn, as an import is, so a rectangle past the end
- * of a sheet is a refusal with a reason rather than a skin that falls back
- * to Eyewall the moment it is picked.
- */
-export async function sheetSizes(dir: string, files: string[]): Promise<Record<string, { w: number; h: number }>> {
-  const sizes = await measure(dir, files);
-  return Object.fromEntries(Object.entries(sizes).map(([f, [w, h]]) => [f, { w, h }]));
-}
-
-async function measure(dir: string, files: string[]): Promise<Record<string, [number, number]>> {
   const sizes: Record<string, [number, number]> = {};
   await Promise.all(
     files
+      .filter((f) => f.endsWith(".bmp"))
       .map(
         (f) =>
           new Promise<void>((done) => {
@@ -242,8 +260,7 @@ async function measure(dir: string, files: string[]): Promise<Record<string, [nu
 export async function skinNotes(id: string): Promise<string[]> {
   if (isShipped(id)) return [];
   try {
-    const on = await invoke<SkinOnDisk>("read_skin", { id });
-    const notes = (JSON.parse(on.manifest) as { notes?: unknown }).notes;
+    const { notes } = (await onDisk(id)).written;
     return Array.isArray(notes) ? notes.filter((n): n is string => typeof n === "string") : [];
   } catch {
     return [];
@@ -286,8 +303,7 @@ async function readyOnce(id: string): Promise<{ at: PicturePlace | null; redrawn
   const none = { at: null, redrawn: false };
   if (isShipped(id)) return none;
   try {
-    const on = await invoke<SkinOnDisk>("read_skin", { id });
-    const written = JSON.parse(on.manifest) as Record<string, any>;
+    const { on, written } = await onDisk(id);
     if (typeof written.maker !== "number") return none;
     let p = pictureOf(written);
     let redrawn = false;
@@ -307,8 +323,7 @@ async function readyOnce(id: string): Promise<{ at: PicturePlace | null; redrawn
 /** Move a made skin's picture (D127). Only the manifest changes; the windows
  * wear it when they next read it, which `set_skin` asks them to. */
 export async function placePicture(id: string, at: PicturePlace): Promise<void> {
-  const on = await invoke<SkinOnDisk>("read_skin", { id });
-  const written = JSON.parse(on.manifest) as Record<string, any>;
+  const { written } = await onDisk(id);
   const again = remade(written, { ...pictureOf(written), at });
   if (!again) throw new Error(`${id} is not a skin made from a picture`);
   // The same validator every skin goes through, before it is written.
@@ -358,13 +373,19 @@ async function giveRoom(id: string, on: SkinOnDisk, written: Record<string, any>
   return p;
 }
 
+/** An image to draw and read back, so one over the cap is refused here: these
+ * are read before the skin they belong to has been checked. */
 function picture(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     // The asset protocol is another origin; a CORS-clean image is one a
     // canvas can read back (skinsheet.ts).
     img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
+    img.onload = () => {
+      const [w, h] = [img.naturalWidth, img.naturalHeight];
+      if (overCap(w, h)) reject(new Error(`picture sheet is ${w}x${h}, over the cap`));
+      else resolve(img);
+    };
     img.onerror = () => reject(new Error(`picture sheet failed to decode: ${url.slice(0, 64)}`));
     img.src = url;
   });

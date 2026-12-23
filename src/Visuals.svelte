@@ -7,7 +7,9 @@
   import { Channel, invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { applyTheme, isWearable, rampWorn, type ThemeName } from "./lib/theme";
+  import type { Skin } from "./lib/skin";
   import { currentSkin } from "./lib/skins";
+  import { turns } from "./lib/wearing";
   import { Flow } from "./lib/flow";
   import { Fractal } from "./lib/fractal";
   import type { Visual } from "./lib/gl";
@@ -85,12 +87,19 @@
     }
   }
 
+  // Newest wins: two changes close together can be read back in either order.
+  const turn = turns();
+  // The skin these colours are from, kept when the next cannot be read.
+  let worn: Skin | undefined;
   function loadColours() {
+    const latest = turn();
     const asked = invoke<string>("get_theme").catch(() => "eyewall");
-    Promise.all([currentSkin(), asked]).then(([w, t]) => {
+    Promise.all([currentSkin(worn), asked]).then(([skin, t]) => {
+      if (!latest()) return;
+      worn = skin;
       const theme: ThemeName = isWearable(t) ? t : "eyewall";
       applyTheme(theme);
-      const ramp = rampWorn(w.skin, theme);
+      const ramp = rampWorn(skin, theme);
       for (const v of Object.values(visuals)) v.setRamp(ramp);
     });
   }

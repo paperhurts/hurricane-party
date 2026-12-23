@@ -13,7 +13,7 @@
 // (https://github.com/captbaritone/webamp), MIT, Copyright (c) 2015 Jordan
 // Eldredge — see THIRD-PARTY.md. The window positions are the classic
 // layout, the same coordinates `docs/skin-manifest.md` uses in its example.
-import { SkinError } from "./skin";
+import { glyphRoom, SkinError } from "./skin";
 import { colorsFor, viscolor as themeRamp } from "./theme";
 
 /** x, y, w, h inside a sheet, as the classic format lays them out. */
@@ -390,7 +390,7 @@ export function paletteFrom(pledit: Record<string, string>): Record<string, stri
  * this number moves on (D107). Bump it whenever the mapping changes what it
  * writes for the same art.
  */
-export const WSZ_GENERATION = 6;
+export const WSZ_GENERATION = 7;
 
 /** What a classic skin draws that this app does not use (D110). Not a fault
  * in the skin and not one in this app: the format is another program's
@@ -453,10 +453,16 @@ export function wszManifest(input: WszInput): { manifest: Record<string, unknown
   if (input.viscolor && !ramp) warnings.push("VISCOLOR.TXT has no colours in it: the analyser keeps the theme's ramp");
 
   const fonts: Record<string, unknown> = {};
-  if (has("text")) fonts.chrome = { type: "bitmap", sheet: "text", glyphSize: [5, 6], map: TEXT_MAP };
-  if (has("numbers")) {
-    fonts.time = { type: "bitmap", sheet: "numbers", glyphSize: [9, 13], map: NUMBERS_MAP, tracking: 3 };
-  }
+  // A font claims a glyph for every character of its map, so the map stops
+  // where the sheet does, like the rest of what is written here (D106, D225).
+  // It looks the same: a character with no glyph keeps an empty box (D104),
+  // which is what one past the end of the sheet was.
+  const bitmap = (sheet: string, glyphSize: [number, number], map: string) => {
+    const size = input.sizes?.[sheets[sheet]];
+    return { type: "bitmap", sheet, glyphSize, map: size ? map.slice(0, glyphRoom(size, glyphSize)) : map };
+  };
+  if (has("text")) fonts.chrome = bitmap("text", [5, 6], TEXT_MAP);
+  if (has("numbers")) fonts.time = { ...bitmap("numbers", [9, 13], NUMBERS_MAP), tracking: 3 };
 
   const windows: Record<string, WindowJson> = {
     main: mainWindow(sheets, fonts, warnings),

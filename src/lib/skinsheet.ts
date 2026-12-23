@@ -9,7 +9,16 @@
 // whole loading story: the shipped skin's sheets are bundled by Vite, an
 // imported one's (#107) come through the asset protocol.
 
-import { checkSheetBounds, type Scale, type Skin, SkinError, sheetFor, type SpriteRef, type Token } from "./skin";
+import {
+  checkSheetBounds,
+  sayProblems,
+  type Scale,
+  type Skin,
+  SkinError,
+  sheetFor,
+  type SpriteRef,
+  type Token,
+} from "./skin";
 
 export type Slice = {
   /** A data: URL of just this sprite, at `scale` pixels per logical pixel. */
@@ -34,8 +43,9 @@ export type LoadedSkin = {
 
 type Sheet = { canvas: HTMLCanvasElement; scale: Scale };
 
-function decode(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
+/** An image at a URL, or null when nothing here can read it. */
+function openImage(url: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
     const img = new Image();
     // An imported skin's sheets arrive over the asset protocol, which is a
     // different origin from the window (`http://asset.localhost` on Windows).
@@ -47,46 +57,59 @@ function decode(url: string): Promise<HTMLImageElement> {
     // started without it. Harmless for the shipped skin's data: URLs.
     img.crossOrigin = "anonymous";
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new SkinError(`sheet failed to decode: ${url.slice(0, 64)}`));
+    img.onerror = () => resolve(null);
     img.src = url;
   });
 }
 
 /**
- * Decode every sheet a skin needs at this device pixel ratio and check every
- * sprite against the pixels that arrived. A skin that fails is refused whole
- * (skin-manifest.md, Validation); nothing is cut before the check passes.
+ * Open every sheet a skin lists and check the skin against them. A skin that
+ * fails is refused whole (skin-manifest.md, Validation), and nothing has been
+ * drawn by then: an image knows its size from its file's header, and it is
+ * the canvas made to fit it that can ask for gigabytes.
  *
  * `resolve` turns a sheet file name from the manifest into a URL the
  * webview may load.
  */
+export async function openSheets(
+  skin: Skin,
+  resolve: (file: string) => string,
+): Promise<Map<string, HTMLImageElement>> {
+  const images = new Map<string, HTMLImageElement>();
+  const sizes: Record<string, { w: number; h: number }> = {};
+  // Every file the skin lists is opened and measured, not only the one
+  // this screen draws: a rect must lie inside its sheet at every scale
+  // (skin-manifest.md), and a short 2x file is a broken skin on a 1x
+  // screen too, not a surprise saved for the next monitor. They are small.
+  for (const file of new Set(Object.values(skin.sheets).flatMap((per) => Object.values(per)))) {
+    const img = await openImage(resolve(file));
+    if (!img) continue;
+    images.set(file, img);
+    sizes[file] = { w: img.naturalWidth, h: img.naturalHeight };
+  }
+  const problems = checkSheetBounds(skin, sizes);
+  if (problems.length) throw new SkinError(sayProblems(problems));
+  return images;
+}
+
+/** Open a skin's sheets, draw the ones this device pixel ratio uses, and hand
+ * back what cuts them into sprites. */
 export async function loadSkin(
   skin: Skin,
   resolve: (file: string) => string,
   dpr: number = window.devicePixelRatio,
 ): Promise<LoadedSkin> {
+  const images = await openSheets(skin, resolve);
   const sheets = new Map<string, Sheet>();
-  const sizes: Record<string, { w: number; h: number }> = {};
-  for (const [name, per] of Object.entries(skin.sheets)) {
-    // Every file the skin lists is decoded and measured, not only the one
-    // this screen draws: a rect must lie inside its sheet at every scale
-    // (skin-manifest.md), and a short 2x file is a broken skin on a 1x
-    // screen too, not a surprise saved for the next monitor. They are small.
-    const chosen = sheetFor(skin, name, dpr);
-    for (const file of new Set(Object.values(per))) {
-      const img = await decode(resolve(file));
-      sizes[file] = { w: img.naturalWidth, h: img.naturalHeight };
-      if (file === chosen.file) {
-        const canvas = document.createElement("canvas");
-        canvas.width = img.naturalWidth;
-        canvas.height = img.naturalHeight;
-        canvas.getContext("2d")!.drawImage(img, 0, 0);
-        sheets.set(name, { canvas, scale: chosen.scale });
-      }
-    }
+  for (const name of Object.keys(skin.sheets)) {
+    const { file, scale } = sheetFor(skin, name, dpr);
+    const img = images.get(file)!;
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext("2d")!.drawImage(img, 0, 0);
+    sheets.set(name, { canvas, scale });
   }
-  const problems = checkSheetBounds(skin, sizes);
-  if (problems.length) throw new SkinError(`skin "${skin.name}" refused:\n  ${problems.join("\n  ")}`);
 
   const cache = new Map<string, Slice>();
   return {

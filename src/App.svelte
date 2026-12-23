@@ -5,7 +5,8 @@
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
   import { applyTheme, isWearable, type Wearable } from "./lib/theme";
-  import { readyPicture } from "./lib/skins";
+  import { checkSkin, readyPicture } from "./lib/skins";
+  import { reasonOf, type Refused, sayRefused } from "./lib/wearing";
   import { alertsStale, issued, readout, type RadarStatus } from "./lib/radar";
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
@@ -111,7 +112,7 @@
   // followed here: the library's own colours, and Cone's line.
   let theme = $state<Wearable>("eyewall");
   // The skin the classic windows wear, followed so a skin that will not load
-  // can be put back to Eyewall from here, the window that says why.
+  // can be put back from here, the window that says why.
   let skin = $state("eyewall");
   let wantVideo = $state(false);
   let roots = $state<Root[]>([]);
@@ -545,6 +546,21 @@
     await refreshQueue();
   }
 
+  /**
+   * A skin the classic windows could not wear (#107, D225). They keep the one
+   * they had, or Eyewall at launch; this is the window that can say why, and
+   * the pick is put back to what they wear. All three report the same
+   * failure, so the first to arrive does it and the others name a skin that
+   * is not picked any more.
+   */
+  function skinRefused(r: Refused) {
+    if (r.id !== skin) return;
+    notice = sayRefused(r);
+    if (r.kept === r.id) return;
+    skin = r.kept;
+    invoke("set_skin", { id: r.kept }).catch(() => {});
+  }
+
   onMount(() => {
     applyTheme("eyewall");
     refreshJobs();
@@ -564,6 +580,10 @@
       const ready = await readyPicture(s);
       // The windows opened wearing it before its sheet was given room: again.
       if (ready.redrawn) await invoke("set_skin", { id: s });
+      // Looked at from here as well (D225). The windows are in Eyewall by now
+      // if they could not wear it, but one that said so before this window was
+      // listening was never heard, and the next launch went the same way.
+      await checkSkin(s).catch((e) => skinRefused({ id: s, reason: reasonOf(e), kept: "eyewall" }));
     });
     // The switches as they were left (#115). Tell the playlist window once
     // they are known, since it may already have asked.
@@ -686,16 +706,7 @@
       listen<{ label: string; to: string }[]>("library-moved", (e) => {
         notice = e.payload.map((m) => `${m.label} is at ${m.to} now, where its drive came back.`).join(" ");
       }),
-      // A skin that will not load (#107). The classic windows fall back to
-      // Eyewall so they are never bare; this is the window that can say why,
-      // and the one the skin was chosen from. All three report the same
-      // failure, so the first one to arrive sets the picker straight.
-      listen<{ id: string; reason: string }>("skin:failed", (e) => {
-        if (skin === "eyewall") return;
-        notice = `${e.payload.id} could not be worn, so the windows kept Eyewall: ${e.payload.reason}`;
-        skin = "eyewall";
-        invoke("set_skin", { id: "eyewall" }).catch(() => {});
-      }),
+      listen<Refused>("skin:failed", (e) => skinRefused(e.payload)),
       // The classic playlist window mirrors the list showing here. It asks
       // once on mount, in case the first broadcast went out before it had a
       // listener, and sends its clicks back here so the audio/video branch
