@@ -32,7 +32,7 @@ describe("something dropped on a page (D219)", () => {
   });
 
   it("goes into a text field when it is text, and never when it is a file", () => {
-    for (const type of ["text", "search", "url", "textarea"]) {
+    for (const type of ["text", "search", "url", "number", "textarea"]) {
       expect(drag("drop", LINK, { type }).refused, type).toBe(false);
       expect(drag("drop", FILE, { type }).refused, type).toBe(true);
       // A picture out of a browser.

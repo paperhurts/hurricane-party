@@ -11,7 +11,7 @@
  */
 
 /** The kinds of field a drop types into. A slider or a checkbox takes nothing. */
-const TYPED = ["text", "search", "url", "textarea"];
+const TYPED = ["text", "search", "url", "number", "textarea"];
 
 type Field = { type?: unknown; readOnly?: boolean; disabled?: boolean };
 
