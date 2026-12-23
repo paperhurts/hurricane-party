@@ -11,7 +11,7 @@
 //! domain sockets it is a socket at `hp_control::socket_path` for the name,
 //! in `$XDG_RUNTIME_DIR` (#187): the paths control-api.md has named since
 //! protocol 1 was frozen (D151). A listener is made once and accepts each
-//! client in turn on both.
+//! client in turn on both, and lets in this user's programs alone (D217).
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -31,13 +31,30 @@ pub struct ListenOptions {
     pub out_buffer: u32,
 }
 
-pub use imp::{endpoint, listen, Listener};
+pub use imp::{endpoint, knock, listen, Listener};
 
 #[cfg(windows)]
 mod imp {
     use super::{Conn, ListenOptions};
     use std::io;
-    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use std::os::windows::io::AsRawHandle;
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE, HLOCAL,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
     /// The pipe, with an instance always waiting. An instance serves one
     /// client, so the next is created as each one connects, *before* it is
@@ -48,12 +65,110 @@ mod imp {
         opts: ListenOptions,
     }
 
-    fn instance(name: &str, opts: ListenOptions) -> io::Result<NamedPipeServer> {
+    /// This user's SID, as text: the one the process runs as.
+    fn me() -> io::Result<String> {
+        let mut token = HANDLE::default();
+        // SAFETY: the pseudo-handle for this process needs no closing, and the
+        // token is written to the stack.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
+        // A `TOKEN_USER` with the SID it points at behind it, in `u64`s so it
+        // is aligned. A SID is at most 68 bytes.
+        let mut buf = [0u64; 16];
+        let mut used = 0u32;
+        // SAFETY: the buffer and its length in bytes are ours, and the token
+        // is open for the call and closed after it.
+        let got = unsafe {
+            let got = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                size_of_val(&buf) as u32,
+                &mut used,
+            );
+            let _ = CloseHandle(token);
+            got
+        };
+        got?;
+        let mut text = PWSTR::null();
+        // SAFETY: the call above filled the buffer with a `TOKEN_USER`, which
+        // lives until this function returns. The text is Windows' own
+        // allocation, copied out and given back.
+        unsafe {
+            let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+            ConvertSidToStringSidW(user.User.Sid, &mut text)?;
+            let sid = text.to_string();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            sid.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        }
+    }
+
+    /// Who may open a pipe, as Windows writes it down: `P`, nothing inherited,
+    /// and one entry, everything (`FA`) for this user. Not SYSTEM, which
+    /// nothing here needs. Without one a pipe gets Windows' default, which
+    /// lets every account on the machine read it, so another person signed in
+    /// could listen to what is played, and hold open the instance a client is
+    /// about to be given.
+    ///
+    /// `FA` holds the right to make further instances of the name, so that is
+    /// this user's alone as well: nobody else can put a server of their own
+    /// behind it.
+    pub(super) fn only_me() -> io::Result<String> {
+        Ok(format!("D:P(A;;FA;;;{})", me()?))
+    }
+
+    /// One instance of the pipe. The `first` one takes the name, and is
+    /// refused when anything holds it already: without that a program that
+    /// made the name before us is joined rather than noticed, and clients are
+    /// shared out between it and us, or are all its own.
+    pub(super) fn instance(
+        name: &str,
+        opts: ListenOptions,
+        first: bool,
+    ) -> io::Result<NamedPipeServer> {
         let mut o = ServerOptions::new();
+        // No client from another machine: tokio's default, said here because
+        // it is a promise of the protocol's (D9).
+        o.first_pipe_instance(first).reject_remote_clients(true);
         if opts.out_buffer > 0 {
             o.out_buffer_size(opts.out_buffer);
         }
-        o.create(name)
+        let mut who = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the string is NUL-terminated and outlives the call. What
+        // comes back is Windows' own allocation, given back below.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(only_me()?),
+                SDDL_REVISION_1,
+                &mut who,
+                None,
+            )
+        }?;
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: who.0,
+            bInheritHandle: false.into(),
+        };
+        // SAFETY: `attributes` is a whole SECURITY_ATTRIBUTES, and it and the
+        // descriptor it points at are there for the call. Windows copies the
+        // descriptor.
+        let made = unsafe {
+            let made = o.create_with_security_attributes_raw(name, (&raw mut attributes).cast());
+            LocalFree(Some(HLOCAL(who.0)));
+            made
+        };
+        made.map_err(|e| {
+            let held = [ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY]
+                .iter()
+                .any(|c| e.raw_os_error() == Some(c.0 as i32));
+            if first && held {
+                io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("another program holds {name}"),
+                )
+            } else {
+                e
+            }
+        })
     }
 
     /// What a client opens: on Windows, the pipe's name itself.
@@ -61,11 +176,36 @@ mod imp {
         name.to_string()
     }
 
+    /// Connect as a client, to ask the player there to come forward (D217).
+    ///
+    /// Its process is given this one's right to take the foreground first.
+    /// This one was just started by the person, so Windows lets it come to
+    /// the front, and lets it pass that on (`AllowSetForegroundWindow`); the
+    /// player, which the person last touched a while ago, would only have its
+    /// taskbar button flash (D56).
+    ///
+    /// The server learns who we are and may not act as us
+    /// (`SECURITY_IDENTIFICATION`): the name could be held by anyone.
+    pub async fn knock(name: &str) -> io::Result<Conn> {
+        let client = ClientOptions::new()
+            .security_qos_flags(SECURITY_IDENTIFICATION.0)
+            .open(name)?;
+        let mut pid = 0u32;
+        // SAFETY: a query on a handle that is open for the call, answered on
+        // the stack, and a call that takes only that answer.
+        unsafe {
+            if GetNamedPipeServerProcessId(HANDLE(client.as_raw_handle()), &mut pid).is_ok() {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+        }
+        Ok(Box::new(client))
+    }
+
     /// Create the first instance of `name`, ready for a client. Created
     /// *before* the caller replies with the name.
     pub fn listen(name: &str, opts: ListenOptions) -> io::Result<Listener> {
         Ok(Listener {
-            waiting: instance(name, opts)?,
+            waiting: instance(name, opts, true)?,
             name: name.to_string(),
             opts,
         })
@@ -77,10 +217,10 @@ mod imp {
         /// on a good one.
         pub async fn accept(&mut self) -> io::Result<Conn> {
             if let Err(e) = self.waiting.connect().await {
-                self.waiting = instance(&self.name, self.opts)?;
+                self.waiting = instance(&self.name, self.opts, false)?;
                 return Err(e);
             }
-            let next = instance(&self.name, self.opts)?;
+            let next = instance(&self.name, self.opts, false)?;
             Ok(Box::new(std::mem::replace(&mut self.waiting, next)))
         }
     }
@@ -146,6 +286,13 @@ mod imp {
         path_of(name).to_string_lossy().into_owned()
     }
 
+    /// Connect as a client, to ask the player there to come forward (D217).
+    pub async fn knock(name: &str) -> io::Result<Conn> {
+        Ok(Box::new(
+            tokio::net::UnixStream::connect(path_of(name)).await?,
+        ))
+    }
+
     /// Bind the socket for `name`, ready for clients, before the caller
     /// replies with it. A socket left at the path by a player that did not
     /// shut down (a power cut, a kill) is taken over; one that a running
@@ -199,6 +346,154 @@ mod imp {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer};
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+    /// A name of this test's own, so a player running beside the tests is
+    /// not touched.
+    fn name(what: &str) -> String {
+        format!(r"\\.\pipe\hp-test-{}-{what}", std::process::id())
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        tauri::async_runtime::block_on(f)
+    }
+
+    /// A descriptor's own allocation, as text, and given back.
+    fn text_of(sd: PSECURITY_DESCRIPTOR) -> String {
+        let mut text = PWSTR::null();
+        // SAFETY: the caller hands over a descriptor Windows allocated; both
+        // it and the text are given back once the text is copied out.
+        unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            )
+            .unwrap();
+            let said = text.to_string().unwrap();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            LocalFree(Some(HLOCAL(sd.0)));
+            said
+        }
+    }
+
+    /// Who may open it, asked of the pipe itself.
+    fn who(pipe: &NamedPipeServer) -> String {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: a query on a handle the caller holds open.
+        unsafe {
+            GetSecurityInfo(
+                HANDLE(pipe.as_raw_handle()),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            )
+            .ok()
+            .unwrap();
+        }
+        text_of(sd)
+    }
+
+    /// What was asked for, as Windows would say it back: it shortens an
+    /// account it knows by rank (`LA`, the machine's first administrator).
+    fn said_back(sddl: &str) -> String {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: a NUL-terminated string that outlives the call.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(sddl),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .unwrap();
+        }
+        text_of(sd)
+    }
+
+    #[test]
+    fn a_client_of_this_user_reaches_the_pipe_and_each_is_accepted() {
+        run(async {
+            let n = name("echo");
+            let mut l = listen(&n, ListenOptions { out_buffer: 4096 }).unwrap();
+            for _ in 0..2 {
+                // As an outside client opens it: to read and write.
+                let mut c = ClientOptions::new().open(endpoint(&n)).unwrap();
+                let mut s = l.accept().await.unwrap();
+                s.write_all(b"hi\n").await.unwrap();
+                let mut got = [0u8; 3];
+                c.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"hi\n");
+            }
+        });
+    }
+
+    /// Both ways round: a second player, and a program that made the name
+    /// first the ordinary way, which would otherwise be joined.
+    #[test]
+    fn a_name_something_else_holds_is_refused_and_said() {
+        run(async {
+            let n = name("held");
+            let first = listen(&n, ListenOptions::default()).unwrap();
+            let e = listen(&n, ListenOptions::default()).err().unwrap();
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+            assert!(e.to_string().contains(&n), "{e}");
+            drop(first);
+            assert!(listen(&n, ListenOptions::default()).is_ok(), "let go of");
+
+            let n = name("squat");
+            let squatter = tokio::net::windows::named_pipe::ServerOptions::new()
+                .create(&n)
+                .unwrap();
+            let e = listen(&n, ListenOptions::default()).err().unwrap();
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+            drop(squatter);
+        });
+    }
+
+    #[test]
+    fn every_instance_names_this_user_and_nobody_else() {
+        run(async {
+            let n = name("who");
+            let first = imp::instance(&n, ListenOptions::default(), true).unwrap();
+            let next = imp::instance(&n, ListenOptions::default(), false).unwrap();
+            // One entry, and it is an account of this machine's or its
+            // domain's (`5-21`) or of Entra's (`12-1`), never a group's.
+            let asked = imp::only_me().unwrap();
+            let sid = asked
+                .strip_prefix("D:P(A;;FA;;;")
+                .and_then(|s| s.strip_suffix(")"))
+                .unwrap();
+            assert!(
+                sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-"),
+                "{sid}"
+            );
+            for pipe in [&first, &next] {
+                assert_eq!(who(pipe), said_back(&asked));
+            }
+        });
     }
 }
 
