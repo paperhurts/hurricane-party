@@ -1,6 +1,9 @@
 import { mount } from "svelte";
 import "./app.css";
 import Visuals from "./Visuals.svelte";
+import { refuseDrops } from "./lib/drops";
+
+refuseDrops();
 
 // The visuals window (#167, D169): a decorated window of its own, opened by
 // Main's VIS button, like the video window (D13).

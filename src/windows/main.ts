@@ -2,6 +2,9 @@ import { mount } from "svelte";
 import "../app.css";
 import "./chrome.css";
 import Main from "./Main.svelte";
+import { refuseDrops } from "../lib/drops";
+
+refuseDrops();
 
 // One HTML entry per OS window, not a route. The three classic 275px windows
 // are separate top-level OS windows that bond to each other (D12/D41), so they

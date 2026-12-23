@@ -13,6 +13,7 @@ mod library;
 mod localimport;
 mod media_server;
 mod packs;
+mod pages;
 mod painted;
 mod pipeline;
 pub mod platform;
@@ -2070,6 +2071,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(pages::own_pages_only())
         .manage(RunnerHandle::default())
         .manage(jobs::Running::default())
         .manage(control::ControlState::default())
