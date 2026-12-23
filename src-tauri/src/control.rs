@@ -349,6 +349,12 @@ fn handle(
             req.id,
             serde_json::to_value(crate::layout::current(app)).unwrap_or_default(),
         ),
+        // Another start of the app, which leaves once this one says it came
+        // forward (D217). Waited for, so it is never said too early.
+        Command::Show => match crate::one_player::show(app) {
+            Ok(shown) => Response::ok(req.id, serde_json::json!({ "shown": shown })),
+            Err(e) => Response::err(req.id, e),
+        },
         // The one command answered here rather than relayed: the pipe is
         // created before the reply, so the client never finds it missing.
         Command::SubscribeViz(params) => match crate::viz::subscribe(app, params) {
@@ -448,16 +454,26 @@ pub fn spawn_server(app: AppHandle, broadcaster: Broadcaster) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     tauri::async_runtime::spawn(async move {
-        // Tried again every few seconds while another player holds the
-        // name, and said once, not on every try.
+        // Tried again every few seconds while something else holds the name,
+        // and said once, not on every try. Not another player of this data
+        // folder, which `one_player` never lets this far (D217): one from
+        // before that, another person's, or a program that wants the clients
+        // for itself.
         let mut said = None;
         let mut listener = loop {
             match pipe::listen(hp_control::PIPE_NAME, pipe::ListenOptions::default()) {
-                Ok(l) => break l,
+                Ok(l) => {
+                    if said.is_some() {
+                        eprintln!("hp-control: the pipe is this player's now");
+                    }
+                    break l;
+                }
                 Err(e) => {
                     let e = e.to_string();
                     if said.as_ref() != Some(&e) {
-                        eprintln!("hp-control: can't create pipe: {e}");
+                        eprintln!(
+                            "hp-control: can't create pipe: {e}. Nothing can connect; trying again"
+                        );
                         said = Some(e);
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;

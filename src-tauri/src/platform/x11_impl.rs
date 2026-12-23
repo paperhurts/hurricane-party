@@ -118,6 +118,30 @@ fn first_long(bytes: &[u8]) -> Option<c_long> {
         .map(|b| c_long::from_ne_bytes(b.try_into().unwrap()))
 }
 
+/// Ask the window manager for something about window `w`, as EWMH has it: a
+/// client message to the root, with what is asked in `data`.
+fn ask_wm(x: &xlib::Xlib, d: *mut xlib::Display, w: c_ulong, what: &str, data: [c_long; 4]) {
+    unsafe {
+        let root = (x.XDefaultRootWindow)(d);
+        let mut ev: xlib::XEvent = std::mem::zeroed();
+        ev.client_message.type_ = xlib::ClientMessage;
+        ev.client_message.window = w;
+        ev.client_message.message_type = atom(x, d, what);
+        ev.client_message.format = 32;
+        for (i, v) in data.into_iter().enumerate() {
+            ev.client_message.data.set_long(i, v);
+        }
+        (x.XSendEvent)(
+            d,
+            root,
+            0,
+            xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
+            &mut ev,
+        );
+        (x.XFlush)(d);
+    }
+}
+
 /// The X window of this process titled `title`, searched from the root down.
 ///
 /// This is `handle_of` without GTK, whose objects may only be touched on the
@@ -211,29 +235,41 @@ impl WindowPlatform for X11Platform {
         if w.is_none() || !worth_saying(&mut FLOATED.lock().unwrap(), w.0 as c_ulong, on) {
             return;
         }
-        with_x(|x, d| unsafe {
-            let root = (x.XDefaultRootWindow)(d);
-            let mut ev: xlib::XEvent = std::mem::zeroed();
-            ev.client_message.type_ = xlib::ClientMessage;
-            ev.client_message.window = w.0 as c_ulong;
-            ev.client_message.message_type = atom(x, d, "_NET_WM_STATE");
-            ev.client_message.format = 32;
-            ev.client_message.data.set_long(0, on as c_long);
-            ev.client_message
-                .data
-                .set_long(1, atom(x, d, "_NET_WM_STATE_ABOVE") as c_long);
-            ev.client_message.data.set_long(2, 0);
+        with_x(|x, d| {
+            let above = atom(x, d, "_NET_WM_STATE_ABOVE") as c_long;
             // Source indication 1: a normal application.
-            ev.client_message.data.set_long(3, 1);
-            (x.XSendEvent)(
+            ask_wm(
+                x,
                 d,
-                root,
-                0,
-                xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
-                &mut ev,
+                w.0 as c_ulong,
+                "_NET_WM_STATE",
+                [on as c_long, above, 0, 1],
             );
-            (x.XFlush)(d);
         });
+    }
+
+    /// `_NET_ACTIVE_WINDOW`: out of the taskbar, raised, and given the
+    /// keyboard, by a window manager that will. With no time on it, which
+    /// Mutter takes as now: the press was made in another process, and with
+    /// the last one this process saw Mutter would only say that the window is
+    /// ready. Any X program can ask this of any window, so asking it for one
+    /// gives nothing away. True says it was asked.
+    ///
+    /// Asked once GTK has nothing else to do. tao's `show` and `unminimize`
+    /// wait in a queue of GTK's, and the library they bring back is to come
+    /// up before this window and not over it.
+    fn activate(&self, w: NativeWindow) -> bool {
+        if w.is_none() || with_x(|_, _| ()).is_none() {
+            return false;
+        }
+        gtk::glib::idle_add_once(move || {
+            with_x(|x, d| {
+                // Source indication 1, as above; no time; no window of ours
+                // named as the one in front.
+                ask_wm(x, d, w.0 as c_ulong, "_NET_ACTIVE_WINDOW", [1, 0, 0, 0]);
+            });
+        });
+        true
     }
 
     /// ICCCM: `WM_STATE` is IconicState (3). Not the map state: Mutter keeps
@@ -258,6 +294,29 @@ impl WindowPlatform for X11Platform {
             (x.XMapWindow)(d, w.0 as c_ulong);
             (x.XFlush)(d);
         });
+    }
+
+    /// GTK's own box. tao has started GTK by now; without a display to start
+    /// it on there is nowhere to put one.
+    fn message_box(&self, text: &str, wrong: bool) {
+        use gtk::prelude::{DialogExt, GtkWindowExt};
+        if gtk::init().is_err() {
+            return;
+        }
+        let kind = if wrong {
+            gtk::MessageType::Error
+        } else {
+            gtk::MessageType::Info
+        };
+        let d = gtk::MessageDialog::new(
+            None::<&gtk::Window>,
+            gtk::DialogFlags::empty(),
+            kind,
+            gtk::ButtonsType::Ok,
+            text,
+        );
+        d.set_title("hurricane-party");
+        d.run();
     }
 
     fn show_minimized_no_activate(&self, w: NativeWindow) {

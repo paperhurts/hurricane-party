@@ -23,7 +23,11 @@ The fastest way in is the example: [`examples/viz_bars.py`](../examples/viz_bars
 
 **Local only, by design** (D9, D11, D29). The pipe is not a network port, and the player opens no connection for any of this. A rig on another machine (a Raspberry Pi behind an LED strip, say) is fed by a program the person runs on the player's machine, which reads the viz stream and forwards it however it likes. That relay is theirs; the player stays offline.
 
-Any local process may connect. There is no authentication: an attacker who can open the pipe already runs code as the person. A client can limit *itself* to part of the protocol at the handshake (`want`, below), which is what a bars-only client should do.
+**Who may connect: any program run by the person the player runs as, and nobody else** (D217). Not another account signed in to the same machine, and not another machine. On Windows the pipe's own rights say so; on Linux the socket's folder does. Among the person's own programs there is no authentication: one that can open the pipe already runs as them. A client can limit *itself* to part of the protocol at the handshake (`want`, below), which is what a bars-only client should do.
+
+**One player at a time.** There is one player to a data folder, so to a person: started again, it brings the running one forward and leaves (`show`, below). On Windows the pipe's name is the machine's, not the person's: with two people signed in and a player each, the first to start has the pipe, and the other's cannot be reached until it closes. A player that finds the name held, by another person's player or by any other program, says so in its log and tries again every five seconds; it never shares the name.
+
+**A name proves nothing.** A program that made the pipe's name before the player did is what a client would reach. A client that minds should open the pipe letting the server identify it and no more (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`), and open a `stream` only when it is named as [Viz](#viz) says. The desktop companion does both.
 
 **Messages** are UTF-8 JSON, one object per line. A request has a `cmd` and an `id` of the client's choosing; the reply echoes the `id`:
 
@@ -46,7 +50,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 ← {"id":0, "ok":true, "result":{
      "protocol_version": 1,
      "app_version": "1.0.0",
-     "capabilities": ["transport","viz","layout","library","palette"],
+     "capabilities": ["transport","viz","layout","library","palette","show"],
      "granted": ["viz","palette"],
      "stable": true
    }}
@@ -70,6 +74,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 | `layout` | `layout` | `layout_changed` |
 | `library` | `playlists` `search` `queue_playlist` `play` with a `media_id` | |
 | `palette` | `palette` | `palette_changed` |
+| `show` | `show` | |
 
 ---
 
@@ -114,7 +119,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 
 Every field is optional. A value out of range is refused by name, never clamped: a frame shaped differently from what a rig asked for is worse than an error it can read.
 
-`stream` is a pipe of this subscriber's own, `\\.\pipe\hurricane-party-viz-` and four hex digits; on Linux a socket beside the control one, `$XDG_RUNTIME_DIR/hurricane-party-viz-7f3a.sock`. Open whatever `stream` says. It exists before the reply is sent, and the client has ten seconds to open it. **The subscription belongs to that pipe, not to the control connection:** close the control connection and the frames keep coming; close the viz pipe and the subscription ends. Several subscribers at different sizes and rates are fine. What the frames hold is under [Viz channel](#viz-channel).
+`stream` is a pipe of this subscriber's own, `\\.\pipe\hurricane-party-viz-` and four to eight hex digits in lower case; on Linux a socket beside the control one, `$XDG_RUNTIME_DIR/hurricane-party-viz-7f3a.sock`. Open the name `stream` gives, and never one that is neither of these. It exists before the reply is sent, and the client has ten seconds to open it. **The subscription belongs to that pipe, not to the control connection:** close the control connection and the frames keep coming; close the viz pipe and the subscription ends. Several subscribers at different sizes and rates are fine. What the frames hold is under [Viz channel](#viz-channel).
 
 ### Layout
 
@@ -168,6 +173,20 @@ Where the windows are, for anything that wants to put something on them.
 ```
 
 The 24 colours the analyser draws with right now, darkest first, each `#rrggbb` in lower case: the theme's, or a skin's own when it brings one. For Purricane it is the base ramp, not the kaleidoscope's drifting hue. Empty only in the moment before the Main window has opened.
+
+### Show
+
+```jsonc
+→ {"id":13, "cmd":"show"}
+← {"id":13, "ok":true, "result":{"shown":true}}
+```
+
+Bring the player to the front, as starting it a second time does: that second start sends this and leaves (D217). The library comes out of the notification area or the taskbar, the classic windows out of the taskbar, and Main is in front. A classic window the person has switched off stays off, except that on Linux it comes back with the others when the player was minimised. Nothing is played, stopped or changed.
+
+- The reply is sent once the player has done it. `"shown":false` means it was not let to the front, and then nothing else was brought up either. A player that is closing, or too busy to begin within a second, answers with an error instead, and does not do it later.
+- **On Windows it cannot take the keyboard from someone who is typing.** Windows lets a program come to the front only on the word of the one in front, so sent out of the blue this makes the player's taskbar button flash and no more. A client the person has just pressed something in can pass its own turn on, with `AllowSetForegroundWindow` for the pipe server's process.
+- On Linux the window manager decides, and GNOME's says yes to any program that asks, so there it can.
+- It is the one command that brings a minimised player up (D152), so send it for a person's press and for nothing else.
 
 ---
 
@@ -292,7 +311,7 @@ The webview-to-Rust hop is about 1.0 ms median and under 2 ms at p95; the rest i
 
 ### Security
 
-Any local process can connect. The alternative is a token dance that makes integration annoying, to protect against an attacker who already has code execution. `want` at the handshake is a limit a client puts on itself, so a bars-only client cannot also skip tracks or search the library through a bug; it is not security, and it was built for the freeze because narrowing what a connection may do after the fact would have been a breaking change (D151).
+Any program the person runs can connect, and no other account's (D217). The alternative is a token dance that makes integration annoying, to protect against an attacker who already has code execution. `want` at the handshake is a limit a client puts on itself, so a bars-only client cannot also skip tracks or search the library through a bug; it is not security, and it was built for the freeze because narrowing what a connection may do after the fact would have been a breaking change (D151).
 
 ### How it arrived
 
@@ -301,5 +320,6 @@ Any local process can connect. The alternative is a token dance that makes integ
 | v0.3 | The control channel: handshake, transport, events. Unstable, on purpose |
 | v0.4b | The viz channel, with the analyser; latency measured |
 | v1.0 | `layout` and `layout_changed` (#181, D148); the library commands (#182, D149); `palette` and `palette_changed`, placed at v0.5 and missed there (#183, D150); `want`, hello first, `"stable": true`, this reference and the Python example (#184, D151) |
+| after v1.5.1 | `show`; the pipes this person's alone, and their names never shared (D217) |
 
 This is the protocol's own history; the canonical milestone table is in `decisions.md` (D27).

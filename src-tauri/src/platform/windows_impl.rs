@@ -13,10 +13,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsIconic, PeekMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
-    PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DPICHANGED,
+    DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsIconic, PeekMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DPICHANGED,
 };
 
 mod job;
@@ -429,6 +429,54 @@ impl WindowPlatform for Win32Platform {
         }
     }
 
+    fn activate(&self, w: NativeWindow) -> bool {
+        // Its answer is the truth, and at once, for a minimised window too:
+        // that one is given the front and left in the taskbar. Then
+        // SW_RESTORE, not `restore_no_activate`, which leaves a window that
+        // has the front already without the keyboard (each measured).
+        // SAFETY: see D54 — caller must not hold the state lock.
+        unsafe {
+            if !SetForegroundWindow(hwnd(w)).as_bool() {
+                return false;
+            }
+            if IsIconic(hwnd(w)).as_bool() {
+                let _ = ShowWindow(hwnd(w), SW_RESTORE);
+            }
+        }
+        true
+    }
+
+    fn open_lock(&self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        // Rust's own sharing has FILE_SHARE_DELETE in it as well.
+        super::lock_options()
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(path)
+    }
+
+    fn message_box(&self, text: &str, wrong: bool) {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+        };
+        let icon = if wrong {
+            MB_ICONERROR
+        } else {
+            MB_ICONINFORMATION
+        };
+        // SAFETY: both strings are NUL-terminated and outlive the call, which
+        // has no owner window and returns when the box is closed.
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(text),
+                w!("hurricane-party"),
+                MB_OK | icon | MB_SETFOREGROUND,
+            );
+        }
+    }
+
     fn show_minimized_no_activate(&self, w: NativeWindow) {
         // SW_SHOWMINNOACTIVE: shown straight into the taskbar, and the window
         // that had focus keeps it (#191).
@@ -451,6 +499,35 @@ mod tests {
         assert!(why.contains("not a folder"), "{why}");
         let file = std::env::current_exe().unwrap();
         assert!(Win32Platform.open_folder(&file).is_err());
+    }
+
+    /// D217: a refusal is said, since what is in the taskbar stays there on
+    /// the word of it. No window at all is the one thing Windows can be asked
+    /// to bring forward here without taking the desk's keyboard.
+    #[test]
+    fn a_window_that_was_not_brought_forward_is_not_said_to_be() {
+        assert!(!Win32Platform.activate(NativeWindow::NONE));
+    }
+
+    /// D217: with its file deleted a held lock would stop nobody. The next
+    /// start still opens it, and finds it held.
+    #[test]
+    fn a_lock_that_is_held_cannot_be_deleted() {
+        let dir = std::env::temp_dir().join(format!("hp-lock-217-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        let held = Win32Platform.open_lock(&path).unwrap();
+        held.try_lock().unwrap();
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(std::fs::rename(&path, dir.join("away")).is_err());
+        assert!(matches!(
+            Win32Platform.open_lock(&path).unwrap().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #162: a real folder has a drive with room on it, and a folder that
