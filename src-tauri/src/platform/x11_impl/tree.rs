@@ -18,6 +18,11 @@
 //!
 //! **Starting is complete.** Every folder's watch is in before `watch`
 //! returns, so nothing written after it is missed.
+//!
+//! **An overflow is made good.** The kernel drops what comes faster than it
+//! is read, and what it drops may be a folder appearing, which would then
+//! have no watch and be silent for good. So the tree is walked again before
+//! the overflow is reported.
 
 use crate::platform::{TreeEvent, TreeWatch};
 use std::collections::HashMap;
@@ -107,11 +112,39 @@ impl Watcher {
         }
     }
 
+    /// The root's own watch, once `add` has put it in.
+    fn root(&self) -> Option<libc::c_int> {
+        let mut dirs = self.dirs.iter();
+        dirs.find(|(_, d)| d.as_os_str().is_empty())
+            .map(|(wd, _)| *wd)
+    }
+
+    /// Watch the tree as it is now, whatever was missed. A folder watched
+    /// already keeps its watch, under the name it has now, and one no longer
+    /// in the tree loses it. False when the root is not the folder it was:
+    /// that it went was among what was missed.
+    fn walk_again(&mut self) -> bool {
+        let before = std::mem::take(&mut self.dirs);
+        self.add(Path::new(""), false);
+        for wd in before.into_keys() {
+            if !self.dirs.contains_key(&wd) {
+                // SAFETY: a watch this watcher added; one already gone is EINVAL.
+                unsafe { libc::inotify_rm_watch(self.fd, wd) };
+            }
+        }
+        self.root() == Some(self.root_wd)
+    }
+
     /// Handle one event. False when the watch has ended.
     fn hear(&mut self, wd: libc::c_int, mask: u32, name: Option<PathBuf>) -> bool {
         if mask & libc::IN_Q_OVERFLOW != 0 {
-            (self.on_event)(TreeEvent::Overflow);
-            return true;
+            let there = self.walk_again();
+            (self.on_event)(if there {
+                TreeEvent::Overflow
+            } else {
+                TreeEvent::Ended
+            });
+            return there;
         }
         if wd == self.root_wd
             && mask
@@ -242,8 +275,8 @@ pub fn watch(root: &Path, on_event: Box<dyn FnMut(TreeEvent) + Send>) -> Result<
         on_event,
     };
     w.add(Path::new(""), false);
-    match w.dirs.iter().find(|(_, d)| d.as_os_str().is_empty()) {
-        Some((wd, _)) => w.root_wd = *wd,
+    match w.root() {
+        Some(wd) => w.root_wd = wd,
         None => {
             // SAFETY: both fds are this function's, closed once.
             unsafe {
@@ -393,6 +426,87 @@ mod tests {
             &TreeEvent::Changed(PathBuf::from("New/song.mp3"))
         ));
         drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A watcher with no thread, whose reading the test does, and what it has
+    /// reported.
+    fn by_hand(dir: &Path) -> (Watcher, Receiver<TreeEvent>) {
+        let (tx, rx) = channel();
+        let mut w = Watcher {
+            // SAFETY: a plain call that returns a new fd or -1.
+            fd: unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) },
+            root: dir.to_path_buf(),
+            dirs: HashMap::new(),
+            root_wd: -1,
+            on_event: Box::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        };
+        w.add(Path::new(""), false);
+        w.root_wd = w.root().unwrap();
+        (w, rx)
+    }
+
+    /// The kernel's queue overflows: what is in it is lost, and the overflow
+    /// is what is heard.
+    fn overflow(w: &mut Watcher) -> bool {
+        let mut lost = [0u32; 1024];
+        // SAFETY: a buffer of the length given, owned by this frame.
+        unsafe { libc::read(w.fd, lost.as_mut_ptr().cast(), 4096) };
+        w.hear(-1, libc::IN_Q_OVERFLOW, None)
+    }
+
+    /// A folder made, one renamed and one moved out while the queue was full:
+    /// the tree is watched as it is, by the names it has now.
+    #[test]
+    fn after_an_overflow_the_tree_is_watched_as_it_is_now() {
+        let dir = scratch("overflow");
+        let outside = scratch("overflow-outside");
+        std::fs::create_dir(dir.join("Old")).unwrap();
+        std::fs::create_dir(dir.join("Leaving")).unwrap();
+        let (mut w, rx) = by_hand(&dir);
+        std::fs::create_dir_all(dir.join("Album/Disc 1")).unwrap();
+        std::fs::rename(dir.join("Old"), dir.join("New")).unwrap();
+        std::fs::rename(dir.join("Leaving"), outside.join("Left")).unwrap();
+        assert!(overflow(&mut w), "still watching");
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [TreeEvent::Overflow]);
+        // The root, Album, Disc 1 and New: what left took its watch with it.
+        let kernel = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", w.fd)).unwrap();
+        let watches = kernel.lines().filter(|l| l.starts_with("inotify"));
+        assert_eq!(watches.count(), 4, "{kernel}");
+
+        std::fs::write(outside.join("Left/not-ours.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("Album/Disc 1/one.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("New/two.mp3"), b"x").unwrap();
+        assert!(w.read());
+        let mut heard: Vec<_> = rx.try_iter().collect();
+        heard.dedup();
+        assert_eq!(
+            heard,
+            [
+                TreeEvent::Changed("Album/Disc 1/one.mp3".into()),
+                TreeEvent::Changed("New/two.mp3".into())
+            ]
+        );
+        // SAFETY: this test's own fd, closed once.
+        unsafe { libc::close(w.fd) };
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// The root went and another folder has its name: the watch ends, as it
+    /// would have if the root's going had been heard.
+    #[test]
+    fn the_root_replaced_during_an_overflow_ends_the_watch() {
+        let dir = scratch("overflow-root");
+        let (mut w, rx) = by_hand(&dir);
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!overflow(&mut w));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [TreeEvent::Ended]);
+        // SAFETY: this test's own fd, closed once.
+        unsafe { libc::close(w.fd) };
         let _ = std::fs::remove_dir_all(&dir);
     }
 
