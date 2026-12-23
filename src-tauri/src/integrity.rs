@@ -722,13 +722,17 @@ pub struct Failed {
     /// The link it came from, when a finished download names it: the offer to
     /// fetch it again (the owner's call).
     pub url: Option<String>,
+    /// The file is not there, under a root that is (D28): Download again…
+    /// took it and nothing has landed since (D220), or it left by hand. There
+    /// is then nothing to accept and nothing to delete.
+    pub gone: bool,
 }
 
 pub fn failures(conn: &Connection) -> Result<Vec<Failed>, DbError> {
     let mut st = conn.prepare(
         "SELECT m.id, m.title, m.integrity, m.integrity_note, r.path AS root, m.relpath,
                 (SELECT j.url FROM jobs j
-                  WHERE j.video_id IS NOT NULL AND m.relpath LIKE '%[' || j.video_id || ']%'
+                  WHERE j.video_id IS NOT NULL AND instr(m.relpath, '[' || j.video_id || ']') > 0
                   ORDER BY j.id DESC LIMIT 1) AS url
          FROM media m JOIN library_roots r ON r.id = m.root_id
          WHERE m.integrity IS NOT NULL ORDER BY m.id",
@@ -736,15 +740,14 @@ pub fn failures(conn: &Connection) -> Result<Vec<Failed>, DbError> {
     let rows = st.query_map([], |r| {
         let root: String = r.get("root")?;
         let relpath: String = r.get("relpath")?;
+        let path = Path::new(&root).join(relpath);
         Ok(Failed {
             id: r.get("id")?,
             title: r.get("title")?,
             state: r.get("integrity")?,
             note: r.get("integrity_note")?,
-            path: Path::new(&root)
-                .join(relpath)
-                .to_string_lossy()
-                .into_owned(),
+            gone: matches!(path.try_exists(), Ok(false)) && Path::new(&root).is_dir(),
+            path: path.to_string_lossy().into_owned(),
             url: r.get("url")?,
         })
     })?;

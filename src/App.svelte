@@ -11,6 +11,7 @@
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
   import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Report } from "./lib/integrity";
+  import { againAsk, againLine, onItsWay } from "./lib/again";
   import { between, placeFor, type Place } from "./lib/rows";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
@@ -33,6 +34,8 @@
     want_video: boolean;
     playlist_id: number | null;
     playlist_name: string | null;
+    /** The track it is for, when it was asked for from its row (D220). */
+    replaces: number | null;
   };
 
   type MediaRow = {
@@ -152,8 +155,9 @@
   // `drive` names the root when the file is on a drive that is out (D143).
   let missing = $state<{ id: number; title: string; drive?: string | null } | null>(null);
   // What an integrity check marked, and whether the list is showing only
-  // those rows (#164, D142).
-  type Failed = { id: number; title: string; state: string; note: string | null; path: string; url: string | null };
+  // those rows (#164, D142). `gone`: its file is not there, so there is
+  // nothing to accept and nothing to delete (D220).
+  type Failed = { id: number; title: string; state: string; note: string | null; path: string; url: string | null; gone: boolean };
   let failures = $state<Failed[]>([]);
   let checkOnly = $state(false);
   let checking = $state(false);
@@ -368,22 +372,28 @@
   }
 
   /**
-   * Fetch a damaged download again (the owner's call): the file is set aside
-   * first, behind D83's dialog with its path, and then the link is queued.
+   * Fetch a damaged download again (the owner's call): the file goes, behind
+   * D83's dialog with its path, and a new one is queued for the same row
+   * (D220). One command, so it does all of it or none, and Rust deletes only
+   * the path the dialog printed. A track with no file left has nothing to be
+   * asked about.
    */
-  async function redownload(f: Failed, kindOf: string) {
+  async function redownload(f: Failed) {
     if (!f.url) return;
-    const yes = await ask(
-      `Delete this file and download it again?\n\n${f.path}\n\nThere is no undo for the file on disk.`,
-      { title: "Download it again", kind: "warning", okLabel: "Delete and download", cancelLabel: "Keep" },
-    );
-    if (!yes) return;
+    if (!f.gone) {
+      const yes = await ask(againAsk(f.path), {
+        title: "Download it again",
+        kind: "warning",
+        okLabel: "Delete and download",
+        cancelLabel: "Keep",
+      });
+      if (!yes) return;
+    }
     try {
-      await invoke("remove_tracks", { ids: [f.id] });
-      await invoke("delete_media_file", { path: f.path });
-      await invoke("enqueue_url", { url: f.url, wantVideo: kindOf === "video" });
-      pendingDelete = null;
-      notice = `Deleted it and queued it again. It lands in the library when it finishes.`;
+      await invoke("download_again", { id: f.id, path: f.gone ? null : f.path });
+      clearNotice();
+      if (missing?.id === f.id) missing = null;
+      notice = againLine(f.gone);
       await refreshFailures();
       await refreshLibrary();
       refreshJobs();
@@ -2239,11 +2249,23 @@
           <span class="title"
             >{t.title}{#if byline(t)}<span class="by">{byline(t)}</span>{/if}</span
           >
-          {#if t.integrity}
-            <span class="tag bad" title={failureOf(t.id)?.note ?? ""}>{t.integrity}</span>
-            <button class="mini" onclick={() => acceptFile(t.id)} title="Take it as it is now and fingerprint it again">Accept</button>
-            {#if failureOf(t.id)?.url}
-              <button class="mini danger" onclick={() => redownload(failureOf(t.id)!, t.kind)} title="Delete this file and download it again">Download again…</button>
+          {#if t.integrity && onItsWay(jobs, t.id)}
+            <!-- Its old file has gone and the new one is not here yet (D220):
+                 nothing to accept, and asked for already. -->
+            <span class="tag bad" title="Its new file is in Downloads, and lands in this row">downloading again</span>
+          {:else if t.integrity}
+            {@const mark = failureOf(t.id)}
+            <span class="tag bad" title={mark?.note ?? ""}>{t.integrity}</span>
+            {#if !mark?.gone}
+              <button class="mini" onclick={() => acceptFile(t.id)} title="Take it as it is now and fingerprint it again">Accept</button>
+            {/if}
+            {#if mark?.url}
+              <button
+                class="mini"
+                class:danger={!mark.gone}
+                onclick={() => redownload(mark)}
+                title={mark.gone ? "Its file is not there. Download it again, for this row" : "Delete this file and download it again"}
+              >{mark.gone ? "Download again" : "Download again…"}</button>
             {/if}
           {/if}
           <span class="meta">{duration(t.duration_s)} · {mb(t.filesize)}</span>

@@ -194,6 +194,16 @@
       { target: { kind: "WebviewWindow", label: "video" } },
     );
 
+    // Its file was deleted to be downloaded again (D220). The track is still
+    // in the library, so the words are its own; the file is as gone.
+    const refetchSub = listen<number>(
+      "hp://refetch",
+      (e) => {
+        if (track?.id === e.payload) letGo("This video is being downloaded again. Open it from the library when it lands.");
+      },
+      { target: { kind: "WebviewWindow", label: "video" } },
+    );
+
     // Transport over the control pipe (D70). Targeted at this window: Rust
     // sends a command to whichever window is the transport, and a listener
     // with no target would also hear the ones meant for Main.
@@ -207,6 +217,7 @@
       sub.then((unlisten) => unlisten());
       pauseSub.then((unlisten) => unlisten()).catch(() => {});
       removedSub.then((unlisten) => unlisten()).catch(() => {});
+      refetchSub.then((unlisten) => unlisten()).catch(() => {});
       cmdSub.then((unlisten) => unlisten()).catch(() => {});
       themeSub.then((unlisten) => unlisten()).catch(() => {});
     };

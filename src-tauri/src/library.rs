@@ -108,7 +108,15 @@ pub fn missing(conn: &Connection, root_id: i64) -> Result<Vec<i64>, DbError> {
     let Some(root) = root.filter(|p| Path::new(p).is_dir()) else {
         return Ok(Vec::new());
     };
-    let mut st = conn.prepare("SELECT id, relpath FROM media WHERE root_id = ?1 ORDER BY id")?;
+    // Nor is a track whose new file is on its way (D220): Download again… took
+    // the old one, and this row is what the new one lands on. Paused is still
+    // on its way. Failed is not, and then the row is like any other.
+    let mut st = conn.prepare(
+        "SELECT id, relpath FROM media m WHERE root_id = ?1
+            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.replaces = m.id
+                             AND j.status IN ('queued', 'running', 'paused'))
+          ORDER BY id",
+    )?;
     let rows = st.query_map([root_id], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
     })?;

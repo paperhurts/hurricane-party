@@ -46,6 +46,10 @@ pub struct Job {
     pub created_at: i64,
     /// The folder it was queued for (#154, D136); None is the app's own.
     pub download_root: Option<String>,
+    /// The track it is for, when that track is already in the library
+    /// (Download again…, D220). For the library window, whose row says so;
+    /// a landing asks the database again (`again::land`).
+    pub replaces: Option<i64>,
 }
 
 fn row_to_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
@@ -67,6 +71,7 @@ fn row_to_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
         playlist_name: r.get("playlist_name").unwrap_or(None),
         created_at: r.get("created_at")?,
         download_root: r.get("download_root").unwrap_or(None),
+        replaces: r.get("replaces").unwrap_or(None),
     })
 }
 
@@ -679,15 +684,19 @@ fn stopped_on_purpose(conn: &Connection, id: i64) -> bool {
     }
 }
 
-/// Record a finished download in the library.
-fn record_media(app: &AppHandle, track: &pipeline::Track) -> Result<i64, DbError> {
-    let db = app.state::<Db>();
-    let conn = db.0.lock().unwrap();
-
+/// Record a finished download in the library: on the track it was asked for
+/// from, when it was asked for from one (D220), and else on the row its path
+/// has or a new one.
+pub(crate) fn record_media(
+    conn: &Connection,
+    default_root: Option<&Path>,
+    job_id: i64,
+    track: &pipeline::Track,
+) -> Result<i64, DbError> {
     // The folder it landed in (#154): the app's own is "Default", a chosen one
     // is named after itself.
     let root = std::path::PathBuf::from(&track.root);
-    let is_default = pipeline::default_root(app).is_ok_and(|d| d == root);
+    let is_default = default_root.is_some_and(|d| d == root);
     let label = if is_default {
         "Default".to_string()
     } else {
@@ -695,7 +704,7 @@ fn record_media(app: &AppHandle, track: &pipeline::Track) -> Result<i64, DbError
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Downloads".to_string())
     };
-    let root_id = db::ensure_root(&conn, &label, &root.to_string_lossy())?;
+    let root_id = db::ensure_root(conn, &label, &root.to_string_lossy())?;
 
     // D28: store the path relative to its root so a drive returning under a
     // different letter doesn't orphan every row.
@@ -703,6 +712,10 @@ fn record_media(app: &AppHandle, track: &pipeline::Track) -> Result<i64, DbError
         .strip_prefix(&root)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| track.path.clone());
+
+    if let Some(id) = crate::again::land(conn, job_id, root_id, &relpath, track)? {
+        return Ok(id);
+    }
 
     conn.execute(
         "INSERT INTO media (root_id, relpath, kind, title, uploader, duration_s,
@@ -759,7 +772,12 @@ async fn run_one(app: AppHandle, job: Job) {
     let db = app.state::<Db>();
     match result {
         Ok(track) => {
-            match record_media(&app, &track) {
+            let default_root = pipeline::default_root(&app).ok();
+            let recorded = {
+                let conn = db.0.lock().unwrap();
+                record_media(&conn, default_root.as_deref(), job.id, &track)
+            };
+            match recorded {
                 Err(e) => {
                     let conn = db.0.lock().unwrap();
                     let _ = fail(&conn, job.id, &format!("downloaded, but not recorded: {e}"));
