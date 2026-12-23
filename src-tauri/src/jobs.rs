@@ -79,7 +79,8 @@ fn row_to_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 #[derive(Default)]
 pub struct Holds {
     held: Mutex<Held>,
-    /// Woken when the last kill a stop owed has returned.
+    /// Woken when the last kill a stop owed has returned, and when a program
+    /// being started is in the registry.
     settled: Condvar,
 }
 
@@ -92,6 +93,13 @@ struct Held {
     /// that kills, so a claim or an exit that follows the press at once
     /// already sees it.
     ending: usize,
+    /// The programs being started that are not in the registry yet (D221).
+    /// An exit waits for these too: nobody else could end one it left.
+    starting: usize,
+    /// The app is closing (D221). Nothing is claimed any more, no run starts
+    /// its next child, and a run whose child was ended by the quit writes
+    /// nothing about it. Never cleared: no exit is ever called off.
+    leaving: bool,
 }
 
 impl Holds {
@@ -117,10 +125,35 @@ impl Holds {
         }
     }
 
-    /// `None` while a kill is owed; otherwise the jobs a claim passes over.
+    /// `None` while a kill is owed or the app is closing; otherwise the jobs
+    /// a claim passes over.
     fn busy(&self) -> Option<HashSet<i64>> {
         let held = self.held.lock().unwrap();
-        (held.ending == 0).then(|| held.runs.clone())
+        (held.ending == 0 && !held.leaving).then(|| held.runs.clone())
+    }
+
+    /// The app is closing, and has this many children to end (D221). Said
+    /// together, so that whoever sees the one sees the other.
+    fn leave(&self, owing: usize) {
+        let mut held = self.held.lock().unwrap();
+        held.leaving = true;
+        held.ending += owing;
+    }
+
+    /// Ask to start a program; `None` once the app is closing. What comes
+    /// back is kept until the program is in the registry, or ended.
+    fn start(self: &Arc<Self>) -> Option<Starting> {
+        let mut held = self.held.lock().unwrap();
+        if held.leaving {
+            return None;
+        }
+        held.starting += 1;
+        Some(Starting(self.clone()))
+    }
+
+    /// Whether the app is closing (D221).
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.held.lock().unwrap().leaving
     }
 
     /// Whether a run of this job has not returned, or a kill is owed: what
@@ -130,16 +163,31 @@ impl Holds {
         held.ending > 0 || held.runs.contains(&id)
     }
 
-    /// Wait until no kill is owed, for `limit` at most, and say whether
-    /// none is.
+    /// Wait until no kill is owed and no program is being started, for
+    /// `limit` at most, and say whether that is so.
     fn wait_for_stops(&self, limit: std::time::Duration) -> bool {
+        let owing = |h: &mut Held| h.ending > 0 || h.starting > 0;
         let held = self.held.lock().unwrap();
-        let (held, _) = self
-            .settled
-            .wait_timeout_while(held, limit, |h| h.ending > 0)
-            .unwrap();
-        held.ending == 0
+        let (mut held, _) = self.settled.wait_timeout_while(held, limit, owing).unwrap();
+        !owing(&mut held)
     }
+}
+
+/// A program is being started (D221).
+#[must_use = "an exit no longer waits for the program once this is dropped"]
+pub(crate) struct Starting(Arc<Holds>);
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.held.lock().unwrap().starting -= 1;
+        self.0.settled.notify_all();
+    }
+}
+
+/// Ask to start yt-dlp or ffmpeg, right before it is started: `None` once
+/// the app is closing (D221).
+pub(crate) fn starting(app: &AppHandle) -> Option<Starting> {
+    app.state::<RunnerHandle>().in_flight.start()
 }
 
 /// Wakes the runner when work arrives or a slot frees, so the loop isn't a
@@ -524,6 +572,26 @@ fn fail(conn: &Connection, id: i64, msg: &str) -> Result<(), DbError> {
     Ok(())
 }
 
+/// What a run that did not finish writes. A killed child fails its stage; if
+/// a person paused or cancelled the job, that is what happened, not an error
+/// (D117), and neither write here lands on a row that no longer says
+/// `running` (D206). If the app is closing and ended the child itself, the
+/// row does still say so, and is left saying it (D221).
+fn came_to_nothing(
+    conn: &Connection,
+    holds: &Holds,
+    id: i64,
+    e: &pipeline::PipelineError,
+) -> Result<(), DbError> {
+    if holds.is_leaving() {
+        Ok(())
+    } else if e.is_offline() {
+        hold_offline(conn, id)
+    } else {
+        fail(conn, id, &e.to_string())
+    }
+}
+
 pub fn retry(app: &AppHandle, id: i64) -> Result<(), DbError> {
     {
         let db = app.state::<Db>();
@@ -557,7 +625,83 @@ fn retry_in(conn: &Connection, id: i64) -> Result<usize, DbError> {
 /// wrote a status: the download carried on underneath it and then marked
 /// itself done.
 #[derive(Default)]
-pub struct Running(pub std::sync::Mutex<std::collections::HashMap<i64, CommandChild>>);
+pub struct Running(pub std::sync::Mutex<std::collections::HashMap<i64, Child>>);
+
+/// A program the app started, and everything that program starts (D117,
+/// D221): yt-dlp or ffmpeg. Made the moment it has started, and kept until
+/// it has gone: on Windows, letting go of one ends whatever is left of it.
+#[must_use = "on Windows the program is ended when this is dropped"]
+pub struct Child {
+    tree: Box<dyn crate::platform::ProcessTree>,
+    child: CommandChild,
+}
+
+impl Child {
+    pub fn new(child: CommandChild) -> Child {
+        Child {
+            tree: crate::platform::platform().hold_tree(child.pid()),
+            child,
+        }
+    }
+}
+
+/// A program that is no job's: the read of a pasted link, of a playlist or
+/// of a browser's cookies, or the test of a person's own ffmpeg (D221). It is
+/// in the registry with the jobs' children, so that a quit ends it with them,
+/// under a number no job has. Kept for as long as it is wanted: dropping this
+/// takes it out again, and on Windows ends what is left of it.
+#[must_use = "on Windows the program is ended when this is dropped"]
+pub(crate) struct Reading {
+    app: AppHandle,
+    key: i64,
+}
+
+impl Reading {
+    /// `None` when the app is closing, and the program has been ended.
+    pub(crate) fn of(app: &AppHandle, child: CommandChild, starting: Starting) -> Option<Reading> {
+        /// Below nothing: a job's number is its row's, and those start at 1.
+        static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+        let key = NEXT.fetch_sub(1, Ordering::Relaxed);
+        let holds = &app.state::<RunnerHandle>().in_flight;
+        let running = app.state::<Running>();
+        let held = register(&running.0, key, Child::new(child), || !holds.is_leaving());
+        let held = match held {
+            Ok(()) => Some(Reading {
+                app: app.clone(),
+                key,
+            }),
+            Err(child) => {
+                // With none, the quit has it, to end.
+                if let Some(child) = child {
+                    kill(child);
+                }
+                None
+            }
+        };
+        drop(starting);
+        held
+    }
+
+    fn take(&self) -> Option<Child> {
+        let running = self.app.state::<Running>();
+        let child = running.0.lock().unwrap().remove(&self.key);
+        child
+    }
+
+    /// End it now, and everything it started.
+    pub(crate) fn end(self) {
+        if let Some(child) = self.take() {
+            kill(child);
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // Let go of once the registry is free again.
+        drop(self.take());
+    }
+}
 
 /// Put a job's child where Pause and Cancel find it, then ask whether the
 /// run may still go on (D206), in that order and never the other.
@@ -616,12 +760,12 @@ fn stop<C>(
 }
 
 /// End a child and everything it started (D117). The whole tree, not the
-/// one process: see `WindowPlatform::kill_tree` for the orphan that `kill`
+/// one process: see `WindowPlatform::hold_tree` for the orphan that `kill`
 /// alone leaves behind. Killing a child that has already exited is an error
 /// nobody needs to see.
-pub(crate) fn kill(child: CommandChild) {
-    crate::platform::platform().kill_tree(child.pid());
-    let _ = child.kill();
+pub(crate) fn kill(child: Child) {
+    child.tree.end();
+    let _ = child.child.kill();
 }
 
 /// End the children a stop took, each on a thread of its own, side by side
@@ -705,20 +849,52 @@ fn stop_jobs(
     )
 }
 
-/// The longest an exit waits for the kills stops still owe (D210).
+/// Take every child still registered, for a quit (D221). In one hold of the
+/// registry the app is said to be leaving, each child is counted as owed and
+/// all are taken. A run about to start its next child registers it and then
+/// asks whether it may go on (`register`): either it registered before this
+/// and is found here, or it did after, and sees that the app is leaving.
+fn take_all<C>(running: &Mutex<std::collections::HashMap<i64, C>>, holds: &Holds) -> Vec<C> {
+    let mut registry = running.lock().unwrap();
+    holds.leave(registry.len());
+    registry.drain().map(|(_, child)| child).collect()
+}
+
+/// The whole of a quit, with the app's parts handed in (`before_exit`): every
+/// child is taken and ended, and then what is owed is waited for, and what
+/// was being started, for `limit` at most. Says whether it all came to an end.
+fn end_all<C: Send + 'static>(
+    running: &Mutex<std::collections::HashMap<i64, C>>,
+    holds: &Arc<Holds>,
+    kill: impl Fn(C) + Clone + Send + 'static,
+    limit: std::time::Duration,
+) -> bool {
+    let owed = holds.clone();
+    end_each(take_all(running, holds), kill, move || owed.child_ended());
+    holds.wait_for_stops(limit)
+}
+
+/// The longest an exit waits for the kills it owes, its own and those of a
+/// stop before it (D210, D221).
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// On the way out, from the run loop's `Exit` event (D210). An exit through
-/// the run loop does not end the process while a kill is owed, for five
-/// seconds at most, and with nothing owed it does not wait at all. It kills
-/// nothing and writes nothing: a download still running at a quit is left
-/// as it always was.
+/// On the way out, from the run loop's `Exit` event (D210, D221). Every
+/// download still running is ended, all of its processes, and every read, and
+/// no other is started; then the process does not end while a kill is owed or
+/// a program that was being started is on its way to one, for five seconds at
+/// most, and with nothing owed it does not wait at all.
+///
+/// No row is written. A download the app closed on still says `running`,
+/// which is what the next launch puts back in the queue, to carry on from the
+/// bytes it has (D26). Left running it would still be writing them.
 pub fn before_exit(app: &AppHandle) {
-    let Some(runner) = app.try_state::<RunnerHandle>() else {
+    let (Some(runner), Some(running)) =
+        (app.try_state::<RunnerHandle>(), app.try_state::<Running>())
+    else {
         return;
     };
-    if !runner.in_flight.wait_for_stops(EXIT_WAIT) {
-        eprintln!("quit with a stopped download's processes still being ended");
+    if !end_all(&running.0, &runner.in_flight, kill, EXIT_WAIT) {
+        eprintln!("quit with a download's processes still being ended");
     }
 }
 
@@ -1207,14 +1383,8 @@ async fn run_one(app: AppHandle, job: Job) {
         }
         Err(e) => {
             let conn = db.0.lock().unwrap();
-            // A killed child fails its stage; if a person paused or cancelled
-            // the job, that is what happened, not an error (D117). Neither
-            // write lands on a row that no longer says `running` (D206).
-            if e.is_offline() {
-                let _ = hold_offline(&conn, job.id);
-            } else {
-                let _ = fail(&conn, job.id, &e.to_string());
-            }
+            let holds = app.state::<RunnerHandle>().in_flight.clone();
+            let _ = came_to_nothing(&conn, &holds, job.id, &e);
         }
     }
     app.state::<Running>().0.lock().unwrap().remove(&job.id);
@@ -1861,6 +2031,142 @@ mod tests {
             running.lock().unwrap().contains_key(&9),
             "a job the stop did not name lost its child"
         );
+    }
+
+    /// D221: a quit says it is leaving, and what it owes, while it holds the
+    /// registry. The count's own lock is held here, so the quit has to wait
+    /// where it says so, and that shows: with the registry, and with every
+    /// child still in it. A run that registers its next child as the app
+    /// closes either has it taken or is told not to go on.
+    #[test]
+    fn a_quit_says_it_is_leaving_before_it_lets_the_registry_go() {
+        let running: Mutex<std::collections::HashMap<i64, &str>> =
+            Mutex::new(std::collections::HashMap::from([(2, "download")]));
+        let holds = Holds::default();
+        let counting = holds.held.lock().unwrap();
+        thread::scope(|scope| {
+            let quitting = scope.spawn(|| take_all(&running, &holds));
+            // Until the quit has the registry, or has had it and gone.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while running
+                .try_lock()
+                .is_ok_and(|registry| registry.contains_key(&2))
+            {
+                assert!(Instant::now() < deadline, "the quit never came");
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                running.try_lock().is_err(),
+                "the registry was let go before the quit said it was leaving"
+            );
+            assert!(!counting.leaving && counting.ending == 0);
+            drop(counting);
+            assert_eq!(quitting.join().unwrap(), ["download"]);
+        });
+        assert!(holds.is_leaving());
+        assert!(!holds.wait_for_stops(Duration::ZERO), "nothing was owed");
+    }
+
+    /// D221: the whole of a quit, on stand-in children: each is ended once,
+    /// and the exit waits for the last.
+    #[test]
+    fn a_quit_ends_every_child_and_waits_for_the_last() {
+        let running: Mutex<std::collections::HashMap<i64, &str>> =
+            Mutex::new(std::collections::HashMap::from([
+                (2, "download"),
+                (-1, "a pasted link"),
+            ]));
+        let holds = Arc::new(Holds::default());
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let kill = {
+            let ended = ended.clone();
+            move |child: &str| {
+                thread::sleep(Duration::from_millis(30));
+                ended.lock().unwrap().push(child.to_string());
+            }
+        };
+        assert!(end_all(&running, &holds, kill, Duration::from_secs(5)));
+        let mut ended = ended.lock().unwrap().clone();
+        ended.sort();
+        assert_eq!(ended, ["a pasted link", "download"]);
+        assert!(running.lock().unwrap().is_empty());
+    }
+
+    /// D221: a program that was being started when the app closed is in
+    /// nobody's hands yet, so the exit waits until it is. And none is started
+    /// once the app is closing.
+    #[test]
+    fn a_quit_waits_for_a_program_that_is_being_started() {
+        let running: Mutex<std::collections::HashMap<i64, &str>> = Mutex::default();
+        let holds = Arc::new(Holds::default());
+        let starting = holds.start().expect("the app is not closing");
+        assert!(take_all(&running, &holds).is_empty());
+        assert!(!holds.wait_for_stops(Duration::from_millis(20)));
+        assert!(holds.start().is_none(), "one was started on the way out");
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(30));
+                // Its run registers it, is told not to go on, and ends it.
+                assert_eq!(
+                    register(&running, 2, "download", || !holds.is_leaving()),
+                    Err(Some("download"))
+                );
+                drop(starting);
+            });
+            assert!(holds.wait_for_stops(Duration::from_secs(5)));
+        });
+        assert!(running.lock().unwrap().is_empty());
+    }
+
+    /// D221: a quit takes every child there is, each counted as owed, and
+    /// from then on nothing is claimed, not even once the kills are done.
+    #[test]
+    fn a_quit_takes_every_child_and_nothing_starts_after_it() {
+        let running: Mutex<std::collections::HashMap<i64, &str>> =
+            Mutex::new(std::collections::HashMap::from([
+                (2, "download"),
+                (9, "another job's"),
+            ]));
+        let holds = Holds::default();
+        assert_eq!(holds.busy(), Some(HashSet::new()));
+
+        let mut children = take_all(&running, &holds);
+        children.sort();
+        assert_eq!(children, ["another job's", "download"]);
+        assert!(running.lock().unwrap().is_empty());
+        assert!(!holds.wait_for_stops(Duration::ZERO), "nothing was owed");
+        holds.child_ended();
+        assert!(!holds.wait_for_stops(Duration::ZERO), "one was not counted");
+        holds.child_ended();
+        assert!(holds.wait_for_stops(Duration::ZERO));
+        assert!(holds.busy().is_none(), "a claim was open on the way out");
+
+        // The run that was between two stages: its child is handed back.
+        assert_eq!(
+            register(&running, 3, "extract", || !holds.is_leaving()),
+            Err(Some("extract"))
+        );
+    }
+
+    /// D221: a download the app closed on is not a failed download. Its row
+    /// goes on saying `running`, which the next launch puts back in the queue
+    /// (D26). The same failure with the app open is still written down.
+    #[test]
+    fn a_download_the_app_closed_on_is_left_to_the_next_launch() {
+        let conn = fixture();
+        let killed = pipeline::PipelineError::YtDlp {
+            code: 1,
+            tail: String::new(),
+            cookies: pipeline::Jar::None,
+        };
+        let holds = Holds::default();
+        holds.leave(0);
+        came_to_nothing(&conn, &holds, 2, &killed).unwrap();
+        assert_eq!(status(&conn, 2).as_deref(), Some("running"));
+        came_to_nothing(&conn, &Holds::default(), 2, &killed).unwrap();
+        assert_eq!(status(&conn, 2).as_deref(), Some("failed"));
     }
 
     /// D210: a stop does not wait for the kill. The child it took is owed
