@@ -525,12 +525,15 @@ pub fn fold_root(tx: &rusqlite::Transaction, from: i64, into: i64) -> Result<(),
 
 /// One file with two rows becomes `keep`: what names `dup` names it instead,
 /// its playlist entries, its history and a download that is to land on it
-/// (D220), and `dup` goes.
-pub fn fold_media(tx: &rusqlite::Transaction, dup: i64, keep: i64) -> Result<(), DbError> {
+/// (D220), it takes `dup`'s EQ if it has none of its own (D178), and `dup`
+/// goes. Its callers have a transaction open.
+pub fn fold_media(tx: &Connection, dup: i64, keep: i64) -> Result<(), DbError> {
     for sql in [
         "UPDATE playlist_items SET media_id = ?1 WHERE media_id = ?2",
         "UPDATE play_history SET media_id = ?1 WHERE media_id = ?2",
         "UPDATE jobs SET replaces = ?1 WHERE replaces = ?2",
+        "UPDATE media SET eq_preset_id = (SELECT eq_preset_id FROM media WHERE id = ?2)
+          WHERE id = ?1 AND eq_preset_id IS NULL",
     ] {
         tx.execute(sql, rusqlite::params![keep, dup])?;
     }

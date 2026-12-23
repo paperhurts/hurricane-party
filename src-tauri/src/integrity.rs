@@ -426,6 +426,18 @@ fn bytes_read(outcome: &Outcome, size: i64) -> u64 {
     }
 }
 
+/// What a mark for changed bytes says.
+const CHANGED: &str = "its bytes are not the ones this app hashed. A retag looks like this too.";
+
+/// The mark a look puts on a row, with its reason, when it puts one.
+fn mark_of(outcome: &Outcome) -> Option<(&str, &str)> {
+    match outcome {
+        Outcome::Changed => Some(("changed", CHANGED)),
+        Outcome::Unreadable(why) => Some(("unreadable", why)),
+        _ => None,
+    }
+}
+
 /// Write what a look came to. A pass that found nothing wrong moves the row's
 /// `verified_at` on, which is also what puts it at the back of the queue.
 fn record(conn: &Connection, id: i64, outcome: &Outcome) -> Result<(), DbError> {
@@ -438,18 +450,14 @@ fn record(conn: &Connection, id: i64, outcome: &Outcome) -> Result<(), DbError> 
         // Missing is #78's, not this pass's, and a read that failed says
         // nothing about the file (D205): the row is left exactly as it is.
         Outcome::Missing | Outcome::NotRead(_) => 0,
-        Outcome::Changed => conn.execute(
-            "UPDATE media SET integrity = 'changed', integrity_note = ?2, verified_at = ?3 WHERE id = ?1",
-            params![
-                id,
-                "its bytes are not the ones this app hashed. A retag looks like this too.",
-                db::now()
-            ],
-        )?,
-        Outcome::Unreadable(why) => conn.execute(
-            "UPDATE media SET integrity = 'unreadable', integrity_note = ?2, verified_at = ?3 WHERE id = ?1",
-            params![id, why, db::now()],
-        )?,
+        Outcome::Changed | Outcome::Unreadable(_) => {
+            let (mark, note) = mark_of(outcome).unzip();
+            conn.execute(
+                "UPDATE media SET integrity = ?2, integrity_note = ?3, verified_at = ?4
+                 WHERE id = ?1",
+                params![id, mark, note, db::now()],
+            )?
+        }
     };
     Ok(())
 }
@@ -467,27 +475,31 @@ fn record(conn: &Connection, id: i64, outcome: &Outcome) -> Result<(), DbError> 
 /// offers beside such a mark is to delete it. What is dropped here is only
 /// this look: the next pass takes the row as it is then.
 ///
-/// A row another pass has given these very bytes in the meantime stands.
+/// A row another pass has given these very bytes in the meantime stands. So
+/// does one that another has marked as this one would: the quiet pass and a
+/// check can come to one file at one time, and the later of them still has it
+/// to tell of.
 fn settle(conn: &Connection, row: &Row, outcome: &Outcome) -> Result<bool, DbError> {
-    let now = conn
+    type Now = (Option<String>, Option<String>, Option<String>);
+    let now: Option<Now> = conn
         .query_row(
-            "SELECT m.sha256, m.integrity IS NOT NULL FROM media m WHERE m.id = ?1",
+            "SELECT sha256, integrity, integrity_note FROM media WHERE id = ?1",
             [row.id],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((sha, marked)) = now else {
+    let Some((sha, mark, note)) = now else {
         return Ok(false);
     };
     let these_bytes = match outcome {
         Outcome::Passed { sha256 } => sha.as_ref() == Some(sha256),
         _ => false,
     };
-    if marked
-        || !(sha == row.sha256 || these_bytes)
-        || file_of(conn, row.id)?.as_ref() != Some(&row.path)
-    {
+    if !(sha == row.sha256 || these_bytes) || file_of(conn, row.id)?.as_ref() != Some(&row.path) {
         return Ok(false);
+    }
+    if mark.is_some() {
+        return Ok(mark_of(outcome) == mark.as_deref().zip(note.as_deref()));
     }
     record(conn, row.id, outcome)?;
     Ok(true)
@@ -754,11 +766,23 @@ pub fn at_import(app: &AppHandle, media_id: i64, path: &Path, expected_s: Option
 /// `record`, on a row that still names the file that was read (D227). The
 /// download that landed can have been taken out of the library while it was
 /// hashed, and its id given to the next one.
+///
+/// A row that has a fingerprint is held to it (D228). The job then fetched
+/// nothing: it found the file it was to make, and `record_media` left what
+/// was known of it. Written over, a file that had gone bad in its place was
+/// good again for having been asked for twice.
 fn record_file(conn: &Connection, id: i64, path: &Path, outcome: &Outcome) -> Result<(), DbError> {
-    if file_of(conn, id)?.as_deref() == Some(path) {
-        record(conn, id, outcome)?;
+    if file_of(conn, id)?.as_deref() != Some(path) {
+        return Ok(());
     }
-    Ok(())
+    let hashed: Option<String> =
+        conn.query_row("SELECT sha256 FROM media WHERE id = ?1", [id], |r| r.get(0))?;
+    match (outcome, hashed) {
+        (Outcome::Passed { sha256 }, Some(was)) if was != *sha256 => {
+            record(conn, id, &Outcome::Changed)
+        }
+        _ => record(conn, id, outcome),
+    }
 }
 
 /// A row a check marked, for the library's line.
@@ -853,6 +877,7 @@ fn file_of(conn: &Connection, id: i64) -> Result<Option<PathBuf>, DbError> {
 #[derive(Debug, PartialEq)]
 struct Accepting {
     path: PathBuf,
+    sha256: Option<String>,
     mark: Option<String>,
     note: Option<String>,
     coming: bool,
@@ -863,16 +888,17 @@ fn accepting(conn: &Connection, id: i64) -> Result<Option<Accepting>, DbError> {
         return Ok(None);
     };
     let sql = format!(
-        "SELECT integrity, integrity_note, {} FROM media m WHERE id = ?1",
+        "SELECT sha256, integrity, integrity_note, {} FROM media m WHERE id = ?1",
         crate::library::COMING
     );
     Ok(conn
         .query_row(&sql, [id], |r| {
             Ok(Accepting {
                 path,
-                mark: r.get(0)?,
-                note: r.get(1)?,
-                coming: r.get(2)?,
+                sha256: r.get(0)?,
+                mark: r.get(1)?,
+                note: r.get(2)?,
+                coming: r.get(3)?,
             })
         })
         .optional()?)
@@ -920,6 +946,15 @@ fn accept_with(
     // offers the download once more.
     match accepting(&conn, id)? {
         Some(now) if now == was => record(&conn, id, &Outcome::Passed { sha256: sha }),
+        // Taken already, by a second press that was reading beside this one.
+        Some(now)
+            if now.path == *path
+                && !now.coming
+                && now.mark.is_none()
+                && now.sha256.as_ref() == Some(&sha) =>
+        {
+            Ok(())
+        }
         Some(now) => Err(DbError::Io(format!(
             "{} {} while it was read, so nothing was taken",
             path.display(),
@@ -1984,6 +2019,14 @@ mod tests {
         let held = start();
         assert!(settle(&conn, &held, &changed).unwrap());
         assert_eq!(written(&conn)[0].3.as_deref(), Some("changed"));
+        // The quiet pass and a check came to it together: the second has the
+        // same to say, and says it. Of another reason it is not the one.
+        let after = written(&conn);
+        assert!(settle(&conn, &held, &changed).unwrap());
+        let short = Outcome::Unreadable("short".into());
+        assert!(!settle(&conn, &held, &short).unwrap());
+        assert!(!settle(&conn, &held, &passed("old")).unwrap());
+        assert_eq!(written(&conn), after);
 
         // Accepted, or downloaded again onto its own row: the fingerprint is
         // the new bytes', and the old verdict is about bytes that are gone.
@@ -2023,16 +2066,56 @@ mod tests {
     fn a_landing_is_fingerprinted_on_its_own_row_only() {
         let dir = scratch("landing");
         let conn = library(&dir);
-        row(&conn, 1, 1, "song.mp3", Some("song's"), Some(1));
-        let film = Outcome::Passed {
-            sha256: "film's".into(),
-        };
+        row(&conn, 1, 1, "song.mp3", None, None);
+        let passed = |sha: &str| Outcome::Passed { sha256: sha.into() };
         let before = written(&conn);
-        record_file(&conn, 1, &dir.join("film.mp4"), &film).unwrap();
-        record_file(&conn, 2, &dir.join("film.mp4"), &film).unwrap();
+        record_file(&conn, 1, &dir.join("film.mp4"), &passed("film's")).unwrap();
+        record_file(&conn, 2, &dir.join("film.mp4"), &passed("film's")).unwrap();
         assert_eq!(written(&conn), before);
-        record_file(&conn, 1, &dir.join("song.mp3"), &film).unwrap();
-        assert_eq!(written(&conn)[0].1.as_deref(), Some("film's"));
+        let song = dir.join("song.mp3");
+        record_file(&conn, 1, &song, &passed("song's")).unwrap();
+        let now = || written(&conn).remove(0);
+        assert_eq!(now().1.as_deref(), Some("song's"));
+
+        // D228: asked for again, the job finds that file and fetches none.
+        // Its bytes are not the ones that were hashed, so it is marked, and
+        // the fingerprint it is held to stays.
+        record_file(&conn, 1, &song, &passed("rotten")).unwrap();
+        assert_eq!(now().1.as_deref(), Some("song's"));
+        assert_eq!(now().3.as_deref(), Some("changed"));
+        // Put right by hand, it passes, and the mark goes.
+        record_file(&conn, 1, &song, &passed("song's")).unwrap();
+        assert_eq!(now().3, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228: Accept pressed twice reads the file twice, and the first to end
+    /// has taken it. The second says no more than that.
+    #[test]
+    fn accept_pressed_twice_is_accepted() {
+        let dir = scratch("accept-twice");
+        let db = Db(Mutex::new(library(&dir)));
+        std::fs::write(dir.join("song.mp3"), b"bytes").unwrap();
+        {
+            let conn = db.0.lock().unwrap();
+            row(&conn, 1, 1, "song.mp3", Some("was"), Some(1));
+            record(&conn, 1, &Outcome::Changed).unwrap();
+        }
+        accept_with(&db, 1, |path| {
+            accept(&db, 1).unwrap();
+            hash_file(path)
+        })
+        .unwrap();
+        // Taken by the other as something else, it is not what was read here.
+        let why = accept_with(&db, 1, |_| {
+            accept(&db, 1).unwrap();
+            db.0.lock()
+                .unwrap()
+                .execute("UPDATE media SET sha256 = 'other'", [])
+                .unwrap();
+            Ok("mine".into())
+        });
+        assert!(why.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

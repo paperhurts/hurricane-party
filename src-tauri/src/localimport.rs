@@ -23,7 +23,7 @@ use lofty::probe::Probe;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -351,6 +351,8 @@ pub struct Found {
     tags: Option<Tags>,
     container: Option<String>,
     filesize: Option<i64>,
+    /// The other names the library has for this very file (`other_names`).
+    pub known_as: Vec<String>,
 }
 
 impl Found {
@@ -377,8 +379,144 @@ impl Found {
                 .and_then(|e| e.to_str())
                 .map(str::to_string),
             filesize,
+            known_as: Vec::new(),
         })
     }
+}
+
+/// What the library calls a root's files, each by its letters alone, to find
+/// one that it has under other capitals.
+pub type Names = HashMap<String, Vec<String>>;
+
+fn by_letters(relpaths: impl Iterator<Item = String>) -> Names {
+    let mut names = Names::new();
+    for rel in relpaths {
+        names.entry(rel.to_lowercase()).or_default().push(rel);
+    }
+    names
+}
+
+/// What the library calls the files under a root whose letters are `these`,
+/// which are in small ones.
+pub fn names_of(
+    conn: &Connection,
+    root_id: i64,
+    these: &HashSet<String>,
+) -> Result<Names, DbError> {
+    if these.is_empty() {
+        return Ok(Names::new());
+    }
+    let mut st = conn.prepare("SELECT relpath FROM media WHERE root_id = ?1")?;
+    let rows = st.query_map([root_id], |r| r.get::<_, String>(0))?;
+    let mut names = by_letters(rows.filter_map(|r| r.ok()));
+    names.retain(|letters, _| these.contains(letters));
+    Ok(names)
+}
+
+/// The other names the library has for the file that is at `rel` under `root`.
+///
+/// Invariant (D228): one file is one track. Windows, and a stick formatted
+/// for it on any system, take `Song.mp3` and `song.mp3` for one file, and a
+/// row is found by its path letter by letter. So a file or a folder renamed
+/// by its capitals alone came in a second time, its old name still opening
+/// it, and deleting either track's file took the other's. Two files that
+/// differ in capitals, where a system has such, are two still: the disk is
+/// asked, so not with the database held (D218).
+pub fn other_names(root: &Path, rel: &str, names: &Names) -> Vec<String> {
+    let Some(all) = names.get(&rel.to_lowercase()) else {
+        return Vec::new();
+    };
+    let here = root.join(rel);
+    let platform = crate::platform::platform();
+    let others = all.iter().filter(|other| *other != rel);
+    others
+        .filter(|other| platform.same_file(&root.join(other), &here))
+        .cloned()
+        .collect()
+}
+
+/// Whether the disk spells this path as it is written here. A walk has every
+/// name from the disk. A path the watch was told of can be the name a file
+/// had before it was renamed, which on Windows still opens it.
+pub fn as_spelled(path: &Path, rel: &Path) -> bool {
+    path.canonicalize().is_ok_and(|real| real.ends_with(rel))
+}
+
+/// Call a file by the name the disk has for it now, where the library has it
+/// as `old` (D228). Two rows for it become the one that was here first, with
+/// both rows' places in playlists. Says whether there was a row to rename.
+fn respell(conn: &Connection, root_id: i64, old: &str, new: &str) -> Result<bool, DbError> {
+    let row = |rel: &str| {
+        conn.query_row(
+            "SELECT id FROM media WHERE root_id = ?1 AND relpath = ?2",
+            rusqlite::params![root_id, rel],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+    };
+    let Some(mut id) = row(old)? else {
+        return Ok(false);
+    };
+    if let Some(twin) = row(new)? {
+        db::fold_media(conn, id.max(twin), id.min(twin))?;
+        id = id.min(twin);
+    }
+    conn.execute(
+        "UPDATE media SET relpath = ?2 WHERE id = ?1",
+        rusqlite::params![id, new],
+    )?;
+    Ok(true)
+}
+
+/// The library's own name for a folder (D228), for whoever is about to make
+/// it a root or send downloads to it.
+///
+/// Invariant: one folder is one root. A root is known by its path letter by
+/// letter, and `d:\music`, `D:\Music`, a junction to it and a mapped drive's
+/// letter are one folder. Chosen for downloads as one and added as another,
+/// it was two roots, and every file in it two tracks. So a folder that is a
+/// root keeps that root's name, and so does one that downloads go to, or are
+/// still to go to, before the first has made it a root. Any other gets the
+/// name the disk gives it. `out` says of a root that it is not there, and
+/// one that is not is not asked.
+///
+/// It asks the disk, so it is called off the windows' thread and lets the
+/// database go first (D218).
+pub fn name_of_folder(
+    db: &Db,
+    given: &Path,
+    out: impl Fn(&str) -> bool,
+) -> Result<String, DbError> {
+    let given = db::plain_path(&given.to_string_lossy());
+    let known = {
+        let conn = db.0.lock().unwrap();
+        let of = |sql: &str| -> Result<Vec<String>, DbError> {
+            let mut st = conn.prepare(sql)?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        };
+        let chosen = db::get_setting(&conn, crate::pipeline::DOWNLOAD_DIR_SETTING);
+        let mut downloads: Vec<String> = chosen.into_iter().filter(|p| !p.is_empty()).collect();
+        downloads.extend(of("SELECT DISTINCT download_root FROM jobs
+                              WHERE status != 'done' AND download_root IS NOT NULL")?);
+        [of("SELECT path FROM library_roots")?, downloads]
+    };
+    let platform = crate::platform::platform();
+    for names in known {
+        if names.contains(&given) {
+            return Ok(given);
+        }
+        let same =
+            |name: &String| !out(name) && platform.same_file(Path::new(name), Path::new(&given));
+        if let Some(name) = names.into_iter().find(same) {
+            return Ok(name);
+        }
+    }
+    let real = Path::new(&given)
+        .canonicalize()
+        .map_err(|e| DbError::Io(format!("can't read {given}: {e}")))?;
+    // Plain, not verbatim (`\\?\C:\...`): a root is one row per string (#78).
+    Ok(db::plain_path(&real.to_string_lossy()))
 }
 
 /// How a scan and a look read a file: `Found::read`, or what a test puts in
@@ -454,11 +592,23 @@ pub enum Put {
 ///
 /// And a file that would not be read has nothing to say to a row that is
 /// already there. With no row it goes in by its name, as it always has.
+///
+/// A file the library has under other capitals gets no row of its own: the
+/// one it has takes the name the disk has now (D228). Where that one was
+/// removed while the file was read, the file stays out with it.
 pub fn put(conn: &Connection, root_id: i64, f: &Found, before: &Had) -> Result<Put, DbError> {
+    let mut respelled = false;
+    for old in &f.known_as {
+        respelled |= respell(conn, root_id, old, &f.relpath)?;
+    }
     let now = had(conn, root_id, &f.relpath)?;
+    if !respelled && !f.known_as.is_empty() && now == Had::Nothing {
+        return Ok(Put::LeftOut);
+    }
+    let changed = !respelled && now != *before;
     Ok(match now {
-        Had::Row { id, .. } if now != *before || f.tags.is_none() => Put::Kept(id),
-        _ if now != *before => Put::LeftOut,
+        Had::Row { id, .. } if changed || f.tags.is_none() => Put::Kept(id),
+        _ if changed => Put::LeftOut,
         _ => match upsert(conn, root_id, f)? {
             (id, true) => Put::Added(id),
             (id, false) => Put::Updated(id),
@@ -543,12 +693,9 @@ pub fn scan_root(app: &AppHandle, root: &Path, label: &str) -> Result<ScanReport
     };
     let given = db::plain_path(&root.to_string_lossy());
     there(&given)?;
-    let root = root
-        .canonicalize()
-        .map_err(|e| DbError::Io(format!("can't read {given}: {e}")))?;
-    // Plain, not verbatim (`\\?\C:\...`): the download pipeline registers the
-    // same folder plain, and a root is one row per string (#78).
-    let path = db::plain_path(&root.to_string_lossy());
+    let db = app.state::<Db>();
+    let presence = app.state::<Presence>();
+    let path = name_of_folder(&db, Path::new(&given), |root| presence.out(root))?;
     let root = PathBuf::from(&path);
 
     // The asset protocol scope is declared statically in tauri.conf.json and
@@ -556,7 +703,6 @@ pub fn scan_root(app: &AppHandle, root: &Path, label: &str) -> Result<ScanReport
     // webview could not load the file for playback without this.
     there(&path)?;
 
-    let db = app.state::<Db>();
     drives::drop_wrong_mark(&db, &path)?;
     {
         let conn = db.0.lock().unwrap();
@@ -588,6 +734,10 @@ fn scan(db: &Db, root: &Path, read: &Reads) -> Result<ScanReport, DbError> {
         let root_id = root_at(&conn, root)?.ok_or_else(gone)?;
         (root_id, had_under(&conn, root_id)?)
     };
+    let rows = before
+        .iter()
+        .filter(|(_, had)| matches!(had, Had::Row { .. }));
+    let names = by_letters(rows.map(|(rel, _)| rel.clone()));
     let mut report = ScanReport {
         root: root.to_string_lossy().to_string(),
         root_id,
@@ -606,7 +756,10 @@ fn scan(db: &Db, root: &Path, read: &Reads) -> Result<ScanReport, DbError> {
             report.found += 1;
             let filesize = entry.metadata().map(|m| m.len() as i64).ok();
             match read(root, entry.path(), filesize) {
-                Some(found) => batch.push(found),
+                Some(mut found) => {
+                    found.known_as = other_names(root, &found.relpath, &names);
+                    batch.push(found);
+                }
                 None => report.skipped += 1,
             }
         }
@@ -1007,6 +1160,148 @@ mod tests {
 
     fn titles(db: &Db) -> Vec<String> {
         rows(db).into_iter().map(|r| r.2).collect()
+    }
+
+    /// Whether this disk takes two names that differ in capitals for one.
+    fn folds_capitals(dir: &Path) -> bool {
+        std::fs::write(dir.join("Aa.txt"), b"x").unwrap();
+        dir.join("aA.txt").exists()
+    }
+
+    /// D228: a file, or a folder, renamed by its capitals alone is the track
+    /// it was, in the lists it was in. It came in a second time, with the
+    /// first still there, since the old name still opens it.
+    #[test]
+    fn a_rename_by_capitals_is_the_same_track() {
+        let dir = scratch("capitals");
+        let db = library(&dir, &["Song.mp3", "Album/One.mp3"]);
+        if !folds_capitals(&dir) {
+            // Two names are two files here, and both are tracks.
+            std::fs::write(dir.join("song.mp3"), b"y").unwrap();
+            assert_eq!(scan(&db, &dir, &Found::read).unwrap().added, 3);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let first = scan(&db, &dir, &Found::read).unwrap();
+        assert_eq!(first.added, 2);
+        for (old, new) in [("Song.mp3", "song.mp3"), ("Album", "ALBUM")] {
+            std::fs::rename(dir.join(old), dir.join(new)).unwrap();
+        }
+        let mut after = scan(&db, &dir, &Found::read).unwrap();
+        assert_eq!((after.added, after.updated, after.missing), (0, 2, 0));
+        after.ids.sort();
+        assert_eq!(after.ids, [1, 2]);
+        let one = Path::new("ALBUM").join("One.mp3");
+        let paths: Vec<String> = rows(&db).into_iter().map(|r| r.1).collect();
+        assert_eq!(paths, [one.to_string_lossy().as_ref(), "song.mp3"]);
+
+        // A library that has it twice already: one track again, the one that
+        // was here first, in both their lists and with the EQ of either.
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media (root_id, relpath, kind, title, added_at)
+                 VALUES (1, 'SONG.mp3', 'audio', 'twin', 0)",
+                [],
+            )
+            .unwrap();
+            let twin = conn.last_insert_rowid();
+            let list = crate::playlist::create(&conn, "storm").unwrap();
+            crate::playlist::add(&conn, list, twin).unwrap();
+            crate::eq_presets::set_for_track(&conn, twin, -3.0, &[1.0; 10]).unwrap();
+        }
+        scan(&db, &dir, &Found::read).unwrap();
+        assert_eq!(rows(&db).len(), 2);
+        let conn = db.0.lock().unwrap();
+        let (id, listed): (i64, i64) = conn
+            .query_row(
+                "SELECT m.id, i.media_id FROM media m, playlist_items i WHERE relpath = 'song.mp3'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(id, listed);
+        assert!(id < 3, "the one that was here first");
+        assert!(crate::eq_presets::for_track(&conn, id).unwrap().is_some());
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228, D218: the track a file has under other capitals, taken out while
+    /// the file is read, stays out, and is not back under the new name.
+    #[test]
+    fn a_track_removed_while_its_renamed_file_is_read_stays_out() {
+        let dir = scratch("capitals-removed");
+        let db = library(&dir, &["Song.mp3"]);
+        scan(&db, &dir, &Found::read).unwrap();
+        if folds_capitals(&dir) {
+            std::fs::rename(dir.join("Song.mp3"), dir.join("song.mp3")).unwrap();
+            let report = scan(&db, &dir, &|root, path, size| {
+                crate::library::remove(&db, 1).unwrap();
+                Found::read(root, path, size)
+            })
+            .unwrap();
+            assert_eq!((report.added, report.skipped), (0, 1));
+            assert!(rows(&db).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228: one folder is one root, by whichever of its names it is given.
+    #[test]
+    fn a_folder_has_the_name_the_library_knows_it_by() {
+        let dir = scratch("folder-name");
+        let names = ["Music", "New", "Chosen", "Queued"];
+        let at = |name: &str| dir.join(name);
+        let link = |name: &str| dir.join(format!("to {name}"));
+        for name in names {
+            std::fs::create_dir_all(at(name)).unwrap();
+            crate::platform::link_folder(&at(name), &link(name));
+        }
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let real = |p: &Path| db::plain_path(&text(&p.canonicalize().unwrap()));
+        let db = library(&at("Music"), &[]);
+        {
+            let conn = db.0.lock().unwrap();
+            let setting = crate::pipeline::DOWNLOAD_DIR_SETTING;
+            db::set_setting(&conn, setting, &text(&link("Chosen"))).unwrap();
+            conn.execute(
+                "INSERT INTO jobs (url, status, download_root, created_at, updated_at)
+                 VALUES ('https://x', 'queued', ?1, 0, 0),
+                        ('https://y', 'done', ?2, 0, 0)",
+                [text(&link("Queued")), text(&link("New"))],
+            )
+            .unwrap();
+        }
+        let name = |p: &Path| {
+            let out = |_: &str| {
+                assert!(db.0.try_lock().is_ok(), "held while a disk is asked");
+                false
+            };
+            name_of_folder(&db, p, out).unwrap()
+        };
+        // A root's name is the root's, whatever the disk calls it.
+        assert_eq!(name(&at("Music")), text(&at("Music")));
+        assert_eq!(name(&link("Music")), text(&at("Music")));
+        // So is that of where downloads go, before the first has landed.
+        assert_eq!(name(&at("Chosen")), text(&link("Chosen")));
+        assert_eq!(name(&link("Chosen")), text(&link("Chosen")));
+        assert_eq!(name(&at("Queued")), text(&link("Queued")));
+        // Any other has the disk's name, as it always had.
+        assert_eq!(name(&link("New")), real(&at("New")));
+        assert!(name_of_folder(&db, &dir.join("none"), |_| false).is_err());
+        // One that is out is not asked.
+        let of = name_of_folder(&db, &at("Chosen"), |_| true).unwrap();
+        assert_eq!(of, real(&at("Chosen")));
+        // And has no need to be, by the very name it has.
+        let of = name_of_folder(&db, &link("Chosen"), |_| true).unwrap();
+        assert_eq!(of, text(&link("Chosen")));
+
+        for name in names {
+            let at = link(name);
+            let _ = std::fs::remove_dir(&at).or_else(|_| std::fs::remove_file(&at));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// D218, the fault: the database was held from the first file of a scan

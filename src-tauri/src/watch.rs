@@ -527,13 +527,20 @@ fn take_in(
     // one a person put in the folder would be (D204, D206), unless it is a
     // file a person removed and kept (D213). A stream or a scratch it left
     // is not among `files` at all: the library does not claim one (D216).
-    let (had, unfinished) = {
+    let (had, unfinished, names) = {
         let conn = db.0.lock().unwrap();
         let had: Vec<Had> = files
             .iter()
             .map(|(rel, _)| localimport::had(&conn, root_id, &rel.to_string_lossy()))
             .collect::<Result<_, _>>()?;
-        (had, unfinished_ids(&conn)?)
+        // One with no row under this name may have one under another (D228).
+        let new = files.iter().zip(&had);
+        let new = new
+            .filter(|(_, had)| !matches!(had, Had::Row { .. }))
+            .map(|((rel, _), _)| rel.to_string_lossy().to_lowercase())
+            .collect();
+        let names = localimport::names_of(&conn, root_id, &new)?;
+        (had, unfinished_ids(&conn)?, names)
     };
 
     // Tags are read with the lock let go: a folder of new files is a read of
@@ -559,11 +566,18 @@ fn take_in(
             Had::Removed { filesize } if size.is_none_or(|size| size == filesize) => continue,
             _ => {}
         }
+        // A file the library has already, asked about by the name it had
+        // before: the look at the name it has now sees to it.
+        let known_as = localimport::other_names(root, &rel.to_string_lossy(), &names);
+        if !known_as.is_empty() && !localimport::as_spelled(f, rel) {
+            continue;
+        }
         if in_use(f) {
             seen.held.push(rel.clone());
             continue;
         }
-        if let Some(f) = read(root, f, size) {
+        if let Some(mut f) = read(root, f, size) {
+            f.known_as = known_as;
             found.push((f, had));
         }
     }
@@ -714,6 +728,34 @@ mod tests {
         // Gone again, it is heard as anything that goes is.
         let seen = look(&db, 1, &root, &paths(&["Fav"]), &free).unwrap();
         assert_eq!(seen.missing, Some(BTreeSet::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228: a file renamed by its capitals is heard by both its names, and
+    /// on Windows both open it. It is the track it was, by the name it has
+    /// now, whichever is heard last.
+    #[test]
+    fn a_rename_by_capitals_is_heard_as_the_same_track() {
+        let dir = scratch("capitals");
+        let db = library(&dir);
+        std::fs::write(dir.join("Song.mp3"), b"x").unwrap();
+        look(&db, 1, &dir, &paths(&["Song.mp3"]), &free).unwrap();
+        if dir.join("SONG.mp3").exists() {
+            let name = || -> Vec<(i64, String)> {
+                let conn = db.0.lock().unwrap();
+                let mut st = conn.prepare("SELECT id, relpath FROM media").unwrap();
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                rows.map(|r| r.unwrap()).collect()
+            };
+            for (old, new) in [("Song.mp3", "song.mp3"), ("song.mp3", "Song.mp3")] {
+                std::fs::rename(dir.join(old), dir.join(new)).unwrap();
+                for heard in [&[old, new][..], &[old], &[new], &[""]] {
+                    let seen = look(&db, 1, &dir, &paths(heard), &free).unwrap();
+                    assert_eq!(seen.added, 0, "{heard:?}");
+                    assert_eq!(name(), [(1, new.to_string())], "{heard:?}");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

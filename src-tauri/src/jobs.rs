@@ -1808,6 +1808,10 @@ fn land(
 /// Record a finished download in the library: on the track it was asked for
 /// from, when it was asked for from one (D220), and else on the row its path
 /// has or a new one.
+///
+/// A row that is there keeps its fingerprint and its mark when the job only
+/// found the file, so that the check at the landing can still say that its
+/// bytes have changed. Of a file the job made, both were another one's (D228).
 pub(crate) fn record_media(
     conn: &Connection,
     default_root: Option<&Path>,
@@ -1844,7 +1848,11 @@ pub(crate) fn record_media(
          VALUES (?1, ?2, ?8, ?3, ?4, ?5, ?9, ?6, ?7)
          ON CONFLICT(root_id, relpath) DO UPDATE SET
             title = excluded.title, uploader = excluded.uploader,
-            duration_s = excluded.duration_s, filesize = excluded.filesize",
+            duration_s = excluded.duration_s, filesize = excluded.filesize,
+            sha256 = iif(?10, NULL, sha256),
+            verified_at = iif(?10, NULL, verified_at),
+            integrity = iif(?10, NULL, integrity),
+            integrity_note = iif(?10, NULL, integrity_note)",
         params![
             root_id,
             relpath,
@@ -1858,6 +1866,7 @@ pub(crate) fn record_media(
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("mp3"),
+            track.made_here,
         ],
     )?;
     // Read back rather than trusting `last_insert_rowid`: the statement above
@@ -3127,6 +3136,7 @@ mod tests {
             filesize: 7_000,
             kind: "audio".into(),
             root: here.to_string_lossy().into_owned(),
+            made_here: true,
         };
         let claim = || match claim_next(&conn, &here, &idle()).unwrap() {
             Claim::Job(j) => *j,
@@ -4297,6 +4307,44 @@ mod tests {
         assert_eq!(status(&conn, 6).as_deref(), Some("queued"));
     }
 
+    /// D228: what a check knew of a file stands when the same link is queued
+    /// again and the job only finds that file, so that one gone bad is seen to
+    /// be. Of a file the job made at that path it was another's, and goes.
+    #[test]
+    fn a_landing_forgets_what_a_check_said_only_of_a_file_it_made() {
+        let conn = fixture();
+        let root = std::env::temp_dir().join("hp-228-landing");
+        let mut track = pipeline::Track {
+            id: "abc".into(),
+            title: "Some Talk".into(),
+            uploader: None,
+            duration_s: Some(60.0),
+            path: root.join("a [abc].mp3").to_string_lossy().into_owned(),
+            filesize: 7_000,
+            kind: "audio".into(),
+            root: root.to_string_lossy().into_owned(),
+            made_here: true,
+        };
+        let id = record_media(&conn, None, 2, &track).unwrap();
+        let marked = "UPDATE media SET sha256 = 'aa', verified_at = 5, integrity = 'changed',
+                                       integrity_note = 'why'";
+        let known = || -> [Option<String>; 4] {
+            conn.query_row(
+                "SELECT sha256, CAST(verified_at AS TEXT), integrity, integrity_note FROM media",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+            )
+            .unwrap()
+        };
+        for (made_here, left) in [(false, 4), (true, 0)] {
+            conn.execute(marked, []).unwrap();
+            track.made_here = made_here;
+            assert_eq!(record_media(&conn, None, 2, &track).unwrap(), id);
+            let left_of = known().iter().flatten().count();
+            assert_eq!(left_of, left, "made here: {made_here}");
+        }
+    }
+
     /// D206: a job stopped in its last moment, when its file was whole and
     /// there was nothing left to kill, is still a stopped job: its run does
     /// not put its track in the library or in its list, and does not mark it
@@ -4320,6 +4368,7 @@ mod tests {
             filesize: 7_000,
             kind: "audio".into(),
             root: root.to_string_lossy().into_owned(),
+            made_here: true,
         };
         let count = |conn: &Connection, table: &str| -> i64 {
             conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))

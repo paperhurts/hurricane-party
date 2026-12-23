@@ -388,10 +388,56 @@ pub fn prune(db: &Db, root_id: i64) -> Result<usize, DbError> {
 ///
 /// The root it is written under vouches, the innermost where one lies in
 /// another. Every row's path begins with its root's as it is stored, and no
-/// other drive is asked (D218).
-pub fn delete_file(db: &Db, path: &str) -> Result<(), DbError> {
-    let roots = root_paths(&db.0.lock().unwrap())?;
+/// other drive is asked (D218), but for a track there whose file has this
+/// one's name.
+///
+/// Invariant (D228): no track loses its file to another's delete. The track
+/// this file was removed with is out of the library by now, so any row that
+/// still leads to it is a second one: a folder that lies inside another and
+/// is a root as well, one root by two names, a file renamed by its capitals.
+/// It is named, and nothing is deleted. `out` says of a root that it is not
+/// there, and one that is not is not asked.
+pub fn delete_file(db: &Db, path: &str, out: impl Fn(&str) -> bool) -> Result<(), DbError> {
+    let file = Path::new(path);
+    let (roots, alike) = {
+        let conn = db.0.lock().unwrap();
+        (root_paths(&conn)?, named_alike(&conn, file)?)
+    };
+    let platform = crate::platform::platform();
+    let mut others = alike.into_iter().filter(|t| !out(&t.root));
+    if let Some(other) = others.find(|t| platform.same_file(&t.path, file)) {
+        return Err(DbError::Io(format!(
+            "{path} is still in the library as “{}”, at {}, so nothing was deleted. Take that track out of the library too, and the file can go.",
+            other.title,
+            other.path.display()
+        )));
+    }
     delete_in(roots, path)
+}
+
+/// A track whose file has another's name.
+struct Alike {
+    title: String,
+    root: String,
+    path: PathBuf,
+}
+
+/// Every track whose file is called what this one is, whatever its capitals
+/// and wherever it lies: the ones that can be this file by another path.
+fn named_alike(conn: &Connection, file: &Path) -> Result<Vec<Alike>, DbError> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let wanted = name(file);
+    let mut st = conn.prepare(
+        "SELECT m.title, r.path, m.relpath FROM media m
+         JOIN library_roots r ON r.id = m.root_id",
+    )?;
+    let rows = st.query_map([], |r| {
+        let (title, root, rel) = (r.get(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?);
+        let path = Path::new(&root).join(rel);
+        Ok(Alike { title, root, path })
+    })?;
+    let rows = rows.filter_map(|r| r.ok());
+    Ok(rows.filter(|t| name(&t.path) == wanted).collect())
 }
 
 /// Every root's folder: what vouches for a file that is to be deleted.
@@ -532,7 +578,7 @@ mod tests {
         lend(conn, |db| super::prune(db, root_id))
     }
     fn delete_file(conn: &mut Connection, path: &str) -> Result<(), DbError> {
-        lend(conn, |db| super::delete_file(db, path))
+        lend(conn, |db| super::delete_file(db, path, |_| false))
     }
 
     /// A library with one root at `root` and `n` tracks, all in one playlist.
@@ -811,6 +857,73 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&inside);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// D228: one file can be two tracks, and deleting the one's took the
+    /// other's. A root inside another root is the plain way to it: both have a
+    /// row for what is in the inner one. So is a root by another name.
+    #[test]
+    fn a_file_another_track_plays_is_not_deleted() {
+        let dir = scratch("delete-shared");
+        let (music, again) = (dir.join("Music"), dir.join("Again"));
+        let party = music.join("Party");
+        std::fs::create_dir_all(&party).unwrap();
+        crate::platform::link_folder(&music, &again);
+        let song = party.join("Song.mp3");
+        for file in [&song, &music.join("Song.mp3")] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let (mut conn, _) = fixture(&music.to_string_lossy(), 0);
+        let in_music = Path::new("Party").join("Song.mp3");
+        for (id, root) in [(2, &party), (3, &again)] {
+            conn.execute(
+                "INSERT INTO library_roots (id, label, path) VALUES (?1, 'more', ?2)",
+                params![id, root.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let add = |conn: &Connection, root: i64, rel: &Path, title: &str| {
+            conn.execute(
+                "INSERT INTO media (root_id, relpath, kind, title, added_at)
+                 VALUES (?1, ?2, 'audio', ?3, 0)",
+                params![root, rel.to_string_lossy(), title],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        // A file of the same name elsewhere is another file, and in no way.
+        add(&conn, 1, Path::new("Song.mp3"), "beside it");
+        let asked = song.to_string_lossy().into_owned();
+        for (root, rel, title) in [
+            (1, in_music.as_path(), "by the outer root"),
+            (2, Path::new("Song.mp3"), "come back"),
+            (3, in_music.as_path(), "by another name"),
+        ] {
+            let other = add(&conn, root, rel, title);
+            let said = delete_file(&mut conn, &asked).unwrap_err().to_string();
+            assert!(said.contains(title), "{said}");
+            assert!(song.is_file(), "{title}");
+            remove(&mut conn, other).unwrap();
+        }
+        // In other capitals, where the disk takes them for one name.
+        if party.join("SONG.mp3").is_file() {
+            let other = add(&conn, 2, Path::new("SONG.mp3"), "in capitals");
+            let said = delete_file(&mut conn, &asked).unwrap_err().to_string();
+            assert!(said.contains("in capitals"), "{said}");
+            remove(&mut conn, other).unwrap();
+        }
+        assert!(song.is_file());
+
+        // A root that is out is not asked: it could take its time (D218).
+        add(&conn, 3, &in_music, "on a drive that is out");
+        let out = again.to_string_lossy().into_owned();
+        lend(&mut conn, |db| {
+            super::delete_file(db, &asked, |root| root == out).unwrap()
+        });
+        assert!(!song.exists());
+        assert!(music.join("Song.mp3").is_file());
+        let _ = std::fs::remove_dir(&again).or_else(|_| std::fs::remove_file(&again));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// D227: a delete takes the file it was asked about, by that file's own

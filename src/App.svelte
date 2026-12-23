@@ -544,7 +544,7 @@
     try {
       const made = await invoke<{ job_id: number; title: string; bytes: number | null }>("audio_from_video", { id: t.id });
       pendingSwap = { jobId: made.job_id, mediaId: t.id, title: made.title, bytes: made.bytes };
-      notice = `Making an MP3 of “${made.title}” from the video already on disk. When it lands, this offers to remove the video.`;
+      notice = `Making an MP3 of “${made.title}”. When it lands, this offers to remove the video.`;
       refreshJobs();
     } catch (e) {
       notice = e instanceof Error ? e.message : String(e);

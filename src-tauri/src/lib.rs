@@ -425,30 +425,35 @@ fn audio_from_video(app: AppHandle, id: i64) -> Result<FromVideo, String> {
     {
         return Err("A .webm video can't be made audio only here.".into());
     }
-    let no_link = || {
-        "This video didn't come from a download, so there is no link to make its audio from."
-            .to_string()
-    };
-    let video_id = pipeline::video_id_of(&file).ok_or_else(no_link)?;
-    let url = {
+    let (link, from_a_download) = {
         let state = app.state::<Db>();
         let conn = state.0.lock().unwrap();
         // The answer Download again… goes by: a video is about to be deleted
         // for what this link sends (D227).
-        again::link_of(&conn, &file)
-            .map_err(|e| e.to_string())?
-            .map(|(url, _)| url)
-    }
-    .or_else(|| {
-        // Downloads nest by extractor (`youtube\Song [id].mp4`); a row whose
-        // job has been cleared still says where it came from.
-        relpath
-            .split(['\\', '/'])
-            .next()
-            .filter(|dir| dir.eq_ignore_ascii_case("youtube"))
-            .map(|_| format!("https://www.youtube.com/watch?v={video_id}"))
-    })
-    .ok_or_else(no_link)?;
+        let link = again::link_of(&conn, &file).map_err(|e| e.to_string())?;
+        let from = again::from_a_download(&conn, &file).map_err(|e| e.to_string())?;
+        (link.map(|(url, _)| url), from)
+    };
+    let no_link = || {
+        if from_a_download {
+            "Two downloads share this video's name, so there is no telling which link to make its audio from."
+        } else {
+            "This video didn't come from a download, so there is no link to make its audio from."
+        }
+        .to_string()
+    };
+    let video_id = pipeline::video_id_of(&file).ok_or_else(no_link)?;
+    let url = link
+        .or_else(|| {
+            // Downloads nest by extractor (`youtube\Song [id].mp4`); a row whose
+            // job has been cleared still says where it came from.
+            relpath
+                .split(['\\', '/'])
+                .next()
+                .filter(|dir| dir.eq_ignore_ascii_case("youtube"))
+                .map(|_| format!("https://www.youtube.com/watch?v={video_id}"))
+        })
+        .ok_or_else(no_link)?;
     let job_id = jobs::enqueue_in(&app, &url, false, Some(root))
         .map_err(|e| e.to_string())?
         .id;
@@ -576,29 +581,35 @@ fn get_download_dir(app: AppHandle) -> Result<DownloadDir, String> {
 /// is woken in case downloads were waiting on a folder.
 #[tauri::command]
 async fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, String> {
-    let p = path.trim();
+    let mut p = path.trim().to_string();
     if !p.is_empty() {
-        let dir = std::path::PathBuf::from(p);
-        if !dir.is_absolute() {
+        if !std::path::Path::new(&p).is_absolute() {
             return Err("that path is not absolute".into());
         }
-        // Chosen again with its drive out, a root is out all the same, however
-        // much of a folder its mount point is (#275).
-        let volume = {
-            let state = app.state::<Db>();
-            let conn = state.0.lock().unwrap();
-            drives::at(&conn, p).map_err(|e| e.to_string())?.volume
-        };
-        let (app2, path) = (app.clone(), p.to_string());
-        off_the_windows(move || {
-            if !drives::here(&path, None) {
+        let app2 = app.clone();
+        p = off_the_windows(move || {
+            if !drives::here(&p, None) {
                 return Err("there is no folder there".to_string());
             }
-            let probe = dir.join(".hurricane-party-write-test");
+            let probe = std::path::Path::new(&p).join(".hurricane-party-write-test");
             std::fs::write(&probe, b"").map_err(|e| format!("the app cannot write there: {e}"))?;
             let _ = std::fs::remove_file(&probe);
+            // As the library calls it, so what lands there is in one root with
+            // what is there (D228). A drive the system will not say more of
+            // keeps the name it was picked by: it takes a file, as was seen.
+            let (db, presence) = (app2.state::<Db>(), app2.state::<drives::Presence>());
+            let name = localimport::name_of_folder(&db, std::path::Path::new(&p), |root| {
+                presence.out(root)
+            });
+            let path = name.unwrap_or(p);
+            // Chosen again with its drive out, a root is out all the same,
+            // however much of a folder its mount point is (#275).
+            let volume = {
+                let conn = db.0.lock().unwrap();
+                drives::at(&conn, &path).map_err(|e| e.to_string())?.volume
+            };
             drives::check(&app2, &path, volume.as_deref());
-            Ok(())
+            Ok(path)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -606,7 +617,7 @@ async fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, S
     {
         let state = app.state::<Db>();
         let conn = state.0.lock().unwrap();
-        db::set_setting(&conn, pipeline::DOWNLOAD_DIR_SETTING, p).map_err(|e| e.to_string())?;
+        db::set_setting(&conn, pipeline::DOWNLOAD_DIR_SETTING, &p).map_err(|e| e.to_string())?;
     }
     app.state::<RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
@@ -743,7 +754,11 @@ async fn prune_root(app: AppHandle, root_id: i64) -> Result<usize, db::DbError> 
 /// already shown the path and asked.
 #[tauri::command]
 async fn delete_media_file(app: AppHandle, path: String) -> Result<(), db::DbError> {
-    off_the_windows(move || library::delete_file(&app.state::<Db>(), &path)).await?
+    off_the_windows(move || {
+        let presence = app.state::<drives::Presence>();
+        library::delete_file(&app.state::<Db>(), &path, |root| presence.out(root))
+    })
+    .await?
 }
 
 // ---- control API (D9/D15) ---------------------------------------------------

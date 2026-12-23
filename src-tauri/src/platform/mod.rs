@@ -309,6 +309,17 @@ pub trait WindowPlatform: Send + Sync {
         let _ = volume;
         path.is_dir()
     }
+
+    /// Do these two paths lead to one file, or one folder, there now (D228)?
+    /// In other capitals, through a link, or by a mapped drive's letter and
+    /// its server's name. Where the system gives a path back as the disk
+    /// spells it, that answer is compared. It asks the disk, twice.
+    fn same_file(&self, a: &std::path::Path, b: &std::path::Path) -> bool {
+        match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// How the lock file is opened everywhere (D217): made once, never emptied.

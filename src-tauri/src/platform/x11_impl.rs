@@ -486,6 +486,17 @@ impl WindowPlatform for X11Platform {
         };
         std::fs::read_dir(path).is_ok() && drives::volume_of(path).is_some_and(|v| v.id == id)
     }
+
+    /// By what the file is and not by its path: a stick formatted for Windows
+    /// takes `Song.mp3` and `song.mp3` for one file here too, and a path
+    /// comes back in the capitals it was asked in.
+    fn same_file(&self, a: &std::path::Path, b: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (a.metadata(), b.metadata()) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

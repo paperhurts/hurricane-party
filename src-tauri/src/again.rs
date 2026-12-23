@@ -74,14 +74,48 @@ fn track_of(conn: &Connection, id: i64) -> Result<Option<Track>, DbError> {
 /// the row offers it by the same answer (`integrity::failures`).
 ///
 /// Since D227 an id is one video's. Before it, two links to files of one name
-/// had one id between them, and those files and jobs are still here. A file
-/// of that kind lies under `generic`, and when two links claim its id there
-/// is no telling which it came from, so there is none: another show's episode
-/// is not what a person agreed to. Of any other file a YouTube link that is
-/// this very video goes before a link that only ends in its id.
+/// had one id between them, and those files and jobs are still here. When two
+/// links claim such an id there is no telling which the file came from, so
+/// there is none: another show's episode is not what a person agreed to. Such
+/// a file lies in a folder of no site's, or was moved out of one, and then a
+/// link that ends in the id tells it. Of any other file a YouTube link that
+/// is this very video goes before a link that only ends in its id.
 pub fn link_of(conn: &Connection, file: &Path) -> Result<Option<(String, String)>, DbError> {
+    let mut links = claims(conn, file)?;
+    // One link is one, however it was typed.
+    let plain = |url: &str| pipeline::validate_url(url).unwrap_or_else(|_| url.to_string());
+    let of_two = |links: &[(String, String)]| {
+        let mut plain = links.iter().map(|(url, _)| plain(url));
+        let first = plain.next();
+        plain.any(|url| Some(url) != first)
+    };
+    let on_no_site = file
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .is_some_and(|dir| pipeline::is_no_sites_folder(&dir.to_string_lossy()));
+    let own = links
+        .iter()
+        .position(|(url, id)| pipeline::youtube_video_id(url).as_ref() == Some(id));
+    let made_up = |(url, id): &(String, String)| pipeline::id_is_the_links_end(url, id);
+    match own.filter(|_| !on_no_site) {
+        Some(own) => links.swap(0, own),
+        None if of_two(&links) && (on_no_site || links.iter().any(made_up)) => return Ok(None),
+        None => {}
+    }
+    Ok(links.into_iter().next())
+}
+
+/// Whether a file came from a download at all, for whoever has to say why it
+/// has no link: none claims it, or two do.
+pub fn from_a_download(conn: &Connection, file: &Path) -> Result<bool, DbError> {
+    Ok(!claims(conn, file)?.is_empty())
+}
+
+/// Every job whose `[id]` closes the file's name, by its link and that id, the
+/// newest first.
+fn claims(conn: &Connection, file: &Path) -> Result<Vec<(String, String)>, DbError> {
     let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let mut st = conn.prepare(
         "SELECT url, video_id FROM jobs
@@ -89,24 +123,10 @@ pub fn link_of(conn: &Connection, file: &Path) -> Result<Option<(String, String)
             AND substr(?1, -(length(video_id) + 2)) = '[' || video_id || ']'
           ORDER BY id DESC",
     )?;
-    let mut links = st
+    let links = st
         .query_map([stem], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
-    let on_no_site = file
-        .parent()
-        .and_then(|dir| dir.file_name())
-        .is_some_and(|dir| dir == "generic");
-    if on_no_site {
-        if links.iter().any(|(url, _)| *url != links[0].0) {
-            return Ok(None);
-        }
-    } else if let Some(own) = links
-        .iter()
-        .position(|(url, id)| pipeline::youtube_video_id(url).as_ref() == Some(id))
-    {
-        links.swap(0, own);
-    }
-    Ok(links.into_iter().next())
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(links)
 }
 
 /// Where other tracks' files are that a download of this video would find and
@@ -115,14 +135,18 @@ pub fn link_of(conn: &Connection, file: &Path) -> Result<Option<(String, String)
 /// may hold another root, so every row is asked for its path and not for its
 /// root. A second row for `file` itself, which such a pair of roots can make,
 /// is not another file.
+///
+/// The download is known by the id its link gets today. A file from before
+/// D227 can carry an older one, so a copy is told by the link's digits too.
 fn copies_of(
     conn: &Connection,
     id: i64,
     track: &Track,
     file: &Path,
-    video_id: &str,
+    (url, video_id): (&str, &str),
 ) -> Result<Vec<PathBuf>, DbError> {
     let ends = format!("[{video_id}]");
+    let ends_today = format!("-{}]", pipeline::link_digits(url));
     let mut st = conn.prepare(
         "SELECT r.path, m.relpath FROM media m
          JOIN library_roots r ON r.id = m.root_id WHERE m.id != ?1",
@@ -137,7 +161,7 @@ fn copies_of(
             pipeline::is_mp3(p)
         };
         let stem = p.file_stem().and_then(|s| s.to_str());
-        let same = stem.is_some_and(|s| s.ends_with(&ends));
+        let same = stem.is_some_and(|s| s.ends_with(&ends) || s.ends_with(&ends_today));
         finished && same && p.starts_with(&track.root) && p != file
     };
     Ok(rows.filter_map(|r| r.ok()).filter(copy).collect())
@@ -160,10 +184,12 @@ fn wanted(conn: &Connection, id: i64) -> Result<Wanted, DbError> {
     };
     let path = Path::new(&track.root).join(&track.relpath);
     let Some((url, video_id)) = link_of(conn, &path)? else {
-        return refuse(format!(
-            "“{}” didn't come from a download, so there is no link to fetch it from.",
-            track.title
-        ));
+        let why = if from_a_download(conn, &path)? {
+            "has a name that two downloads share, so there is no telling which link to fetch it from"
+        } else {
+            "didn't come from a download, so there is no link to fetch it from"
+        };
+        return refuse(format!("“{}” {why}.", track.title));
     };
     let url = pipeline::validate_url(&url).map_err(|e| DbError::Io(e.to_string()))?;
 
@@ -182,7 +208,7 @@ fn wanted(conn: &Connection, id: i64) -> Result<Wanted, DbError> {
             track.title
         ));
     }
-    let copies = copies_of(conn, id, &track, &path, &video_id)?;
+    let copies = copies_of(conn, id, &track, &path, (&url, &video_id))?;
     Ok(Wanted {
         track,
         path,
@@ -542,6 +568,7 @@ mod tests {
             filesize: 9_000,
             kind: kind.into(),
             root: root.to_string_lossy().into_owned(),
+            made_here: true,
         }
     }
 
@@ -713,6 +740,13 @@ mod tests {
             ("https://evil.example/dQw4w9WgXcQ.mp3", video),
             ("https://sound.example/a?from=list", "77"),
             ("https://sound.example/a", "77"),
+            ("https://vimeo.example/88?share=copy", "88"),
+            ("https://vimeo.example/88", "88"),
+            ("https://host.example/lesson-1/video.html", "video-1"),
+            ("https://host.example/lesson-2/video.html", "video-1"),
+            // One link, as it was typed and as the app writes it.
+            ("https://Host.Example:443/My Song.mp3", "My Song"),
+            ("https://host.example/My%20Song.mp3", "My Song"),
         ] {
             conn.execute(
                 "INSERT INTO jobs (url, status, video_id, created_at, updated_at)
@@ -735,9 +769,62 @@ mod tests {
         // The video's own link, though a page's file took its id later on;
         // and of that file, nothing to say.
         assert_eq!(link(&format!("youtube/Song [{video}].mp3")), Some(tube));
-        assert_eq!(link(&format!("generic/x [{video}].mp3")), None);
+        for folder in ["generic", "html5", "wordpress"] {
+            assert_eq!(link(&format!("{folder}/x [{video}].mp3")), None);
+        }
         // A site's id is one video's, however its link was written.
         assert_eq!(link("sound/A [77].mp3"), some("https://sound.example/a"));
+        assert_eq!(link("v/A [88].mp4"), some("https://vimeo.example/88"));
+
+        // Pages with a bare player make ids the same way, and a file that was
+        // moved out of its folder is no easier to tell.
+        assert_eq!(link("html5/Course (1) [video-1].mp4"), None);
+        for moved in ["Show 1/01 [01].mp3", "Course/Course (1) [video-1].mp4"] {
+            assert_eq!(link(moved), None, "{moved}");
+            let file = Path::new("D:/Music").join(moved);
+            assert!(from_a_download(&conn, &file).unwrap(), "{moved}");
+        }
+        assert!(!from_a_download(&conn, Path::new("D:/Music/a [b].mp3")).unwrap());
+        assert_eq!(
+            link("generic/My Song [My Song].mp3"),
+            some("https://host.example/My%20Song.mp3")
+        );
+    }
+
+    /// D227, D220: a direct link's file from before the ids told links apart,
+    /// and the same link fetched again since. The download would find the
+    /// newer file and stop, so it is said before the old one goes.
+    #[test]
+    fn a_copy_under_the_id_a_link_gets_today_is_in_the_way() {
+        let dir = scratch("newer-id");
+        let mut conn = library(&dir);
+        let link = "https://host.example/show-1/01.mp3";
+        let digits = pipeline::link_digits(link);
+        let old = add(&conn, &dir, "01 [01].mp3", 10);
+        let new = add(&conn, &dir, &format!("01 [01-{digits}].mp3"), 20);
+        for id in ["01".to_string(), format!("01-{digits}")] {
+            conn.execute(
+                "INSERT INTO jobs (url, status, video_id, created_at, updated_at)
+                 VALUES (?1, 'done', ?2, 0, 0)",
+                [link, &id],
+            )
+            .unwrap();
+        }
+        let said = press(&mut conn, old).unwrap_err().to_string();
+        assert!(said.contains(&path_of(&conn, new)), "{said}");
+        assert!(Path::new(&path_of(&conn, old)).exists());
+
+        // Two links claim a name: the refusal says so, and not that the
+        // track was never downloaded.
+        conn.execute(
+            "INSERT INTO jobs (url, status, video_id, created_at, updated_at)
+             VALUES ('https://host.example/show-2/01.mp3', 'done', '01', 0, 0)",
+            [],
+        )
+        .unwrap();
+        let said = press(&mut conn, old).unwrap_err().to_string();
+        assert!(said.contains("two downloads share"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// D220: a file that cannot be deleted leaves everything as it was, the

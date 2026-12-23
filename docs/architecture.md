@@ -378,7 +378,7 @@ The arguments that run are in `src-tauri/src/pipeline.rs`. Two differ from the f
 
 **On the output template (D49):** the `%(uploader)s` level that used to sit between extractor and title is gone. On YouTube the uploader is the channel, not the artist, so it produced roughly one folder per file. It's still stored on `media.uploader`, and the library browser is a DB query (O6) rather than a directory listing.
 
-For a link to a file on no site yt-dlp knows, the app writes an id of its own in place of `%(id)s` (D227).
+For a link to a file on no site yt-dlp knows, or a page with a bare player on it, the app writes an id of its own in place of `%(id)s` (D227).
 
 **The trailing `[%(id)s]` is load-bearing, not decoration.** It's how a resumed job finds the file it was part-way through, without parsing yt-dlp's stdout for the name it chose — which is the same class of mistake as screen-scraping the progress bar.
 
