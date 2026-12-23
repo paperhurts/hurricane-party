@@ -1242,8 +1242,8 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
 /// Told by the answer, never by how the link is spelled: a channel, an album
 /// or a set has no `list=` in it, `--no-playlist` does not reduce it, and
 /// yt-dlp downloaded all of it under one row, of which the first was recorded.
-/// A page that holds one video and no more is often answered as a list of
-/// one, and that one is what the link is.
+/// Some sites' one video is answered as a list of one, and then that one is
+/// what the link is.
 fn one_video(v: &serde_json::Value) -> Result<&serde_json::Value> {
     let Some(entries) = v.get("entries").and_then(|e| e.as_array()) else {
         return Ok(v);

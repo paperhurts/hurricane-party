@@ -1960,6 +1960,9 @@ mod tests {
         a_minute_later(&conn);
         assert_eq!(claimed_now(&conn, &here), [2]);
         assert!(words(&conn, 1).starts_with("Waiting for the download folder"));
+        // Half a minute goes by before yt-dlp gives up.
+        conn.execute("UPDATE jobs SET not_before = not_before - 30", [])
+            .unwrap();
         hold_offline(&conn, 2, 2).unwrap();
         assert!(words(&conn, 1).starts_with("Waiting for the download folder"));
         assert_eq!(words(&conn, 3), OFFLINE_WAIT);
@@ -2097,6 +2100,12 @@ mod tests {
             net.dropped();
             // And one that starts after the drop has no answer to go by.
             assert_eq!(net.no_answer(8, n * 1000 + 6), NoAnswer::Offline(2));
+        }
+        // The drop is enough by itself, with nothing failing after it.
+        for n in 10..20 {
+            net.answered(n * 1000);
+            assert_eq!(net.no_answer(7, n * 1000 + 5), NoAnswer::Offline(1));
+            net.dropped();
         }
         // An answer is news for less than a minute.
         net.answered(0);
