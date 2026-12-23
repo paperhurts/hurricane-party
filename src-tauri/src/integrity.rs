@@ -719,7 +719,7 @@ pub struct Failed {
     pub state: String,
     pub note: Option<String>,
     pub path: String,
-    /// The link it came from, when a finished download names it: the offer to
+    /// The link it came from, when a download's `[id]` names it: the offer to
     /// fetch it again (the owner's call).
     pub url: Option<String>,
     /// The file is not there, under a root that is (D28): Download again…
@@ -730,10 +730,7 @@ pub struct Failed {
 
 pub fn failures(conn: &Connection) -> Result<Vec<Failed>, DbError> {
     let mut st = conn.prepare(
-        "SELECT m.id, m.title, m.integrity, m.integrity_note, r.path AS root, m.relpath,
-                (SELECT j.url FROM jobs j
-                  WHERE j.video_id IS NOT NULL AND instr(m.relpath, '[' || j.video_id || ']') > 0
-                  ORDER BY j.id DESC LIMIT 1) AS url
+        "SELECT m.id, m.title, m.integrity, m.integrity_note, r.path AS root, m.relpath
          FROM media m JOIN library_roots r ON r.id = m.root_id
          WHERE m.integrity IS NOT NULL ORDER BY m.id",
     )?;
@@ -748,10 +745,14 @@ pub fn failures(conn: &Connection) -> Result<Vec<Failed>, DbError> {
             note: r.get("integrity_note")?,
             gone: matches!(path.try_exists(), Ok(false)) && Path::new(&root).is_dir(),
             path: path.to_string_lossy().into_owned(),
-            url: r.get("url")?,
+            url: None,
         })
     })?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    let mut failed: Vec<Failed> = rows.filter_map(|r| r.ok()).collect();
+    for f in &mut failed {
+        f.url = crate::again::link_of(conn, Path::new(&f.path))?.map(|(url, _)| url);
+    }
+    Ok(failed)
 }
 
 /// Take a file as it is now: hash it again and clear the mark. What a person

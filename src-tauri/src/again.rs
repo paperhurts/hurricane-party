@@ -2,8 +2,8 @@
 //! comes down for the same row.
 //!
 //! The row is what a person has made of the track: its place in their
-//! playlists, its own EQ (D178), what it was played. So the row stays, with
-//! no file, and the download carries its id (`jobs.replaces`). It has to,
+//! playlists, its own EQ (D178), when it came in. So the row stays, with no
+//! file, and the download carries its id (`jobs.replaces`). It has to,
 //! because nothing else ties the two together: a finished download finds its
 //! row by where its file is (`jobs::record_media`), and the new file is only
 //! where the old one was when neither the site nor the person has renamed it
@@ -39,7 +39,6 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, DbError> {
 struct Track {
     title: String,
     kind: String,
-    root_id: i64,
     root: String,
     relpath: String,
 }
@@ -47,57 +46,76 @@ struct Track {
 fn track_of(conn: &Connection, id: i64) -> Result<Option<Track>, DbError> {
     Ok(conn
         .query_row(
-            "SELECT m.title, m.kind, m.root_id, r.path, m.relpath FROM media m
+            "SELECT m.title, m.kind, r.path, m.relpath FROM media m
              JOIN library_roots r ON r.id = m.root_id WHERE m.id = ?1",
             [id],
             |r| {
                 Ok(Track {
                     title: r.get(0)?,
                     kind: r.get(1)?,
-                    root_id: r.get(2)?,
-                    root: r.get(3)?,
-                    relpath: r.get(4)?,
+                    root: r.get(2)?,
+                    relpath: r.get(3)?,
                 })
             },
         )
         .optional()?)
 }
 
-/// The link a file came from and the video it is, by the `[id]` in its name:
-/// the newest job that knew that video. The id is matched to the letter. It
-/// is what a file is about to be deleted for, and two ids can differ in
-/// nothing but case.
-fn link_of(conn: &Connection, relpath: &str) -> Result<Option<(String, String)>, DbError> {
+/// The link a file came from and the video it is: the newest job whose `[id]`
+/// closes the file's name. That is where a download's name carries it (D49)
+/// and where the pipeline looks for it (`pipeline::find_by_id`), and brackets
+/// anywhere else are the title's own: `Song [live] [abc123].mp3` is no video
+/// called `live`. It is matched to the letter, since two ids can differ in
+/// nothing but case. A file is about to be deleted on the strength of it, and
+/// the row offers it by the same answer (`integrity::failures`).
+pub fn link_of(conn: &Connection, file: &Path) -> Result<Option<(String, String)>, DbError> {
+    let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
     Ok(conn
         .query_row(
             "SELECT url, video_id FROM jobs
-              WHERE video_id IS NOT NULL AND instr(?1, '[' || video_id || ']') > 0
+              WHERE video_id IS NOT NULL
+                AND substr(?1, -(length(video_id) + 2)) = '[' || video_id || ']'
               ORDER BY id DESC LIMIT 1",
-            [relpath],
+            [stem],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
 }
 
 /// Another track's file that a download of this video would find and stop at
-/// (`pipeline::import_job`), and so never fetch one: the finished file of the
-/// same kind, under the same root.
+/// (`pipeline::import_job`), and so never fetch one: a finished file of the
+/// same kind, anywhere under the folder it would search. That folder may hold
+/// another root, so every row is asked for its path and not for its root. A
+/// second row for `file` itself, which such a pair of roots can make, is not
+/// another file.
 fn twin_of(
     conn: &Connection,
     id: i64,
     track: &Track,
+    file: &Path,
     video_id: &str,
 ) -> Result<Option<String>, DbError> {
-    let mut st = conn.prepare("SELECT relpath FROM media WHERE root_id = ?1 AND id != ?2")?;
-    let rows = st.query_map(params![track.root_id, id], |r| r.get::<_, String>(0))?;
-    for rel in rows.filter_map(|r| r.ok()) {
-        let p = Path::new(&track.root).join(rel);
+    let ends = format!("[{video_id}]");
+    let mut st = conn.prepare(
+        "SELECT r.path, m.relpath FROM media m
+         JOIN library_roots r ON r.id = m.root_id WHERE m.id != ?1",
+    )?;
+    let rows = st.query_map([id], |r| {
+        Ok(Path::new(&r.get::<_, String>(0)?).join(r.get::<_, String>(1)?))
+    })?;
+    for p in rows.filter_map(|r| r.ok()) {
         let finished = if track.kind == "video" {
             pipeline::is_video_container(&p)
         } else {
             p.extension().is_some_and(|e| e == "mp3")
         };
-        if finished && pipeline::video_id_of(&p).as_deref() == Some(video_id) && p.is_file() {
+        let same = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.ends_with(&ends));
+        if finished && same && p.starts_with(&track.root) && p != file && p.is_file() {
             return Ok(Some(p.to_string_lossy().into_owned()));
         }
     }
@@ -112,11 +130,13 @@ fn twin_of(
 ///
 /// The job is written first and committed last, with the delete between
 /// them. A link that cannot be queued leaves the file, and a file that cannot
-/// be deleted leaves the queue. If the app dies in between, the job was never
-/// written and the row is a track whose file has gone, still marked, still
-/// offering this. The other order would leave the job and the damaged file
-/// together, and the job would find that file by its `[id]` and call it the
-/// finished download.
+/// be deleted leaves the queue. What can still come between them is the app
+/// dying, or a database that will not take the commit because its drive is
+/// full or failing, and then the error says so. The job was never written,
+/// and the row is a track whose file has gone, still marked, still offering
+/// this. The other order would leave the job and the damaged file together,
+/// and the job would find that file by its `[id]` and call it the finished
+/// download.
 fn queue(
     conn: &mut Connection,
     id: i64,
@@ -134,7 +154,8 @@ fn queue(
             track.root
         ));
     }
-    let Some((url, video_id)) = link_of(conn, &track.relpath)? else {
+    let path = Path::new(&track.root).join(&track.relpath);
+    let Some((url, video_id)) = link_of(conn, &path)? else {
         return refuse(format!(
             "“{}” didn't come from a download, so there is no link to fetch it from.",
             track.title
@@ -158,17 +179,14 @@ fn queue(
             track.title
         ));
     }
-    if let Some(twin) = twin_of(conn, id, &track, &video_id)? {
+    if let Some(twin) = twin_of(conn, id, &track, &path, &video_id)? {
         return refuse(format!(
             "The library has this video a second time, at {twin}, and a download would stop at that file. Take that track out of the library first, and this one can have its file. Nothing was deleted."
         ));
     }
 
-    let file = Path::new(&track.root)
-        .join(&track.relpath)
-        .to_string_lossy()
-        .into_owned();
-    let there = Path::new(&file)
+    let file = path.to_string_lossy().into_owned();
+    let there = path
         .try_exists()
         .map_err(|e| DbError::Io(format!("{file} could not be looked at: {e}")))?;
     if there && agreed != Some(file.as_str()) {
@@ -204,31 +222,51 @@ fn queue(
         ],
     )?;
     if there {
+        // Its size goes with the file: the budget counts what is on the disk
+        // (D138), and the watch reads a file put back by hand as a new one,
+        // where one at the size the row had would be passed over (D137).
         tx.execute(
-            "UPDATE media SET integrity = 'unreadable', integrity_note = ?2 WHERE id = ?1",
+            "UPDATE media SET integrity = 'unreadable', integrity_note = ?2, filesize = NULL
+              WHERE id = ?1",
             params![id, DELETED],
         )?;
         delete(&tx, &file)?;
     }
-    tx.commit()?;
-    Ok(())
+    tx.commit().map_err(|e| {
+        if there {
+            DbError::Io(format!(
+                "{file} was deleted, but its download could not be queued: {e}. Press Download again to try once more."
+            ))
+        } else {
+            e.into()
+        }
+    })
 }
 
-/// Download again… as one command. What the windows are told follows the
-/// commit, so nothing stops playing for a delete that did not happen. The
-/// app's own reading does not stand in the delete's way: both ways a player
-/// reads a file (D185) open it for a moment at a time, and share it.
+/// Download again… as one command. The windows are told once it is over, so
+/// nothing stops playing for a delete that did not happen, and they are told
+/// of one that did even if the download was not queued. The app's own reading
+/// does not stand in the delete's way: both ways a player reads a file (D185)
+/// open it for a moment at a time, and share it.
 pub fn download_again(app: &AppHandle, id: i64, agreed: Option<&str>) -> Result<(), DbError> {
-    {
+    let mut deleted = false;
+    let queued = {
         let db = app.state::<Db>();
         let mut conn = db.0.lock().unwrap();
-        queue(&mut conn, id, agreed, crate::library::delete_file)?;
+        queue(&mut conn, id, agreed, |conn, path| {
+            crate::library::delete_file(conn, path)?;
+            deleted = true;
+            Ok(())
+        })
+    };
+    if deleted || queued.is_ok() {
+        let _ = app.emit_to("main", "player:removed", id);
+        let _ = app.emit_to("video", REFETCH_EVENT, id);
+        let _ = app.emit("library-changed", ());
     }
-    let _ = app.emit_to("main", "player:removed", id);
-    let _ = app.emit_to("video", REFETCH_EVENT, id);
+    queued?;
     app.state::<crate::jobs::RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
-    let _ = app.emit("library-changed", ());
     Ok(())
 }
 
@@ -262,25 +300,30 @@ pub fn land(
     };
     // Its callers hold the lock and no transaction.
     let tx = conn.unchecked_transaction()?;
-    let other: Option<(i64, i64, String)> = tx
+    let other: Option<(i64, String, bool)> = tx
         .query_row(
-            "SELECT id, added_at, title FROM media
-              WHERE root_id = ?1 AND relpath = ?2 AND id != ?3",
-            params![root_id, relpath, id],
+            "SELECT id, title,
+                    added_at > ?4 AND eq_preset_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM playlist_items i WHERE i.media_id = m.id)
+               FROM media m WHERE root_id = ?1 AND relpath = ?2 AND id != ?3",
+            params![root_id, relpath, id, asked_at],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((other, added_at, title)) = other {
-        // A track that was here before this was asked for is another track,
-        // with its own lists and its own EQ, and it keeps its row. This one
-        // is left as it is, and the job says what is in the way.
-        if added_at <= asked_at {
+    if let Some((other, title, bare)) = other {
+        // Another track keeps its row: one that was here before this was
+        // asked for, or one a person has made something of since, put in a
+        // list or given its own EQ. The same video may have come by another
+        // link while this waited. This row is left as it is, and the job says
+        // what is in the way.
+        if !bare {
             return refuse(format!(
-                "the library has that file already, as “{title}”. Take that track out of the library, then Retry, and this one gets the file"
+                "the library has that file already, as another track, “{title}”. Take that one out of the library, then Retry, and this one gets the file"
             ));
         }
-        // One that came since is this download's own file, taken for a new
-        // track by a rescan while it was on its way.
+        // One that came since, in no list and with no EQ, is this download's
+        // own file, taken for a new track by a rescan while it was on its
+        // way. There is nothing on it to lose.
         db::fold_media(&tx, other, id)?;
     }
     tx.execute(
@@ -498,7 +541,73 @@ mod tests {
         assert_eq!(marks[0].note.as_deref(), Some(DELETED));
         assert_eq!(marks[0].url.as_deref(), Some(LINK));
         assert!(marks[0].gone);
+        // The budget no longer counts it (D138): what is left is the other's.
+        assert_eq!(crate::storage::library_bytes(&conn).unwrap(), 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D220: the one end that is neither, short of the app dying. The file
+    /// has gone and the database will not take the job, so the error says
+    /// both, and the row offers it again with nothing to ask. A foreign key
+    /// that is looked at only at the commit stands in for a full drive.
+    #[test]
+    fn a_commit_that_fails_after_the_delete_says_that_the_file_has_gone() {
+        let dir = scratch("commit");
+        let mut conn = library(&dir);
+        conn.execute_batch(
+            "CREATE TABLE late (m INTEGER REFERENCES media(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER full AFTER INSERT ON jobs BEGIN INSERT INTO late VALUES (999); END;",
+        )
+        .unwrap();
+        let at = path_of(&conn, 1);
+        let said = press(&mut conn, 1).unwrap_err().to_string();
+        assert!(said.contains(&at) && said.contains("was deleted"), "{said}");
+        assert!(!Path::new(&at).exists());
+        assert!(queued(&conn).is_empty());
+        let mark = &crate::integrity::failures(&conn).unwrap()[0];
+        assert!(mark.gone && mark.url.is_some());
+
+        // With no file to delete, nothing is said to have been.
+        let said = queue(&mut conn, 1, None, library::delete_file)
+            .unwrap_err()
+            .to_string();
+        assert!(!said.contains("was deleted"), "{said}");
+        conn.execute_batch("DROP TRIGGER full").unwrap();
+        queue(&mut conn, 1, None, library::delete_file).unwrap();
+        assert_eq!(queued(&conn).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D220: the link is the one the `[id]` at the end of the name was
+    /// downloaded from. A title may hold brackets of its own, and another
+    /// site's id may be the word in them.
+    #[test]
+    fn the_link_is_of_the_id_that_closes_the_name() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::schema_for_tests()).unwrap();
+        for id in ["abc123", "a b.c", "live", "123"] {
+            conn.execute(
+                "INSERT INTO jobs (url, status, video_id, created_at, updated_at)
+                 VALUES ('https://example.org/' || ?1, 'done', ?1, 0, 0)",
+                [id],
+            )
+            .unwrap();
+        }
+        for (name, id) in [
+            ("Song [abc123].mp3", Some("abc123")),
+            ("Song [live] [abc123].mp3", Some("abc123")),
+            // An id with a dot and a space in it closes the name all the same.
+            ("Song [a b.c].mp3", Some("a b.c")),
+            // Brackets that do not close it are the title's.
+            ("Song [live] at the park.mp3", None),
+            ("Song [live] [unknown].mp3", None),
+            ("Song [abc123.mp3", None),
+            ("abc123].mp3", None),
+        ] {
+            let file = Path::new("D:/Music").join("youtube [live]").join(name);
+            let link = link_of(&conn, &file).unwrap().map(|(_, id)| id);
+            assert_eq!(link.as_deref(), id, "{name}");
+        }
     }
 
     /// D220: a file that cannot be deleted leaves everything as it was, the
@@ -677,6 +786,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// D220: the download searches the folder and all that is in it, so a
+    /// copy in a root inside this one is in its way too. A second row that
+    /// root has for the damaged file itself is not a copy, and neither is
+    /// one in a folder beside it.
+    #[test]
+    fn a_copy_in_a_folder_inside_this_one_is_in_the_way_too() {
+        let dir = scratch("nested");
+        let mut conn = library(&dir);
+        let beside = scratch("nested-beside");
+        for (id, root) in [(2, dir.join("youtube")), (3, beside.clone())] {
+            conn.execute(
+                "INSERT INTO library_roots (id, label, path) VALUES (?1, 'more', ?2)",
+                params![id, root.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let row_in = |root: i64, rel: &str| {
+            conn.execute(
+                "INSERT INTO media (root_id, relpath, kind, title, added_at)
+                 VALUES (?1, ?2, 'audio', 'copy', 10)",
+                params![root, rel],
+            )
+            .unwrap();
+        };
+        row_in(2, "Song [abc123].mp3");
+        row_in(3, "Song [abc123].mp3");
+        std::fs::write(beside.join("Song [abc123].mp3"), b"theirs").unwrap();
+        std::fs::write(dir.join("youtube").join("Live [abc123].mp3"), b"theirs").unwrap();
+        row_in(2, "Live [abc123].mp3");
+        let said = press(&mut conn, 1).unwrap_err().to_string();
+        assert!(said.contains("Live [abc123].mp3"), "{said}");
+        assert!(Path::new(&path_of(&conn, 1)).exists());
+
+        conn.execute("DELETE FROM media WHERE relpath = 'Live [abc123].mp3'", [])
+            .unwrap();
+        press(&mut conn, 1).unwrap();
+        assert_eq!(queued(&conn).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&beside);
+    }
+
     /// D220: the download lands on the row it was asked for from, under
     /// another name, as another kind, in another root, and the row keeps its
     /// lists, its EQ and when it came in. What was hashed and marked was the
@@ -775,28 +925,65 @@ mod tests {
 
     /// D220: a rescan pressed while the download was on its way finds the
     /// new file first and makes a track of it. That is this download's own
-    /// file, so there is one track and not two, in both their lists.
+    /// file, so there is one track and not two. Not so once a person has
+    /// made something of that row, in a list or with an EQ of its own, or if
+    /// it was here all along: it is another track then, and it keeps all it
+    /// has, as this one does, whichever way the file came.
     #[test]
-    fn a_row_a_rescan_made_of_the_new_file_is_folded_into_the_one_it_is_for() {
-        let dir = scratch("rescan");
-        let mut conn = library(&dir);
-        press(&mut conn, 1).unwrap();
-        let (job, name) = (queued(&conn)[0].0, "The Song [abc123].mp3");
-        let scanned = add(&conn, &dir, name, db::now() + 1);
-        let list = playlist::create(&conn, "found").unwrap();
-        playlist::add(&conn, list, scanned).unwrap();
-
+    fn a_row_a_rescan_made_of_the_new_file_is_taken_in_only_while_it_is_bare() {
+        let name = "The Song [abc123].mp3";
         let rel = Path::new("youtube")
             .join(name)
             .to_string_lossy()
             .into_owned();
-        let landed = land(&conn, job, 1, &rel, &file(&dir, &rel, "audio")).unwrap();
-        assert_eq!(landed, Some(1));
-        assert_eq!(row(&conn, 1).1, rel);
-        assert_eq!(members(&conn, 1), [1, 2]);
-        assert_eq!(members(&conn, list), [1]);
-        assert!(track_of(&conn, scanned).unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+        for made in ["nothing", "a list", "an eq", "long ago"] {
+            let dir = scratch("rescan");
+            let mut conn = library(&dir);
+            press(&mut conn, 1).unwrap();
+            let job = queued(&conn)[0].0;
+            let since = if made == "long ago" {
+                10
+            } else {
+                db::now() + 1
+            };
+            let scanned = add(&conn, &dir, name, since);
+            let list = playlist::create(&conn, "found").unwrap();
+            match made {
+                "a list" => playlist::add(&conn, list, scanned).unwrap(),
+                "an eq" => {
+                    eq_presets::set_for_track(&conn, scanned, 2.0, &[0.0; 10]).unwrap();
+                }
+                _ => {}
+            }
+            let (one, other) = (row(&conn, 1), row(&conn, scanned));
+
+            let landed = land(&conn, job, 1, &rel, &file(&dir, &rel, "audio"));
+            assert_eq!(members(&conn, 1), [1, 2], "{made}");
+            assert!(eq_presets::for_track(&conn, 1).unwrap().is_some());
+            if made == "nothing" {
+                assert_eq!(landed.unwrap(), Some(1));
+                assert_eq!(row(&conn, 1).1, rel);
+                assert!(track_of(&conn, scanned).unwrap().is_none());
+            } else {
+                let said = landed.unwrap_err().to_string();
+                assert!(said.contains(name), "{made}: {said}");
+                assert_eq!(row(&conn, 1), one, "{made}");
+                assert_eq!(row(&conn, scanned), other, "{made}");
+                assert_eq!(
+                    members(&conn, list),
+                    if made == "a list" {
+                        vec![scanned]
+                    } else {
+                        vec![]
+                    }
+                );
+                assert_eq!(
+                    eq_presets::for_track(&conn, scanned).unwrap().is_some(),
+                    made == "an eq"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// D220: a track removed while its download runs is not brought back in
