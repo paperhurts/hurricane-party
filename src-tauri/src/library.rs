@@ -497,6 +497,24 @@ mod tests {
         (conn, pid)
     }
 
+    /// #275: the folder a drive leaves behind on Linux is a folder, with none
+    /// of the root's files in it. Judged by the folder alone, a prune offer
+    /// still up when the drive went took every row of the root.
+    #[test]
+    fn a_root_whose_drive_left_its_folder_behind_has_nothing_missing() {
+        let dir = std::env::temp_dir().join("hp-missing-left-behind");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut conn, _) = fixture(&dir.to_string_lossy(), 3);
+        conn.execute("UPDATE library_roots SET volume = 'USB-1'", [])
+            .unwrap();
+        crate::db::lend(&mut conn, |db| {
+            let gone = |drive| drives::during::on_drive(drive, || super::missing(db, 1).unwrap());
+            assert!(gone("USB-2").is_empty());
+            assert_eq!(gone("USB-1").len(), 3);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_video_already_on_disk_is_recognised_by_the_id_in_its_name() {
         let (conn, _) = fixture("C:/lib", 0);

@@ -541,6 +541,7 @@ pub fn scan_root(app: &AppHandle, root: &Path, label: &str) -> Result<ScanReport
     there(&path)?;
 
     let db = app.state::<Db>();
+    drives::drop_wrong_mark(&db, &path)?;
     {
         let conn = db.0.lock().unwrap();
         db::ensure_root(&conn, label, &path)?;

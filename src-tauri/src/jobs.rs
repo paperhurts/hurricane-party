@@ -1406,6 +1406,9 @@ async fn run_one(app: AppHandle, job: Job) {
     match result {
         Ok(track) => {
             let default_root = pipeline::default_root(&app).ok();
+            if let Err(e) = drives::drop_wrong_mark(&db, &track.root) {
+                eprintln!("job {}: couldn't check its folder's drive: {e}", job.id);
+            }
             let landed = {
                 let conn = db.0.lock().unwrap();
                 land(&conn, &job, default_root.as_deref(), &track)

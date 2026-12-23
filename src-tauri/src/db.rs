@@ -375,7 +375,9 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Ensure a row for the default library root and return its id.
+/// Ensure a row for the default library root and return its id. Whether the
+/// drive it was marked with still fits is asked apart from this
+/// (`drives::drop_wrong_mark`), since this runs with the database held.
 pub fn ensure_root(conn: &Connection, label: &str, path: &str) -> Result<i64, DbError> {
     conn.execute(
         "INSERT INTO library_roots (label, path, last_seen_at) VALUES (?1, ?2, ?3)

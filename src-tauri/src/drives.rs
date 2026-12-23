@@ -58,14 +58,18 @@ const LATE: Duration = Duration::from_secs(30);
 /// longer than a person would: never with the database held, and never on the
 /// thread that serves the windows (D218).
 ///
-/// The one place that asks, so what counts as there is decided once. The
-/// drive the root remembers (`library_roots.volume`) comes with the question
-/// because a folder can outlive the drive that was mounted on it (#275); it
-/// is not looked at yet.
-pub fn here(path: &str, _volume: Option<&str>) -> bool {
+/// The one place that asks, so what counts as there is decided once: its
+/// folder, on the drive it was marked with (`platform::root_here`). Where a
+/// drive letter goes with its drive (Windows) the folder is enough. On Linux
+/// a mount point is a folder that can outlive its drive, empty or as a dead
+/// mount, and #275 found a root held "there" by one: its tracks all missing,
+/// and its drive, mounted again somewhere else, never followed.
+pub fn here(path: &str, volume: Option<&str>) -> bool {
     #[cfg(test)]
-    during::asked();
-    Path::new(path).is_dir()
+    if let Some(there) = during::asked(path, volume) {
+        return there;
+    }
+    crate::platform::platform().root_here(Path::new(path), volume)
 }
 
 /// What a test does while a root is being asked about: look whether the
@@ -87,13 +91,27 @@ pub mod during {
         (out, asked)
     }
 
-    pub(super) fn asked() {
+    type Judge = Box<dyn Fn(&str, Option<&str>) -> bool>;
+    thread_local!(static JUDGE: RefCell<Option<Judge>> = const { RefCell::new(None) });
+
+    /// Run `work` with every root on the drive `id`, wherever its folder is:
+    /// what a system that can tell the two apart says of a mount point (#275).
+    pub fn on_drive<T>(id: &'static str, work: impl FnOnce() -> T) -> T {
+        let judge = move |_: &str, volume: Option<&str>| volume.is_none_or(|v| v == id);
+        JUDGE.with(|j| *j.borrow_mut() = Some(Box::new(judge)));
+        let out = work();
+        JUDGE.with(|j| j.borrow_mut().take());
+        out
+    }
+
+    pub(super) fn asked(path: &str, volume: Option<&str>) -> Option<bool> {
         DOING.with(|d| {
             if let Some((n, doing)) = d.borrow_mut().as_mut() {
                 *n += 1;
                 doing(*n);
             }
         });
+        JUDGE.with(|j| j.borrow().as_ref().map(|judge| judge(path, volume)))
     }
 }
 
@@ -555,6 +573,38 @@ pub fn follow(conn: &mut Connection, root: &Known, to: &str) -> Result<Moved, Db
     })
 }
 
+/// A root met again is a folder being scanned or downloaded into, so it is
+/// there. If the drive it was marked with says it is not, the mark is wrong:
+/// it is forgotten, and the watcher marks the drive it is on now (#275).
+/// Otherwise a stick formatted afresh, a new id at the old mount point, would
+/// be judged not there for good. A mark that still fits is kept: a stick
+/// pulled out before the watcher came round again would have none to be found
+/// by at its next letter (D143).
+///
+/// The disk is asked with the database let go (D218), and only the mark it
+/// was asked about is forgotten, not one the watcher wrote meanwhile.
+pub fn drop_wrong_mark(db: &Db, path: &str) -> Result<(), DbError> {
+    let mark: Option<String> = {
+        let conn = db.0.lock().unwrap();
+        conn.query_row(
+            "SELECT volume FROM library_roots WHERE path = ?1",
+            [path],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten()
+    };
+    let Some(mark) = mark.filter(|m| !here(path, Some(m))) else {
+        return Ok(());
+    };
+    db.0.lock().unwrap().execute(
+        "UPDATE library_roots SET volume = NULL, volume_rel = NULL
+         WHERE path = ?1 AND volume = ?2",
+        [path, &mark],
+    )?;
+    Ok(())
+}
+
 /// What every root in a test's library answers now, as a round of the
 /// watcher's leaves it.
 #[cfg(test)]
@@ -569,6 +619,66 @@ pub fn asked(conn: &Connection) -> Presence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #275: a folder its drive has left is there and the drive is not, so
+    /// the track is away and not gone (D143), as the library's own list of
+    /// roots has it.
+    #[test]
+    fn a_track_whose_drive_left_its_folder_behind_is_away() {
+        let dir = scratch("left-behind");
+        let conn = library();
+        root(&conn, 1, &dir.to_string_lossy());
+        conn.execute("UPDATE library_roots SET volume = 'USB-1'", [])
+            .unwrap();
+        let id = track(&conn, 1, "a.mp3");
+        let away = |drive| {
+            let presence = during::on_drive(drive, || asked(&conn));
+            out_for(&conn, &presence, id).unwrap()
+        };
+        assert_eq!(away("USB-2").as_deref(), Some("hp"));
+        assert_eq!(away("USB-1"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #275, D143: a root scanned or downloaded into while it is on the drive
+    /// it was marked with keeps the mark, so a stick pulled out in the middle
+    /// of a rescan is still found at its next letter. On another drive the
+    /// mark goes, and it is asked with the database free (D218), so a mark
+    /// the watcher writes meanwhile stays.
+    #[test]
+    fn a_root_met_again_keeps_only_a_mark_that_fits() {
+        let conn = library();
+        root(&conn, 1, "/mnt/stick");
+        let db = Arc::new(Db(Mutex::new(conn)));
+        let mark = |to: &str| {
+            let set = "UPDATE library_roots SET volume = ?1, volume_rel = 'hp'";
+            db.0.lock().unwrap().execute(set, [to]).unwrap();
+        };
+        let marks = || -> (Option<String>, Option<String>) {
+            let get = "SELECT volume, volume_rel FROM library_roots";
+            let conn = db.0.lock().unwrap();
+            conn.query_row(get, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let met = || during::on_drive("USB-1", || drop_wrong_mark(&db, "/mnt/stick").unwrap());
+
+        mark("USB-1");
+        met();
+        assert_eq!(marks(), (Some("USB-1".into()), Some("hp".into())));
+        mark("OLD-0001");
+        met();
+        assert_eq!(marks(), (None, None));
+
+        mark("OLD-0001");
+        let watcher = db.clone();
+        let meanwhile = move |_| {
+            let conn = watcher.0.try_lock().expect("asked with the database held");
+            conn.execute("UPDATE library_roots SET volume = 'USB-1'", [])
+                .unwrap();
+        };
+        during::asks(meanwhile, met);
+        assert_eq!(marks(), (Some("USB-1".into()), Some("hp".into())));
+    }
 
     fn library() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
