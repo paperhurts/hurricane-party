@@ -13,7 +13,7 @@
 
 use crate::db::{self, Db, DbError};
 use crate::pipeline::{self, Progress};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -286,7 +286,7 @@ pub fn enqueue(
     url: &str,
     want_video: bool,
     playlist_id: Option<i64>,
-) -> Result<i64, DbError> {
+) -> Result<Queued, DbError> {
     // The folder it is for is decided now (#154, D136): a person who picks
     // another folder later sends the downloads they queue after that there,
     // and this one still lands, or resumes, where it was going.
@@ -305,7 +305,7 @@ pub fn enqueue_in(
     want_video: bool,
     playlist_id: Option<i64>,
     root: Option<String>,
-) -> Result<i64, DbError> {
+) -> Result<Queued, DbError> {
     enqueue_with(
         app,
         NewJob {
@@ -332,31 +332,73 @@ pub struct NewJob<'a> {
     pub estimate_bytes: Option<i64>,
 }
 
-pub fn enqueue_with(app: &AppHandle, job: NewJob) -> Result<i64, DbError> {
-    let id = {
+/// The row a press came to, and whether it was there before it (D222).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct Queued {
+    pub id: i64,
+    pub already: bool,
+}
+
+pub fn enqueue_with(app: &AppHandle, job: NewJob) -> Result<Queued, DbError> {
+    let queued = {
         let db = app.state::<Db>();
         let conn = db.0.lock().unwrap();
-        let t = db::now();
-        conn.execute(
-            "INSERT INTO jobs (url, want_video, want_audio, status, stage, playlist_id,
-                               created_at, updated_at, download_root, batch_id, estimate_bytes)
-             VALUES (?1, ?2, ?3, 'queued', 'probe', ?5, ?4, ?4, ?6, ?7, ?8)",
-            params![
-                job.url,
-                job.want_video as i64,
-                !job.want_video as i64,
-                t,
-                job.playlist_id,
-                job.root,
-                job.batch_id,
-                job.estimate_bytes
-            ],
-        )?;
-        conn.last_insert_rowid()
+        queue(&conn, &job)?
     };
     app.state::<RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
-    Ok(id)
+    Ok(queued)
+}
+
+/// Queue a download, or find it there (D222). A link pasted twice is the
+/// row it already has, as long as that has not finished: the same link, for
+/// the same kind and folder. Asking again is asking for it now, so a row
+/// that was paused, had failed or was waiting for a connection is set going,
+/// as its own Resume or Retry would.
+///
+/// Only a link by itself. One queued for a list has that list to be filed
+/// in, and one of a prep run is counted in that run, so each has a row of
+/// its own; two rows for one video take turns (`set_identity`).
+fn queue(conn: &Connection, job: &NewJob) -> Result<Queued, DbError> {
+    if job.playlist_id.is_none() && job.batch_id.is_none() {
+        let there: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM jobs
+                 WHERE status IN ('running', 'queued', 'paused', 'failed')
+                   AND url = ?1 AND want_video = ?2 AND download_root IS ?3
+                 ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1
+                                      WHEN 'paused' THEN 2 ELSE 3 END,
+                          created_at LIMIT 1",
+                params![job.url, job.want_video as i64, job.root],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = there {
+            resume_in(conn, id)?;
+            retry_in(conn, id)?;
+            return Ok(Queued { id, already: true });
+        }
+    }
+    let t = db::now();
+    conn.execute(
+        "INSERT INTO jobs (url, want_video, want_audio, status, stage, playlist_id,
+                           created_at, updated_at, download_root, batch_id, estimate_bytes)
+         VALUES (?1, ?2, ?3, 'queued', 'probe', ?5, ?4, ?4, ?6, ?7, ?8)",
+        params![
+            job.url,
+            job.want_video as i64,
+            !job.want_video as i64,
+            t,
+            job.playlist_id,
+            job.root,
+            job.batch_id,
+            job.estimate_bytes
+        ],
+    )?;
+    Ok(Queued {
+        id: conn.last_insert_rowid(),
+        already: false,
+    })
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<Job>, DbError> {
@@ -411,6 +453,20 @@ fn first_ready(
     (None, waiting)
 }
 
+/// A queued download, as a claim looks at it.
+struct InLine {
+    id: i64,
+    root: Option<String>,
+    not_before: Option<i64>,
+    attempts: i64,
+    video_id: Option<String>,
+}
+
+/// The words on a download that waits for another row's download of the same
+/// video.
+const SAME_VIDEO: &str =
+    "Waiting for another download of the same video. It carries on when that one is done.";
+
 /// The words on a download that is waiting for its folder.
 fn waiting_for(dir: &Path) -> String {
     format!(
@@ -431,20 +487,30 @@ fn waiting_for(dir: &Path) -> String {
 ///
 /// While the queue rests for want of a connection (D222), one download a
 /// minute is claimed to test it, and no other until that one has been
-/// answered (`reached`) or its own minute has gone by.
+/// answered (`reached`) or its own minute has gone by. And one run a video
+/// and folder at a time: a job whose video another run is fetching into the
+/// same folder is passed over until that run is done (`set_identity`).
 fn claim_next(
     conn: &Connection,
     default_root: &Path,
     busy: &HashSet<i64>,
 ) -> Result<Claim, DbError> {
-    let all: Vec<(i64, Option<String>, Option<i64>, i64)> = {
+    let all: Vec<InLine> = {
         let mut st = conn.prepare(
-            "SELECT id, download_root, not_before, attempts FROM jobs
+            "SELECT id, download_root, not_before, attempts, video_id FROM jobs
              WHERE status = 'queued' ORDER BY created_at",
         )?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows = st.query_map([], |r| {
+            Ok(InLine {
+                id: r.get(0)?,
+                root: r.get(1)?,
+                not_before: r.get(2)?,
+                attempts: r.get(3)?,
+                video_id: r.get(4)?,
+            })
+        })?;
         rows.filter_map(|r| r.ok())
-            .filter(|(id, ..)| !busy.contains(id))
+            .filter(|q| !busy.contains(&q.id))
             .collect()
     };
     if all.is_empty() {
@@ -453,17 +519,33 @@ fn claim_next(
     // A download waiting out a lost connection is not tried before its time
     // (D141). The runner looks again every ten seconds while any wait.
     let now = db::now();
-    let due: Vec<(i64, Option<String>, Option<i64>, i64)> = all
+    let fetching: HashSet<(String, Option<String>)> = {
+        let mut st = conn.prepare(
+            "SELECT video_id, download_root FROM jobs
+             WHERE status = 'running' AND video_id IS NOT NULL",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let (behind, due): (Vec<InLine>, Vec<InLine>) = all
         .into_iter()
-        .filter(|(_, _, not_before, _)| not_before.is_none_or(|t| t <= now))
-        .collect();
+        .filter(|q| q.not_before.is_none_or(|t| t <= now))
+        .partition(|q| {
+            q.video_id
+                .as_ref()
+                .is_some_and(|v| fetching.contains(&(v.clone(), q.root.clone())))
+        });
+    for q in &behind {
+        conn.execute(
+            "UPDATE jobs SET error = ?2
+             WHERE id = ?1 AND status = 'queued' AND not_before IS NULL AND error IS NOT ?2",
+            params![q.id, SAME_VIDEO],
+        )?;
+    }
     if due.is_empty() {
         return Ok(Claim::Waiting);
     }
-    let queued: Vec<(i64, Option<String>)> = due
-        .iter()
-        .map(|(id, root, ..)| (*id, root.clone()))
-        .collect();
+    let queued: Vec<(i64, Option<String>)> = due.iter().map(|q| (q.id, q.root.clone())).collect();
     let (ready, waiting) = first_ready(&queued, default_root, |p| p.is_dir());
     for (id, dir) in &waiting {
         // A folder that is not there is what it waits for now, whatever it
@@ -480,11 +562,11 @@ fn claim_next(
     // The one that tests the connection is the one tried least (D222). The
     // oldest every time would be one link testing for all the others, and
     // when its own site is what has gone they would never be tried again.
-    let mut tests: Vec<_> = due.iter().filter(|q| q.2.is_some()).collect();
-    let testing = tests.iter().any(|q| q.0 == id);
+    let mut tests: Vec<_> = due.iter().filter(|q| q.not_before.is_some()).collect();
+    let testing = tests.iter().any(|q| q.id == id);
     if testing {
-        tests.sort_by_key(|q| q.3);
-        let tests: Vec<_> = tests.iter().map(|q| (q.0, q.1.clone())).collect();
+        tests.sort_by_key(|q| q.attempts);
+        let tests: Vec<_> = tests.iter().map(|q| (q.id, q.root.clone())).collect();
         id = first_ready(&tests, default_root, |p| p.is_dir())
             .0
             .unwrap_or(id);
@@ -533,17 +615,40 @@ fn claim(conn: &Connection, default_root: &Path, holds: &Holds) -> Result<Claim,
     }
 }
 
+/// Write down which video a job is, as soon as its probe has said, and say
+/// whether its run may go on to fetch it (D222).
+///
+/// It may not while another run is fetching the same video into the same
+/// folder. The two would write one `.part` between them, since a file is
+/// named after its video (D49); and that is so for the audio and the video
+/// of it too, which share their cover, and whose streams each would take for
+/// its own. So the later one goes back in the queue and is claimed when the
+/// other's run is done (`claim_next`). It finds the file there then, and
+/// files it in its own list, which is why it waits and is not dropped: a
+/// video in two lists lands in both.
+///
+/// Asked and written under one hold of the lock, so of two that learn it at
+/// once exactly one goes on.
 pub fn set_identity(
     conn: &Connection,
     id: i64,
     title: &str,
     video_id: &str,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     conn.execute(
         "UPDATE jobs SET title = ?2, video_id = ?3, updated_at = ?4 WHERE id = ?1",
         params![id, title, video_id, db::now()],
     )?;
-    Ok(())
+    let sent_back = conn.execute(
+        "UPDATE jobs SET status = 'queued', error = ?2, updated_at = ?3
+         WHERE id = ?1 AND status = 'running'
+           AND EXISTS (SELECT 1 FROM jobs o
+                       WHERE o.status = 'running' AND o.id != jobs.id
+                         AND o.video_id = jobs.video_id
+                         AND o.download_root IS jobs.download_root)",
+        params![id, SAME_VIDEO, db::now()],
+    )?;
+    Ok(sent_back == 0)
 }
 
 /// Write down the file a job's own download wrote (D26's "resolved output
@@ -690,8 +795,8 @@ fn hold_offline(conn: &Connection, id: i64, silent: i64) -> Result<(), DbError> 
         conn.execute(
             "UPDATE jobs SET error = ?1, not_before = ?2
              WHERE status = 'queued' AND IFNULL(not_before, 0) < ?2
-               AND (not_before IS NOT NULL OR error IS NULL)",
-            params![OFFLINE_WAIT, until],
+               AND (not_before IS NOT NULL OR error IS NULL OR error = ?3)",
+            params![OFFLINE_WAIT, until, SAME_VIDEO],
         )?;
     }
     Ok(())
@@ -1086,15 +1191,19 @@ pub fn resume(app: &AppHandle, id: i64) -> Result<(), DbError> {
     {
         let db = app.state::<Db>();
         let conn = db.0.lock().unwrap();
-        conn.execute(
-            "UPDATE jobs SET status = 'queued', error = NULL, not_before = NULL, updated_at = ?2
-             WHERE id = ?1 AND status = 'paused'",
-            params![id, db::now()],
-        )?;
+        resume_in(&conn, id)?;
     }
     app.state::<RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
     Ok(())
+}
+
+fn resume_in(conn: &Connection, id: i64) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "UPDATE jobs SET status = 'queued', error = NULL, not_before = NULL, updated_at = ?2
+         WHERE id = ?1 AND status = 'paused'",
+        params![id, db::now()],
+    )?)
 }
 
 /// Clear finished downloads from the Downloads list, before the five minutes
@@ -2080,6 +2189,210 @@ mod tests {
         runner.network.answered(db::now());
         turn(&conn, &runner, &here, |_| false).unwrap();
         assert_eq!(status(&conn, 1).as_deref(), Some("queued"));
+    }
+
+    fn new_job<'a>(url: &'a str, want_video: bool, root: &str) -> NewJob<'a> {
+        NewJob {
+            url,
+            want_video,
+            playlist_id: None,
+            root: Some(root.to_string()),
+            batch_id: None,
+            estimate_bytes: None,
+        }
+    }
+
+    /// D222: a link queued a second time is the row it has, whatever that
+    /// row is doing short of finished, and one that had stopped is set
+    /// going. Another kind, another folder, a list or a prep run is another
+    /// download.
+    #[test]
+    fn a_link_queued_again_is_the_row_it_already_has() {
+        let conn = fixture();
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        conn.execute("INSERT INTO batches (id, created_at) VALUES (1, 0)", [])
+            .unwrap();
+        let link = "https://youtu.be/abc";
+        let first = queue(&conn, &new_job(link, false, "D:/Music")).unwrap();
+        assert!(!first.already);
+        let again = Queued {
+            id: first.id,
+            already: true,
+        };
+        for (was, then) in [
+            ("queued", "queued"),
+            ("running", "running"),
+            ("paused", "queued"),
+            ("failed", "queued"),
+        ] {
+            conn.execute("UPDATE jobs SET status = ?1, error = 'Oh no'", [was])
+                .unwrap();
+            assert_eq!(
+                queue(&conn, &new_job(link, false, "D:/Music")).unwrap(),
+                again,
+                "{was}"
+            );
+            assert_eq!(status(&conn, first.id).as_deref(), Some(then), "{was}");
+        }
+        // Waiting for a connection: tried at once.
+        conn.execute("UPDATE jobs SET not_before = 99999999999", [])
+            .unwrap();
+        assert_eq!(
+            queue(&conn, &new_job(link, false, "D:/Music")).unwrap(),
+            again
+        );
+        let held: Option<i64> = conn
+            .query_row("SELECT not_before FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held, None);
+
+        let mut others = vec![
+            new_job(link, true, "D:/Music"),
+            new_job(link, false, "E:/Music"),
+            new_job("https://youtu.be/def", false, "D:/Music"),
+        ];
+        others.push(NewJob {
+            playlist_id: Some(7),
+            ..new_job(link, false, "D:/Music")
+        });
+        others.push(NewJob {
+            batch_id: Some(1),
+            ..new_job(link, false, "D:/Music")
+        });
+        for (n, other) in others.iter().enumerate() {
+            assert!(!queue(&conn, other).unwrap().already, "number {n}");
+        }
+        // Finished: a new download, as it always was.
+        conn.execute("UPDATE jobs SET status = 'done'", []).unwrap();
+        assert!(
+            !queue(&conn, &new_job(link, false, "D:/Music"))
+                .unwrap()
+                .already
+        );
+    }
+
+    /// Three downloads of one video that nobody knew were one until they had
+    /// asked: its audio for two lists, and its video.
+    fn one_video_three_times(here: &Path) -> Connection {
+        let conn = fixture();
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        conn.execute(
+            "INSERT INTO playlists (id, name, created_at, position) VALUES (8, 'other', 0, 1)",
+            [],
+        )
+        .unwrap();
+        for (id, want_video, list) in [(1, 0, Some(7)), (2, 0, Some(8)), (3, 1, None)] {
+            conn.execute(
+                "INSERT INTO jobs (id, url, status, stage, want_video, playlist_id,
+                                   created_at, updated_at, download_root)
+                 VALUES (?1, 'https://youtu.be/abc?n=' || ?1, 'queued', 'probe', ?2, ?3, ?1, ?1, ?4)",
+                params![id, want_video, list, here.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// D222: one run a video and folder at a time. Of two that find out
+    /// while both run that they are one video, the later goes back in the
+    /// queue and says what it waits for; and none of the others is started
+    /// beside the one that went on, its video for its audio included. Then
+    /// they go, one after another.
+    #[test]
+    fn two_downloads_of_one_video_take_turns() {
+        let here = std::env::temp_dir();
+        let conn = one_video_three_times(&here);
+        assert_eq!(claimed_now(&conn, &here), [1, 2, 3], "nobody knows yet");
+        assert!(set_identity(&conn, 2, "Some Talk", "abc").unwrap());
+        for later in [1, 3] {
+            assert!(!set_identity(&conn, later, "Some Talk", "abc").unwrap());
+            assert_eq!(status(&conn, later).as_deref(), Some("queued"));
+            assert_eq!(words(&conn, later), SAME_VIDEO);
+        }
+        // Asked again, the one that went on still may.
+        assert!(set_identity(&conn, 2, "Some Talk", "abc").unwrap());
+        assert!(matches!(
+            claim_next(&conn, &here, &idle()).unwrap(),
+            Claim::Waiting
+        ));
+        finish(&conn, 2).unwrap();
+        assert_eq!(claimed_now(&conn, &here), [1], "one at a time");
+        assert_eq!(words(&conn, 1), "");
+        finish(&conn, 1).unwrap();
+        assert_eq!(claimed_now(&conn, &here), [3]);
+    }
+
+    /// D222: another folder is another file, and does not wait. A download
+    /// whose twin was paused or lost its connection does not either: there
+    /// is no run to wait for, and it picks up the bytes.
+    #[test]
+    fn only_a_run_into_the_same_folder_is_waited_for() {
+        let here = std::env::temp_dir();
+        let conn = one_video_three_times(&here);
+        conn.execute("UPDATE jobs SET video_id = 'abc'", [])
+            .unwrap();
+        let there = here.join("hp-222-other");
+        std::fs::create_dir_all(&there).unwrap();
+        conn.execute(
+            "UPDATE jobs SET download_root = ?1 WHERE id = 3",
+            [there.to_string_lossy()],
+        )
+        .unwrap();
+        assert_eq!(claimed_now(&conn, &here), [1, 3]);
+        assert!(set_identity(&conn, 3, "Some Talk", "abc").unwrap());
+        assert_eq!(words(&conn, 2), SAME_VIDEO);
+        pause_row(&conn, 1).unwrap();
+        assert_eq!(claimed_now(&conn, &here), [2]);
+        // The one that was waiting rests with the queue.
+        resume_in(&conn, 1).unwrap();
+        assert!(claimed_now(&conn, &here).is_empty());
+        assert_eq!(words(&conn, 1), SAME_VIDEO);
+        hold_offline(&conn, 2, 1).unwrap();
+        assert_eq!(words(&conn, 1), OFFLINE_WAIT);
+        assert!(claimed_now(&conn, &here).is_empty());
+        let _ = std::fs::remove_dir_all(&there);
+    }
+
+    /// D222: a video queued for two lists is one file and one track, in both
+    /// of them.
+    #[test]
+    fn a_video_in_two_lists_lands_in_both() {
+        let here = std::env::temp_dir();
+        let conn = one_video_three_times(&here);
+        let track = pipeline::Track {
+            id: "abc".into(),
+            title: "Some Talk".into(),
+            uploader: None,
+            duration_s: Some(60.0),
+            path: here
+                .join("youtube")
+                .join("Some Talk [abc].mp3")
+                .to_string_lossy()
+                .into_owned(),
+            filesize: 7_000,
+            kind: "audio".into(),
+            root: here.to_string_lossy().into_owned(),
+        };
+        let claim = || match claim_next(&conn, &here, &idle()).unwrap() {
+            Claim::Job(j) => *j,
+            _ => panic!("nothing was claimed"),
+        };
+        let (first, second) = (claim(), claim());
+        assert!(set_identity(&conn, first.id, "Some Talk", "abc").unwrap());
+        assert!(!set_identity(&conn, second.id, "Some Talk", "abc").unwrap());
+        conn.execute("DELETE FROM jobs WHERE id = 3", []).unwrap();
+        let media = land(&conn, &first, None, &track).expect("the first lands");
+        let second = claim();
+        assert!(set_identity(&conn, second.id, "Some Talk", "abc").unwrap());
+        assert_eq!(land(&conn, &second, None, &track), Some(media));
+        let filed: Vec<(i64, i64)> = conn
+            .prepare("SELECT playlist_id, media_id FROM playlist_items ORDER BY playlist_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert_eq!(filed, [(7, media), (8, media)]);
     }
 
     /// D204: a job knows the file its own download wrote from the moment it

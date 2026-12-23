@@ -41,6 +41,7 @@ pub enum PipelineError {
     /// The job was paused or cancelled, and its run found that out between
     /// two of its children (D206). Not a failure, and never written to the
     /// row as one: a row that has been stopped takes no ending from its run.
+    /// Or its video is one another run is fetching (D222), and the row waits.
     #[error("the download was stopped")]
     Stopped,
 }
@@ -2209,11 +2210,16 @@ pub async fn import_job(
     let probed = probe(app, url, job_id).await?;
 
     // Give the queue row a human name as soon as we have one, so a resumed job
-    // isn't an anonymous URL in the UI.
+    // isn't an anonymous URL in the UI. If another run is fetching the same
+    // video into the same folder, the row is back in the queue and this run
+    // is over (D222).
     if let Some(id) = job_id {
-        with_db(app, |conn| {
-            crate::jobs::set_identity(conn, id, &probed.title, &probed.id).ok()
+        let goes_on = with_db(app, |conn| {
+            crate::jobs::set_identity(conn, id, &probed.title, &probed.id)
         });
+        if matches!(goes_on, Some(Ok(false))) {
+            return Err(PipelineError::Stopped);
+        }
     }
 
     // The folder the job was queued for (#154), not whatever is chosen now: a

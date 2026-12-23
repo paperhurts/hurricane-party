@@ -43,9 +43,14 @@ async fn probe_url(
     pipeline::probe(&app, url.trim(), None).await
 }
 
-/// Queue a URL. Returns immediately; the runner picks it up.
+/// Queue a URL, or find it queued already (D222). Returns immediately; the
+/// runner picks it up.
 #[tauri::command]
-fn enqueue_url(app: AppHandle, url: String, want_video: Option<bool>) -> Result<i64, String> {
+fn enqueue_url(
+    app: AppHandle,
+    url: String,
+    want_video: Option<bool>,
+) -> Result<jobs::Queued, String> {
     // Validate before it reaches the queue so a bad URL fails at the button,
     // not three seconds later inside a worker.
     let clean = pipeline::validate_url(&url).map_err(|e| e.to_string())?;
@@ -103,7 +108,8 @@ fn enqueue_playlist(
                 want_video.unwrap_or(false),
                 Some(playlist_id),
             )
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| e.to_string())?
+            .id,
         );
     }
     let _ = app.emit("library-changed", ());
@@ -412,8 +418,9 @@ fn audio_from_video(app: AppHandle, id: i64) -> Result<FromVideo, String> {
             .map(|_| format!("https://www.youtube.com/watch?v={video_id}"))
     })
     .ok_or_else(no_link)?;
-    let job_id =
-        jobs::enqueue_in(&app, &url, false, None, Some(root)).map_err(|e| e.to_string())?;
+    let job_id = jobs::enqueue_in(&app, &url, false, None, Some(root))
+        .map_err(|e| e.to_string())?
+        .id;
     Ok(FromVideo {
         job_id,
         title,
