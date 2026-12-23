@@ -12,6 +12,7 @@ mod layout;
 mod library;
 mod localimport;
 mod media_server;
+mod one_player;
 mod packs;
 mod painted;
 mod pipeline;
@@ -2068,6 +2069,9 @@ fn wire_library_close(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
+        // First: whether there is a library for the rest to work on, and
+        // whether it is ours to open (D217).
+        .plugin(one_player::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(RunnerHandle::default())
@@ -2114,12 +2118,10 @@ pub fn run() {
             }
 
             let handle = app.handle().clone();
-            let path = handle
-                .path()
-                .app_data_dir()
-                .expect("no app data dir")
-                .join("hurricane-party.db");
-            let mut conn = db::open(&path).expect("couldn't open the database");
+            // Opened by `one_player`, before there was a window to ask it
+            // anything (D217).
+            let db = app.state::<Db>();
+            let mut conn = db.0.lock().unwrap();
 
             // D10: anything that was mid-flight when the process died goes back
             // in the queue. This re-enters the runner; it does NOT start over,
@@ -2141,7 +2143,7 @@ pub fn run() {
                 Err(e) => eprintln!("root normalization failed: {e}"),
             }
 
-            app.manage(Db(std::sync::Mutex::new(conn)));
+            drop(conn);
 
             // Asset-protocol scope is runtime state and doesn't survive a
             // restart the way the library_roots rows do, so re-grant it or

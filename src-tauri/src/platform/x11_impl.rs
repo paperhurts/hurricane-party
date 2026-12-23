@@ -260,6 +260,29 @@ impl WindowPlatform for X11Platform {
         });
     }
 
+    /// GTK's own box. tao has started GTK by now; without a display to start
+    /// it on there is nowhere to put one.
+    fn message_box(&self, text: &str, wrong: bool) {
+        use gtk::prelude::{DialogExt, GtkWindowExt};
+        if gtk::init().is_err() {
+            return;
+        }
+        let kind = if wrong {
+            gtk::MessageType::Error
+        } else {
+            gtk::MessageType::Info
+        };
+        let d = gtk::MessageDialog::new(
+            None::<&gtk::Window>,
+            gtk::DialogFlags::empty(),
+            kind,
+            gtk::ButtonsType::Ok,
+            text,
+        );
+        d.set_title("hurricane-party");
+        d.run();
+    }
+
     fn show_minimized_no_activate(&self, w: NativeWindow) {
         StubPlatform.show_minimized_no_activate(w)
     }

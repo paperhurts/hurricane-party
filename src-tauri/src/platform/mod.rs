@@ -105,6 +105,25 @@ pub trait WindowPlatform: Send + Sync {
     /// undecorated by design, so the constraint is permanent.
     fn restore_no_activate(&self, w: NativeWindow);
 
+    /// D217: bring a window to the foreground with the keyboard, for a person
+    /// who started the app again. Only as far as the window system lets this
+    /// process: where it does not, Windows flashes the taskbar button, and
+    /// that is the right answer, because the pipe can ask for this. The
+    /// toolkit's `set_focus` is not it: on Windows tao presses Alt first, to
+    /// be let through when it would not be. False where there is no such
+    /// call, and the caller uses the toolkit's.
+    fn activate(&self, _w: NativeWindow) -> bool {
+        false
+    }
+
+    /// D217: say something in a box of the system's own and wait for it to be
+    /// closed, for when the app cannot start: there is no window of ours to
+    /// say it in yet, and the dialog plugin's box is not one to wait for on
+    /// the main thread, by its own account. On the main thread, before the
+    /// event loop runs. `wrong`: something failed, and it is not only news.
+    /// Where there is no box, the log has had it already.
+    fn message_box(&self, _text: &str, _wrong: bool) {}
+
     /// #191: show a window that has never been shown, minimised and without
     /// focus: into the taskbar and nowhere else. A video that comes up in the
     /// queue while the person has the player minimised gets its window this

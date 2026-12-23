@@ -12,10 +12,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsIconic, PeekMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
-    PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DPICHANGED,
+    DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsIconic, PeekMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DPICHANGED,
 };
 
 mod tree;
@@ -434,6 +434,36 @@ impl WindowPlatform for Win32Platform {
         // SAFETY: see D54 — caller must not hold the state lock.
         unsafe {
             let _ = ShowWindow(hwnd(w), SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn activate(&self, w: NativeWindow) -> bool {
+        // SAFETY: see D54 — caller must not hold the state lock.
+        unsafe {
+            let _ = SetForegroundWindow(hwnd(w));
+        }
+        true
+    }
+
+    fn message_box(&self, text: &str, wrong: bool) {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+        };
+        let icon = if wrong {
+            MB_ICONERROR
+        } else {
+            MB_ICONINFORMATION
+        };
+        // SAFETY: both strings are NUL-terminated and outlive the call, which
+        // has no owner window and returns when the box is closed.
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(text),
+                w!("hurricane-party"),
+                MB_OK | icon | MB_SETFOREGROUND,
+            );
         }
     }
 

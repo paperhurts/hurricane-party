@@ -140,7 +140,8 @@ the two remaining Claude Code commands, are in `CLAUDE.md`.
 | `.sid/` | Scratch screenshots, gitignored |
 
 Data lives in `%APPDATA%\dev.paperhurts.hurricane-party\` — `hurricane-party.db`,
-`library/`, `skins/` (every skin imported or made), and `cookies.txt` once you have
+the `.lock` beside it that keeps a second player off it (D217), `library/`,
+`skins/` (every skin imported or made), and `cookies.txt` once you have
 exported one from a browser (D113). Deleting that directory is a clean reset.
 
 ## Where the project is

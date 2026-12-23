@@ -2782,6 +2782,29 @@ fn restore_if_back(app: &AppHandle) {
     reconcile_later(app);
 }
 
+/// The way back for a person who starts the app again (D217): every classic
+/// window that is in the taskbar comes out of it, by whichever road it went
+/// there. One that is switched off is hidden and stays so, minimised first or
+/// not. On the main thread. The flag is cleared here, not at the watch's next
+/// look, where Main is up already: `raise_group` lifts nothing while it is set.
+pub fn restore_group(app: &AppHandle) {
+    let handles = {
+        let state = app.state::<Wm>();
+        let s = state.0.lock().unwrap();
+        CLASSIC.map(|id| (id, s.handle(id)))
+    }; // D54: the lock is gone before any window is touched.
+    let p = platform::platform();
+    for (id, w) in handles {
+        let on = app
+            .get_webview_window(label_of(id))
+            .is_some_and(|w| w.is_visible().unwrap_or(false));
+        if on && !w.is_none() && p.is_minimized(w) {
+            p.restore_no_activate(w);
+        }
+    }
+    restore_if_back(app);
+}
+
 /// Show the classic windows `minimize_group` hid (D182), where the model has
 /// them. A window manager places a window that comes back from hidden as if
 /// it were new (Mutter put the EQ and playlist wherever it liked, found by
