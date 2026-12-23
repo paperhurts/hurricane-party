@@ -1157,6 +1157,9 @@ async fn set_ffmpeg(app: AppHandle, path: String) -> Result<String, String> {
             async move {
                 use tauri_plugin_shell::process::CommandEvent;
                 let (mut rx, child) = cmd.spawn().map_err(|e| format!("it would not run: {e}"))?;
+                // With whatever it starts (D221): a package manager's ffmpeg
+                // is often a small program that starts the real one.
+                let child = jobs::Child::new(child);
                 let mut out = Vec::new();
                 // An ffmpeg answers these in well under a second. One that
                 // has not answered in ten is not one to keep, and is stopped.
@@ -1176,7 +1179,7 @@ async fn set_ffmpeg(app: AppHandle, path: String) -> Result<String, String> {
                     .await
                     .is_err()
                 {
-                    let _ = child.kill();
+                    jobs::kill(child);
                     return Err("it did not answer within ten seconds".to_string());
                 }
                 Ok(String::from_utf8_lossy(&out).into_owned())
@@ -2332,8 +2335,9 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        // D210: the one thing done on the way out; the exits themselves
-        // (D63, D87) are untouched.
+        // The one thing done on the way out: what is still downloading is
+        // ended (D221) and the kills are waited for (D210). The exits
+        // themselves (D63, D87) are untouched.
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 jobs::before_exit(app);

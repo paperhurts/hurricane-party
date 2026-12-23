@@ -12,7 +12,7 @@
 //! thread, and D54's deadlock cannot happen here.
 
 use super::stub::StubPlatform;
-use super::{DiskSpace, NativeWindow, TreeEvent, TreeWatch, Volume, WindowPlatform};
+use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform};
 use std::ffi::CString;
 use std::os::raw::{c_long, c_uchar, c_ulong};
 use std::ptr;
@@ -314,8 +314,8 @@ impl WindowPlatform for X11Platform {
         true
     }
 
-    fn kill_tree(&self, pid: u32) {
-        procs::kill_tree(pid)
+    fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {
+        Box::new(procs::Tree(pid))
     }
 
     fn spawn_quiet(

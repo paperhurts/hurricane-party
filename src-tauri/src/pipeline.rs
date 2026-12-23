@@ -763,13 +763,16 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
     let _ = std::fs::remove_file(&out);
 
     let args = cookie_read_args(&source.spec, &out);
-    let (mut rx, _child) = app
+    let (mut rx, child) = app
         .shell()
         .sidecar("yt-dlp")
         .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
         .args(args)
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
+    // No Pause for this one, and it does not outlive the app (D221): what it
+    // is writing is a browser's cookies.
+    let _held = crate::jobs::Child::new(child);
 
     let mut tail = Tail::new();
     while let Some(ev) = rx.recv().await {
@@ -1110,8 +1113,16 @@ pub(crate) fn validate_url(raw: &str) -> Result<String> {
 /// has been paused or cancelled. Asked at the head of every stage, so a stop
 /// that landed while the job had no child to kill, after its claim, or
 /// between two stages, starts nothing more. A probe made for no job (a
-/// pasted link) has no row and nothing to ask.
+/// pasted link) has no row and nothing to ask. Nothing goes on once the app
+/// is closing (D221).
 fn goes_on(app: &AppHandle, job_id: Option<i64>) -> Result<()> {
+    if app
+        .state::<crate::jobs::RunnerHandle>()
+        .in_flight
+        .is_leaving()
+    {
+        return Err(PipelineError::Stopped);
+    }
     let Some(id) = job_id else {
         return Ok(());
     };
@@ -1128,17 +1139,21 @@ fn goes_on(app: &AppHandle, job_id: Option<i64>) -> Result<()> {
 /// `jobs::register`): a stop that came between the stage's first look and
 /// here found no child of this stage to kill, so the stage ends the child
 /// itself and stops.
+///
+/// A child of no job is handed back, for the stage to keep until it is done:
+/// on Windows, letting go of it ends it (D221).
 fn track_child(
     app: &AppHandle,
     job_id: Option<i64>,
     child: tauri_plugin_shell::process::CommandChild,
-) -> Result<()> {
+) -> Result<Option<crate::jobs::Child>> {
+    let child = crate::jobs::Child::new(child);
     let Some(id) = job_id else {
-        return Ok(());
+        return Ok(Some(child));
     };
     let running = app.state::<crate::jobs::Running>();
     match crate::jobs::register(&running.0, id, child, || goes_on(app, job_id).is_ok()) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(None),
         Err(child) => {
             if let Some(child) = child {
                 crate::jobs::kill(child);
@@ -1183,7 +1198,7 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child)?;
+    let _held = track_child(app, job_id, child)?;
 
     let mut json = String::new();
     let mut tail = Tail::new();
@@ -1429,13 +1444,14 @@ pub async fn probe_playlist(app: &AppHandle, url: &str) -> Result<PlaylistProbe>
         "--".into(),
         url.clone(),
     ]);
-    let (mut rx, _child) = app
+    let (mut rx, child) = app
         .shell()
         .sidecar("yt-dlp")
         .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
         .args(args)
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
+    let _held = crate::jobs::Child::new(child); // for as long as it runs (D221)
 
     let mut json = String::new();
     let mut tail = Tail::new();
@@ -1625,7 +1641,7 @@ async fn download_media(
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child)?;
+    let _held = track_child(app, job_id, child)?;
 
     let mut tail = Tail::new();
     let mut code = 0;
@@ -2113,7 +2129,10 @@ async fn extract_mp3(
     // the run does not leave on the spot: it waits below until ffmpeg has
     // gone, as it does for one stopped later, so that the scratch is no
     // longer open in ffmpeg when it is removed.
-    let stopped = track_child(app, job_id, child).err();
+    let (stopped, _held) = match track_child(app, job_id, child) {
+        Ok(held) => (None, held),
+        Err(stop) => (Some(stop), None),
+    };
 
     let mut tail = Tail::new();
     let mut code = 0;

@@ -1,9 +1,10 @@
 //! The Windows implementation of [`WindowPlatform`]. Six calls, D44 + D57.
 //!
 //! Every `unsafe` block in the window engine is in this file. The folder
-//! watch (#111) is in `tree`, beside it.
+//! watch (#111) is in `tree`, beside it, and what ends a download (D221) is
+//! in `job`.
 
-use super::{DiskSpace, NativeWindow, TreeEvent, TreeWatch, Volume, WindowPlatform};
+use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::HiDpi::{
@@ -18,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DPICHANGED,
 };
 
+mod job;
 mod tree;
 
 pub struct Win32Platform;
@@ -219,18 +221,8 @@ impl WindowPlatform for Win32Platform {
         unsafe { IsIconic(hwnd(w)) }.as_bool()
     }
 
-    fn kill_tree(&self, pid: u32) {
-        use std::os::windows::process::CommandExt;
-        // `taskkill /T` walks the tree the way the process table records it,
-        // which is the thing `CommandChild::kill` does not do. No window: a
-        // console flashing up on every Pause would be a bug of its own.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {
+        Box::new(job::JobTree::new(pid))
     }
 
     fn spawn_quiet(

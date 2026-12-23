@@ -179,7 +179,8 @@ pub trait WindowPlatform: Send + Sync {
         false
     }
 
-    /// D117: end a process **and every process it started**.
+    /// D117, D221: hold a program the app has just started, so that it
+    /// **and every process it starts** can be ended together.
     ///
     /// The one call here that is not about a window, and it is here for the
     /// same reason the others are: the portable answer is wrong on Windows.
@@ -189,11 +190,14 @@ pub trait WindowPlatform: Send + Sync {
     /// keeps writing the `.part` file — and a Resume then starts a second
     /// writer on the same file. Measured on the real binary before this
     /// existed: Pause ended one of the two processes and not the other.
-    fn kill_tree(&self, pid: u32);
+    ///
+    /// Asked at once after the start, by a caller that keeps its own handle
+    /// to the child for as long as it keeps the answer.
+    fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree>;
 
     /// Start a program of our own with no console window and nothing on its
     /// standard streams (#192, D157: Cap'n Capy). Here for the reason
-    /// `kill_tree` is: without the flag, a console program started from a GUI
+    /// `hold_tree` is: without the flag, a console program started from a GUI
     /// app flashes a console window up, and the flag is Windows-only.
     fn spawn_quiet(
         &self,
@@ -221,7 +225,7 @@ pub trait WindowPlatform: Send + Sync {
     ) -> std::io::Result<std::process::Output>;
 
     /// Open a folder in the OS file manager (#155). Not about a window
-    /// either, and here for the same reason as `kill_tree`: there is no
+    /// either, and here for the same reason as `hold_tree`: there is no
     /// portable call, and the shell's own "open" is the one that gets a path
     /// with spaces or commas right, where handing it to `explorer.exe` on a
     /// command line does not. The caller decides which folder; nothing from
@@ -297,6 +301,18 @@ pub enum TreeEvent {
     /// The watch stopped on its own: the folder went away, or reading it
     /// failed.
     Ended,
+}
+
+/// A program the app started and every process that program starts (D117,
+/// D221), held from the moment it was started.
+///
+/// On Windows, letting go of this ends whatever is left of it, so that no
+/// download outlives the app however the app ends. So it is kept for as long
+/// as the program is wanted, also where nothing will ever ask for its end.
+#[must_use = "on Windows the program is ended when this is dropped"]
+pub trait ProcessTree: Send {
+    /// End all of it now. A program that has already gone is no error.
+    fn end(&self);
 }
 
 /// A running watch. Dropping it stops the watch, and returns once it has.

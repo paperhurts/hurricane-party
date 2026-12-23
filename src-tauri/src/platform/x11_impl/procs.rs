@@ -3,6 +3,7 @@
 //! Not about X at all; here because this is the Linux platform. Both calls
 //! answer the question the Windows ones answer, the way Linux keeps it.
 
+use super::super::ProcessTree;
 use std::path::{Path, PathBuf};
 
 /// Every pid and its parent, as `/proc` has them now.
@@ -44,13 +45,23 @@ fn descendants(pid: u32, table: &[(u32, u32)]) -> Vec<u32> {
     tree
 }
 
+/// A program the app started, by its pid (D221). Nothing is held: the tree is
+/// looked for when it is to be ended, and a program that is let go runs on.
+pub struct Tree(pub u32);
+
+impl ProcessTree for Tree {
+    fn end(&self) {
+        kill_tree(self.0)
+    }
+}
+
 /// D117 on Linux. yt-dlp's Linux build is a PyInstaller one-file build too,
 /// so the pid the app holds is a bootloader with the downloader under it, and
 /// that starts ffmpeg. A process group would end them all, but the shell
 /// plugin starts a sidecar in the app's own group. So the tree is walked from
 /// `/proc`, each process stopped as it is found so that none can start
 /// another behind the walk, and then every one of them is killed.
-pub fn kill_tree(pid: u32) {
+fn kill_tree(pid: u32) {
     let mut stopped: Vec<u32> = Vec::new();
     // Twice round: a child started between reading the table and stopping
     // its parent is in the second read.
