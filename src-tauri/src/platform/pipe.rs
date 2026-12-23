@@ -275,3 +275,48 @@ mod tests {
         });
     }
 }
+
+/// What both transports must do for the control channel, held to on both.
+#[cfg(test)]
+mod last_words {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[cfg(windows)]
+    async fn connect(at: &str) -> impl Stream {
+        tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(at)
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn connect(at: &str) -> impl Stream {
+        tokio::net::UnixStream::connect(at).await.unwrap()
+    }
+
+    /// A line that is too long is answered and the connection closed (D219),
+    /// with the client perhaps still in the middle of sending it. The answer
+    /// is only worth giving if it can still be read.
+    #[test]
+    fn what_is_said_before_a_close_reaches_a_client_that_was_still_writing() {
+        tauri::async_runtime::block_on(async {
+            let name = format!(r"\\.\pipe\hp-test-{}-last-words", std::process::id());
+            let mut l = listen(&name, ListenOptions::default()).unwrap();
+            let mut client = connect(&endpoint(&name)).await;
+            let mut server = l.accept().await.unwrap();
+            let client = tauri::async_runtime::spawn(async move {
+                // Whether this is refused is the transport's affair: a named
+                // pipe takes it all at once and sends it behind our back.
+                let _ = client.write_all(&vec![b'x'; 1024 * 1024]).await;
+                let mut said = String::new();
+                let _ = BufReader::new(client).read_line(&mut said).await;
+                said
+            });
+            let mut some = [0u8; 1024];
+            server.read_exact(&mut some).await.unwrap();
+            server.write_all(b"too long\n").await.unwrap();
+            drop(server);
+            assert_eq!(client.await.unwrap(), "too long\n");
+        });
+    }
+}

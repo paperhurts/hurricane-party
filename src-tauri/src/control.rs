@@ -16,10 +16,14 @@
 
 use hp_control::{
     hello_result, Command, Event, PlayerState, PlaylistSummary, Request, Response, SearchResult,
-    Status, TrackSummary, SEARCH_LIMIT,
+    Status, TrackSummary, MAX_LINE, SEARCH_LIMIT,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::sync::{mpsc, oneshot};
 
 /// What each transport last reported. Not authoritative — a mirror.
 ///
@@ -60,19 +64,51 @@ impl Mirror {
 #[derive(Default, Clone)]
 pub struct Broadcaster(Arc<Mutex<Vec<Sub>>>);
 
-/// One connection's feed: each event's line, and the capability it belongs
+/// What a connection is fed: each event's line, and the capability it belongs
 /// to, so the connection can keep only what it asked for at `hello` (#184).
-type Sub = tokio::sync::mpsc::UnboundedSender<(&'static str, String)>;
+type Told = (&'static str, String);
+
+/// How many events may wait for a connection that is not reading them before
+/// it is let go (D219): a minute of the fastest thing the player sends, the
+/// layout during a drag. Everything else comes at the pace of a person or of
+/// a song, and what waits here is on top of the 64 KB the pipe itself holds.
+/// An event is under a kilobyte, so that is a megabyte a connection at most.
+const BACKLOG: usize = 60_000 / crate::layout::EVERY.as_millis() as usize;
+
+/// The broadcaster's end of one connection.
+struct Sub {
+    tx: mpsc::Sender<Told>,
+    /// Never sent on. It goes when this does, and that is how a connection
+    /// hears it has been let go, wherever it is waiting.
+    _held: oneshot::Sender<()>,
+}
+
+/// The connection's end. Its place among the clients goes when it does.
+pub struct Subscription {
+    events: mpsc::Receiver<Told>,
+    let_go: oneshot::Receiver<()>,
+    of: Broadcaster,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.events.close();
+        self.of.0.lock().unwrap().retain(|s| !s.tx.is_closed());
+    }
+}
 
 impl Broadcaster {
-    pub fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<(&'static str, String)> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.0.lock().unwrap().push(tx);
-        rx
+    pub fn subscribe(&self) -> Subscription {
+        let (tx, events) = mpsc::channel(BACKLOG);
+        let (held, let_go) = oneshot::channel();
+        self.0.lock().unwrap().push(Sub { tx, _held: held });
+        Subscription {
+            events,
+            let_go,
+            of: self.clone(),
+        }
     }
-    /// Whether anyone has connected and not yet been found gone. A client that
-    /// left is only noticed on the next send, so this can say yes for a
-    /// moment too long, never no too early.
+    /// Whether anyone is connected.
     pub fn has_clients(&self) -> bool {
         !self.0.lock().unwrap().is_empty()
     }
@@ -80,12 +116,12 @@ impl Broadcaster {
         let Ok(line) = serde_json::to_string(ev) else {
             return;
         };
-        // Dropping closed senders here is the only cleanup: a client that went
-        // away is discovered on the next send, not tracked separately.
+        // Never waits. A connection with no room left has stopped reading,
+        // and is let go here rather than grown for as long as it stays.
         self.0
             .lock()
             .unwrap()
-            .retain(|tx| tx.send((ev.capability(), line.clone())).is_ok());
+            .retain(|s| s.tx.try_send((ev.capability(), line.clone())).is_ok());
     }
 }
 
@@ -355,7 +391,6 @@ pub fn current(app: &AppHandle) -> PlayerState {
 /// stream and that the framing is lines, nothing about the OS.
 pub fn spawn_server(app: AppHandle, broadcaster: Broadcaster) {
     use crate::platform::pipe;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     tauri::async_runtime::spawn(async move {
         // Tried again every few seconds while another player holds the
@@ -386,47 +421,124 @@ pub fn spawn_server(app: AppHandle, broadcaster: Broadcaster) {
             };
 
             let app = app.clone();
-            let mut events = broadcaster.subscribe();
-            // Nothing is granted, and no event is sent, until hello (#184).
-            let mut granted: Option<Vec<&'static str>> = None;
-            tauri::async_runtime::spawn(async move {
-                let (reader, mut writer) = tokio::io::split(server);
-                let mut lines = BufReader::new(reader).lines();
-                loop {
-                    tokio::select! {
-                        // Unsolicited events, pushed as they happen.
-                        Some((cap, line)) = events.recv() => {
-                            if !granted.as_ref().is_some_and(|g| g.contains(&cap)) {
-                                continue;
-                            }
-                            if writer.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                                break;
-                            }
-                        }
-                        line = lines.next_line() => {
-                            let Ok(Some(line)) = line else { break };
-                            if line.trim().is_empty() {
-                                continue;
-                            }
-                            let resp = match serde_json::from_str::<Request>(&line) {
-                                Ok(req) => {
-                                    let st = app.state::<ControlState>();
-                                    handle(&app, &st, &mut granted, &req)
-                                }
-                                Err(e) => Response::err(0, format!("malformed request: {e}")),
-                            };
-                            let Ok(mut out) = serde_json::to_string(&resp) else { break };
-                            out.push('\n');
-                            if writer.write_all(out.as_bytes()).await.is_err() {
-                                break;
-                            }
-                        }
-                        else => break,
-                    }
-                }
-            });
+            let sub = broadcaster.subscribe();
+            tauri::async_runtime::spawn(converse(server, sub, move |granted, req| {
+                let st = app.state::<ControlState>();
+                handle(&app, &st, granted, req)
+            }));
         }
     });
+}
+
+/// One client, from its connection to its end: its lines answered and its
+/// events sent, each within a limit (D219). `answer` is `handle`, passed in
+/// so this can be held to those limits without an app.
+async fn converse(
+    conn: impl AsyncRead + AsyncWrite,
+    mut sub: Subscription,
+    mut answer: impl FnMut(&mut Option<Vec<&'static str>>, &Request) -> Response,
+) {
+    let events = &mut sub.events;
+    let talk = async {
+        // Nothing is granted, and no event is sent, until hello (#184).
+        let mut granted: Option<Vec<&'static str>> = None;
+        let (reader, mut writer) = tokio::io::split(conn);
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        loop {
+            tokio::select! {
+                // Unsolicited events, pushed as they happen.
+                Some((cap, event)) = events.recv() => {
+                    if !granted.as_ref().is_some_and(|g| g.contains(&cap)) {
+                        continue;
+                    }
+                    if writer.write_all(format!("{event}\n").as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                got = next_line(&mut reader, &mut line) => {
+                    let resp = match got {
+                        Got::End => break,
+                        Got::Line => reply_to(&line, |req| answer(&mut granted, req)),
+                        Got::TooLong => Some(Response::err(
+                            0,
+                            format!("malformed request: a line is at most {MAX_LINE} bytes"),
+                        )),
+                    };
+                    line.clear();
+                    if let Some(resp) = resp {
+                        let Ok(mut out) = serde_json::to_string(&resp) else { break };
+                        out.push('\n');
+                        if writer.write_all(out.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Where the next line starts is somewhere past what was
+                    // read, so there is no next line.
+                    if got == Got::TooLong {
+                        break;
+                    }
+                }
+                else => break,
+            }
+        }
+    };
+    tokio::select! {
+        _ = talk => {}
+        // Around the whole of it: a client that has stopped reading is one
+        // this task is waiting to write to.
+        _ = &mut sub.let_go => {
+            eprintln!("hp-control: a client stopped reading and was let go, {BACKLOG} events behind");
+        }
+    }
+}
+
+/// What came of waiting for a line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Got {
+    Line,
+    TooLong,
+    End,
+}
+
+/// Read the next line into `line`, no further than one byte past the longest
+/// there may be. `line` keeps what has come between calls, so an event going
+/// out while a line is half here loses none of it.
+async fn next_line(reader: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Got {
+    let room = (MAX_LINE + 1).saturating_sub(line.len()) as u64;
+    match reader.take(room).read_until(b'\n', line).await {
+        Err(_) => Got::End,
+        Ok(_) if line.ends_with(b"\n") => Got::Line,
+        Ok(_) if line.len() > MAX_LINE => Got::TooLong,
+        // The client is done. What it ended on is a line with no newline.
+        Ok(_) if !line.is_empty() => Got::Line,
+        Ok(_) => Got::End,
+    }
+}
+
+/// The reply one line gets; none for a blank one.
+fn reply_to(line: &[u8], answer: impl FnOnce(&Request) -> Response) -> Option<Response> {
+    let Ok(text) = std::str::from_utf8(line) else {
+        let id = id_in(&String::from_utf8_lossy(line));
+        return Some(Response::err(id, "malformed request: not UTF-8"));
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(match serde_json::from_str::<Request>(text) {
+        Ok(req) => answer(&req),
+        Err(e) => Response::err(id_in(text), format!("malformed request: {e}")),
+    })
+}
+
+/// The id in a line that is not a request the player can read, so a client
+/// matching replies by id still hears which one was refused. 0, what a
+/// request that names none has, when there is none to find.
+fn id_in(text: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("id")?.as_u64())
+        .unwrap_or(0)
 }
 
 /// Main's ramp, checked against what the pipe promises (`hp_control::ramp`)
@@ -529,6 +641,222 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap()
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        tauri::async_runtime::block_on(f)
+    }
+
+    fn event(n: usize) -> Event {
+        Event::StateChanged {
+            state: n.to_string(),
+        }
+    }
+
+    /// A client on a connection whose far end buffers `room` bytes, talking
+    /// to `converse` with an `answer` that grants everything at hello and
+    /// says which command it was handed. The task ends when the connection
+    /// does.
+    fn connected(
+        bc: &Broadcaster,
+        room: usize,
+    ) -> (
+        BufReader<tokio::io::DuplexStream>,
+        tauri::async_runtime::JoinHandle<()>,
+    ) {
+        let (client, server) = tokio::io::duplex(room);
+        let task = tauri::async_runtime::spawn(converse(server, bc.subscribe(), |granted, req| {
+            *granted = Some(hp_control::granted(None));
+            Response::ok(req.id, serde_json::json!(req.cmd))
+        }));
+        (BufReader::new(client), task)
+    }
+
+    /// The next line the client is sent; None once the connection is closed.
+    async fn hears(client: &mut BufReader<tokio::io::DuplexStream>) -> Option<serde_json::Value> {
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        (!line.is_empty()).then(|| serde_json::from_str(&line).unwrap())
+    }
+
+    /// A status request exactly `len` bytes long, before its newline.
+    fn request_of(len: usize) -> Vec<u8> {
+        let mut s = String::from(r#"{"id":5,"cmd":"status""#);
+        s.push_str(&" ".repeat(len - s.len() - 1));
+        s.push_str("}\n");
+        assert_eq!(s.len(), len + 1);
+        s.into_bytes()
+    }
+
+    /// D219: the longest line there may be is a request like any other, and
+    /// one byte more is answered and ends the connection.
+    #[test]
+    fn a_line_longer_than_the_limit_is_answered_and_the_connection_closed() {
+        run(async {
+            let (mut c, task) = connected(&Broadcaster::default(), 256 * 1024);
+            for _ in 0..2 {
+                c.write_all(&request_of(MAX_LINE)).await.unwrap();
+                let v = hears(&mut c).await.unwrap();
+                assert_eq!((v["id"].as_u64(), v["ok"].as_bool()), (Some(5), Some(true)));
+            }
+            c.write_all(&request_of(MAX_LINE + 1)).await.unwrap();
+            let v = hears(&mut c).await.unwrap();
+            assert_eq!(v["ok"], false);
+            assert!(v["error"].as_str().unwrap().contains("65536"), "{v}");
+            assert_eq!(hears(&mut c).await, None, "and it is closed");
+            task.await.unwrap();
+        });
+    }
+
+    /// D219: bytes with no newline at all are held no further than the
+    /// limit. The far end buffers little, so what `converse` has not taken is
+    /// still the client's to send.
+    #[test]
+    fn a_client_that_never_ends_its_line_is_not_read_for_ever() {
+        run(async {
+            let (mut c, task) = connected(&Broadcaster::default(), 1024);
+            let endless = vec![b'x'; 4 * MAX_LINE];
+            assert!(c.write_all(&endless).await.is_err(), "it was let finish");
+            task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf_8_is_answered_and_the_connection_goes_on() {
+        run(async {
+            let (mut c, _task) = connected(&Broadcaster::default(), 4096);
+            // "Eivør" in Windows-1252.
+            c.write_all(b"{\"id\":9,\"cmd\":\"search\",\"q\":\"Eiv\xF8r\"}\n")
+                .await
+                .unwrap();
+            let v = hears(&mut c).await.unwrap();
+            assert_eq!(
+                (v["id"].as_u64(), v["ok"].as_bool()),
+                (Some(9), Some(false))
+            );
+            assert_eq!(v["error"], "malformed request: not UTF-8");
+            // A blank line is still nothing, and the next request is heard.
+            c.write_all(b"\r\n{\"id\":10,\"cmd\":\"status\"}\r\n")
+                .await
+                .unwrap();
+            let v = hears(&mut c).await.unwrap();
+            assert_eq!(
+                (v["id"].as_u64(), v["ok"].as_bool()),
+                (Some(10), Some(true))
+            );
+        });
+    }
+
+    #[test]
+    fn a_refused_line_is_answered_with_the_id_it_has() {
+        let said = |line: &str| {
+            let r = reply_to(line.as_bytes(), |_| panic!("answered: {line}")).unwrap();
+            assert!(!r.ok);
+            let why = r.error.unwrap();
+            assert!(why.starts_with("malformed request: "), "{why}");
+            r.id
+        };
+        assert_eq!(
+            said(r#"{"id":7,"cmd":"subscribe_viz","bands":-8}"#),
+            7,
+            "a number out of the field's type"
+        );
+        assert_eq!(
+            said(r#"{"id":10,"cmd":"queue_playlist","playlist_id":"12"}"#),
+            10
+        );
+        assert_eq!(said(r#"{"id":11}"#), 11, "no cmd at all");
+        // No id the reply could carry.
+        for line in [
+            r#"{"id":"seven","cmd":"status"}"#,
+            r#"{"id":-1,"cmd":"status"}"#,
+            r#"{"cmd":"seek","pos_s":"soon"}"#,
+            "[7]",
+            "not json",
+        ] {
+            assert_eq!(said(line), 0, "{line}");
+        }
+    }
+
+    /// D219, from both sides: everything that may wait does, in order, and
+    /// one more lets the connection go.
+    #[test]
+    fn a_connection_is_let_go_when_it_falls_a_whole_backlog_behind() {
+        let bc = Broadcaster::default();
+        let mut sub = bc.subscribe();
+        for round in 0..2 {
+            for n in 0..BACKLOG {
+                bc.send(&event(n));
+            }
+            assert!(bc.has_clients(), "let go with room left, round {round}");
+            for n in 0..BACKLOG {
+                let (_, line) = sub.events.try_recv().unwrap();
+                assert!(line.contains(&format!("\"{n}\"")), "{line}");
+            }
+        }
+        for n in 0..=BACKLOG {
+            bc.send(&event(n));
+        }
+        assert!(!bc.has_clients());
+        assert!(matches!(
+            sub.let_go.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    /// The task is waiting to write to a client that will never read, which
+    /// is where it must be ended from.
+    #[test]
+    fn a_client_that_stops_reading_is_disconnected() {
+        run(async {
+            let bc = Broadcaster::default();
+            let (mut c, task) = connected(&bc, 64);
+            c.write_all(b"{\"cmd\":\"hello\"}\n").await.unwrap();
+            assert!(hears(&mut c).await.is_some());
+            // More than may wait, than the far end buffers, and than the task
+            // has in hand.
+            for n in 0..BACKLOG + 64 {
+                bc.send(&event(n));
+            }
+            assert!(!bc.has_clients());
+            task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_client_that_reads_hears_everything_for_as_long_as_it_stays() {
+        run(async {
+            let bc = Broadcaster::default();
+            let (mut c, _task) = connected(&bc, 64);
+            c.write_all(b"{\"cmd\":\"hello\"}\n").await.unwrap();
+            assert!(hears(&mut c).await.is_some());
+            for n in 0..2 * BACKLOG {
+                bc.send(&event(n));
+                let v = hears(&mut c).await.unwrap();
+                assert_eq!(v["state"], n.to_string());
+            }
+            assert!(bc.has_clients());
+        });
+    }
+
+    /// A connection's place goes with it, and not at the next event, which
+    /// while the player sits idle may be tomorrow.
+    #[test]
+    fn a_connection_that_ends_leaves_nothing_behind() {
+        run(async {
+            let bc = Broadcaster::default();
+            let stays = bc.subscribe();
+            for _ in 0..3 {
+                let (mut c, task) = connected(&bc, 4096);
+                c.write_all(b"{\"cmd\":\"status\"}\n").await.unwrap();
+                assert!(hears(&mut c).await.is_some());
+                drop(c);
+                task.await.unwrap();
+            }
+            assert_eq!(bc.0.lock().unwrap().len(), 1, "the one still connected");
+            drop(stays);
+            assert!(!bc.has_clients());
+        });
     }
 
     /// #184: nothing before hello; after it, only what was asked for, with

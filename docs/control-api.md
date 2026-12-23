@@ -33,6 +33,8 @@ Any local process may connect. There is no authentication: an attacker who can o
 ← {"id":7, "ok":false, "error":"\"search\" needs q"}
 ```
 
+An `id` is a whole number, 0 or more; leave it out and the reply says 0. A line is at most 65,536 bytes, its newline not counted, which is many times the longest request here. A longer one is refused and the connection closed, since where the next line starts is lost with it (D219).
+
 An **event** is a line with an `event` field and no `id`, sent when something changes. A client reading replies and events off the same stream tells them apart by `id`.
 
 ---
@@ -187,6 +189,8 @@ The 24 colours the analyser draws with right now, darkest first, each `#rrggbb` 
 | `layout_changed` | `layout` | a window moved, resized, shaded, shown or hidden, a bond was made or broken, a display came or went. At most every 50 ms during a drag, always once after the last change, never twice the same. Same shape as `layout`'s result |
 | `palette_changed` | `palette` | the skin or the theme changed the ramp. Same shape as `palette`'s result |
 
+**Keep reading.** Events wait for a client that is slow, 1,200 of them, which is a minute of a window being dragged without a stop. A connection that falls further behind than that has stopped reading, and is closed (D219). Its viz pipes are not: they have a rule of their own, below. A client that wants no events says so with `want`, and one that is finished closes the connection.
+
 ---
 
 ## Viz channel
@@ -229,7 +233,7 @@ Every refusal is a reply with `"ok": false` and an `error` in words:
 - `"search" needs q`: a field is missing
 - `"subscribe_viz": bands must be 8..=128, not 4`: a field is out of range
 - `protocol version 2 is not supported (this server speaks 1)`
-- `malformed request: …`: the line is not a request
+- `malformed request: …`: the line is not a request: not JSON, no `cmd`, a field of the wrong type, not UTF-8, or too long. The reply carries the line's own `id` where it has one that can be read, and 0 where it does not. Only a line that is too long also ends the connection
 - `say hello first: …`
 - `"next" needs "transport", and this connection asked for ["viz"] at hello`
 - and the domain's own: `no playlist 99`, `"At Port" is on hp, which isn't plugged in`
