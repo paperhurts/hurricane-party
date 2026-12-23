@@ -299,7 +299,7 @@ mod last_words {
     /// is only worth giving if it can still be read.
     #[test]
     fn what_is_said_before_a_close_reaches_a_client_that_was_still_writing() {
-        tauri::async_runtime::block_on(async {
+        let all = async {
             let name = format!(r"\\.\pipe\hp-test-{}-last-words", std::process::id());
             let mut l = listen(&name, ListenOptions::default()).unwrap();
             let mut client = connect(&endpoint(&name)).await;
@@ -317,6 +317,12 @@ mod last_words {
             server.write_all(b"too long\n").await.unwrap();
             drop(server);
             assert_eq!(client.await.unwrap(), "too long\n");
+        };
+        tauri::async_runtime::block_on(async {
+            let wait = std::time::Duration::from_secs(20);
+            tokio::time::timeout(wait, all)
+                .await
+                .expect("still waiting")
         });
     }
 }

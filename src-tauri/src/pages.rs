@@ -110,6 +110,8 @@ mod tests {
                 "http://localhost/main.html",
                 "http://localhost:1421/main.html",
                 "tauri://example.com/main.html",
+                "asset://localhost/main.html",
+                "file://tauri.localhost/main.html",
             ] {
                 assert!(!own(to, home), "{to} at {home}");
             }

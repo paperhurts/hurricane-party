@@ -401,12 +401,21 @@ mod tests {
         assert_eq!(parse(&[], t), None);
     }
 
+    /// A client's end of a connection to `l`. What it reads is always there
+    /// already; the wait is for a server that never let it go.
+    fn client_of(l: &TcpListener) -> TcpStream {
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        client
+    }
+
     /// A connection to a listener of the test's own: the client's end, and
     /// the server's as it was accepted.
     fn connected() -> (TcpStream, TcpStream) {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        (client, l.accept().unwrap().0)
+        (client_of(&l), l.accept().unwrap().0)
     }
 
     /// Long enough that nothing here ever waits for it.
@@ -442,6 +451,20 @@ mod tests {
         c.write_all(head_of(MAX_HEAD + 1, &file).as_bytes())
             .unwrap();
         assert!(admit(Strangers::default().wait(s), "abc123", AGES)
+            .unwrap()
+            .is_none());
+        assert!(all_of(c).starts_with("HTTP/1.1 431 "));
+    }
+
+    /// A line with no end is still a head, and is not waited on to the last.
+    #[test]
+    fn a_head_that_is_one_endless_line_is_given_up_at_the_limit() {
+        let (mut c, s) = connected();
+        c.write_all(&vec![b'x'; MAX_HEAD + 1]).unwrap();
+        // Nothing more is coming, so a head read past its limit is one that
+        // is waited for, and that is an error and not None.
+        let who = Strangers::default().wait(s);
+        assert!(admit(who, "abc123", Duration::from_secs(5))
             .unwrap()
             .is_none());
         assert!(all_of(c).starts_with("HTTP/1.1 431 "));
@@ -523,12 +546,13 @@ mod tests {
     #[test]
     fn strangers_make_room_for_whoever_comes_next() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let at = l.local_addr().unwrap();
         let strangers = Strangers::default();
+        // Not in the assertion, which would hold the lock as it failed.
+        let waiting_now = || strangers.0.lock().unwrap().len();
         let mut clients = Vec::new();
         let mut waiting = Vec::new();
         for _ in 0..STRANGERS {
-            clients.push(TcpStream::connect(at).unwrap());
+            clients.push(client_of(&l));
             waiting.push(strangers.wait(l.accept().unwrap().0));
         }
         // All of them are let be while there is room.
@@ -538,10 +562,10 @@ mod tests {
         clients[0].set_nonblocking(false).unwrap();
 
         let file = std::env::temp_dir().join("a.mp3");
-        let mut player = TcpStream::connect(at).unwrap();
+        let mut player = client_of(&l);
         player.write_all(head_of(1024, &file).as_bytes()).unwrap();
         let player = strangers.wait(l.accept().unwrap().0);
-        assert_eq!(strangers.0.lock().unwrap().len(), STRANGERS);
+        assert_eq!(waiting_now(), STRANGERS);
         assert_eq!(clients[0].read(&mut [0; 1]).unwrap(), 0, "cut off");
         clients[1].set_nonblocking(true).unwrap();
         assert!(clients[1].read(&mut [0; 1]).is_err(), "and only that one");
@@ -549,9 +573,9 @@ mod tests {
 
         // The one that was cut off is not taken out twice, and the rest go
         // when their connections do.
-        assert_eq!(strangers.0.lock().unwrap().len(), STRANGERS - 1);
+        assert_eq!(waiting_now(), STRANGERS - 1);
         waiting.clear();
-        assert!(strangers.0.lock().unwrap().is_empty());
+        assert_eq!(waiting_now(), 0);
     }
 
     /// The whole of one request, over a real socket: the bytes asked for,

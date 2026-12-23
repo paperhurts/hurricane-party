@@ -643,8 +643,14 @@ mod tests {
             .unwrap()
     }
 
+    /// Run it to its end, which it comes to at once. The wait is for a
+    /// connection that was never let go, which would come to none.
     fn run<F: std::future::Future>(f: F) -> F::Output {
-        tauri::async_runtime::block_on(f)
+        tauri::async_runtime::block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), f)
+                .await
+                .expect("still waiting")
+        })
     }
 
     fn event(n: usize) -> Event {
@@ -853,7 +859,8 @@ mod tests {
                 drop(c);
                 task.await.unwrap();
             }
-            assert_eq!(bc.0.lock().unwrap().len(), 1, "the one still connected");
+            let left = bc.0.lock().unwrap().len();
+            assert_eq!(left, 1, "the one still connected");
             drop(stays);
             assert!(!bc.has_clients());
         });
