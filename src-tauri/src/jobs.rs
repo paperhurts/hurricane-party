@@ -257,10 +257,10 @@ fn waiting_for(dir: &Path) -> String {
 /// only place that writes `running`, so a row that says it is the one run's.
 ///
 /// `present` is what each folder said, asked before the lock was taken
-/// (D218). One that has not said is passed over until it has: it is neither
-/// waited for here nor called missing. And a folder that has been asked and
-/// is there has been let into the asset scope (`drives::check`), so what
-/// lands in it plays.
+/// (D218, `said`). One that has not said is passed over until it has: it is
+/// neither waited for here nor called missing. And a folder that has been
+/// asked and is there has been let into the asset scope (`drives::check`), so
+/// what lands in it plays.
 fn claim_next(
     conn: &Connection,
     default_root: &Path,
@@ -1057,7 +1057,7 @@ async fn run_one(app: AppHandle, job: Job) {
 /// ones that answered.
 async fn ask_the_folders(
     app: &AppHandle,
-    asking: &Arc<Asking>,
+    asking: &Arc<Asking<()>>,
     default_root: &Path,
 ) -> HashMap<String, bool> {
     let folders = {
@@ -1077,6 +1077,17 @@ async fn ask_the_folders(
     })
     .await
     .unwrap_or_default()
+}
+
+/// What a folder says to a download that wants to start in it: what it
+/// answered in the round just asked, or that it is out, when that is the last
+/// that was heard of it. One that was there and is slow to say so again may
+/// be going, and has not said; nor has one still to answer for the first time
+/// since the launch.
+fn said(round: &HashMap<String, bool>, presence: &Presence, dir: &Path) -> Option<bool> {
+    let dir = dir.to_string_lossy();
+    let answered = round.get(&*dir).copied();
+    answered.or_else(|| presence.out(&dir).then_some(false))
 }
 
 /// The runner loop. One task, spawning up to `concurrency` jobs at a time.
@@ -1116,13 +1127,7 @@ pub fn spawn_runner(app: AppHandle) {
                 match &default_root {
                     Some(d) => {
                         let presence = app.state::<Presence>();
-                        let present = |dir: &Path| {
-                            let dir = dir.to_string_lossy();
-                            let out = presence.last(&dir) == Some(false);
-                            // One still being asked that was out before is
-                            // out; one that was there may be going.
-                            there.get(&*dir).copied().or(out.then_some(false))
-                        };
+                        let present = |dir: &Path| said(&there, &presence, dir);
                         claim_next(&conn, d, &busy, &present).unwrap_or(Claim::Empty)
                     }
                     None => Claim::Empty,
@@ -2031,6 +2036,42 @@ mod tests {
             super::claim_next(&conn, default, &idle(), &|_| None).unwrap(),
             Claim::Waiting
         ));
+    }
+
+    /// D218: the download folder's drive is asleep when the app starts. Its
+    /// download waits, and its row says nothing until the folder has: that it
+    /// is not there, or, by starting, that it is.
+    #[test]
+    fn a_folder_that_is_waking_at_launch_is_not_called_missing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        job(&conn, 1, "queued", false, None);
+        conn.execute("UPDATE jobs SET download_root = '/asleep'", [])
+            .unwrap();
+        let presence = Presence::default();
+        let claim = |round: &[(&str, bool)]| {
+            let round = round.iter().map(|(p, t)| (p.to_string(), *t)).collect();
+            let present = |dir: &Path| said(&round, &presence, dir);
+            super::claim_next(&conn, Path::new("/app/library"), &idle(), &present).unwrap()
+        };
+        let words = || -> Option<String> {
+            conn.query_row("SELECT error FROM jobs", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        presence.expect("/asleep");
+        assert!(matches!(claim(&[]), Claim::Waiting));
+        assert_eq!(words(), None);
+
+        // It has said that it is not there, and is being asked again.
+        presence.note("/asleep", false);
+        assert!(matches!(claim(&[]), Claim::Waiting));
+        assert!(words().unwrap().contains("asleep"));
+
+        // It was there, and does not say so again: it may be going.
+        presence.note("/asleep", true);
+        assert!(matches!(claim(&[]), Claim::Waiting));
+        assert!(matches!(claim(&[("/asleep", true)]), Claim::Job(_)));
     }
 
     /// What the runner asks about before a claim: the folder of every

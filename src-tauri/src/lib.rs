@@ -127,9 +127,10 @@ struct QueuedList {
 ///
 /// A command that is not `async` runs on that thread, and while it waits no
 /// window draws, drags or answers. A drive asleep takes seconds and a server
-/// that has gone takes half a minute, so whatever asks a disk that a person
-/// can unplug goes through here. The answer comes back a moment later than
-/// the thread that asked, which its caller has to be ready for.
+/// that has gone takes half a minute, so a command that asks a disk a person
+/// can unplug does it through here, or is all of it marked `command(async)`,
+/// as the ones that read or write what a person picked are. The answer comes
+/// back a moment later, which its caller has to be ready for.
 async fn off_the_windows<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, db::DbError> {
@@ -521,8 +522,9 @@ fn library_path(app: AppHandle) -> Result<String, pipeline::PipelineError> {
 }
 
 /// Where downloads go (#154, D136): the folder, whether a person chose it or
-/// it is the app's own, and whether it was there when it was last asked,
-/// which is within ten seconds (`drives::places`).
+/// it is the app's own, and whether it is there: false once it has said that
+/// it is not (`drives::Presence::out`). `library-changed` says that it has
+/// answered something else since.
 #[derive(serde::Serialize)]
 struct DownloadDir {
     path: String,
@@ -535,7 +537,7 @@ fn download_dir(app: &AppHandle) -> Result<DownloadDir, String> {
     let path = pipeline::library_root(app).map_err(|e| e.to_string())?;
     let path = path.to_string_lossy().into_owned();
     Ok(DownloadDir {
-        present: app.state::<drives::Presence>().there(&path),
+        present: !app.state::<drives::Presence>().out(&path),
         chosen: chosen.is_some(),
         path,
     })
@@ -1490,7 +1492,7 @@ fn skins_dir(app: &AppHandle) -> std::path::PathBuf {
 
 const SKINS_DIR_SETTING: &str = "skins.dir";
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_skin(app: AppHandle, path: String) -> Result<skins::Unpacked, skins::SkinError> {
     let p = std::path::Path::new(&path);
     // A painted folder is picked by its manifest (#146), so the one dialog
@@ -1507,7 +1509,7 @@ fn import_skin(app: AppHandle, path: String) -> Result<skins::Unpacked, skins::S
 
 /// Start a template to paint (#146): a new folder inside the one the person
 /// chose, remembered as the only place `write_template_file` may write.
-#[tauri::command]
+#[tauri::command(async)]
 fn start_template(app: AppHandle, parent: String) -> Result<String, skins::SkinError> {
     let dir = skins::start_template(std::path::Path::new(&parent), "my-skin")?;
     *app.state::<skins::TemplateDir>().0.lock().unwrap() = Some(dir.clone());
@@ -1515,7 +1517,7 @@ fn start_template(app: AppHandle, parent: String) -> Result<String, skins::SkinE
 }
 
 /// One of the template's files, as a raw body with its name in a header.
-#[tauri::command]
+#[tauri::command(async)]
 fn write_template_file(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("write_template_file: expected a raw body".into());
@@ -1548,7 +1550,7 @@ fn make_skin(app: AppHandle, name: String) -> Result<skins::Made, skins::SkinErr
 
 /// The bytes of a picture the person chose, for the webview to decode. Raw, so
 /// a large photo does not become a JSON array of numbers on the way (#131).
-#[tauri::command]
+#[tauri::command(async)]
 fn read_picture(path: String) -> Result<tauri::ipc::Response, skins::SkinError> {
     skins::read_picture(std::path::Path::new(&path)).map(tauri::ipc::Response::new)
 }
@@ -1941,7 +1943,7 @@ fn set_companion_pick(app: AppHandle, id: String) -> Result<(), String> {
 /// Bring a finished companion in (#208): its companion.json or a zip of one.
 /// The companion's own loader checks it (D162), and a pack it refuses is
 /// taken out again, with its reason.
-#[tauri::command]
+#[tauri::command(async)]
 fn import_companion(app: AppHandle, path: String) -> Result<packs::PackInfo, String> {
     let dir = companions_dir(&app);
     let id = packs::import(std::path::Path::new(&path), &dir)?;
@@ -1993,7 +1995,7 @@ fn remove_companion(app: AppHandle, id: String) -> Result<(), String> {
 /// Start a companion to paint (D163): a new folder inside the one the person
 /// chose, remembered as the only place `write_companion_template_file` may
 /// write.
-#[tauri::command]
+#[tauri::command(async)]
 fn start_companion_template(app: AppHandle, parent: String) -> Result<String, String> {
     let dir = skins::start_template(std::path::Path::new(&parent), "my-companion")
         .map_err(|e| e.to_string())?;
@@ -2003,7 +2005,7 @@ fn start_companion_template(app: AppHandle, parent: String) -> Result<String, St
 
 /// One of the companion template's files, as a raw body with its name in a
 /// header.
-#[tauri::command]
+#[tauri::command(async)]
 fn write_companion_template_file(
     app: AppHandle,
     request: tauri::ipc::Request<'_>,

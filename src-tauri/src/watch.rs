@@ -149,6 +149,11 @@ struct Active {
     generation: u64,
     path: PathBuf,
     label: String,
+    /// The files the last notice counted as gone, so another comes when one
+    /// more has gone, not every time the root is looked at. Kept with the
+    /// watch: what came back while nothing was watching was not heard, and
+    /// its leaving again is news.
+    told: BTreeSet<PathBuf>,
     _watch: TreeWatch,
 }
 
@@ -162,8 +167,8 @@ struct Roots {
     refused: BTreeSet<i64>,
     /// Which watch an event came from, so one already let go of is ignored.
     generation: u64,
-    /// The roots that have not answered whether they are there.
-    asking: drives::Asking,
+    /// What the roots have been asked, and the drives they said they are on.
+    asking: drives::Asking<Option<Volume>>,
 }
 
 impl Roots {
@@ -223,6 +228,7 @@ impl Roots {
                             generation,
                             path,
                             label: r.label,
+                            told: BTreeSet::new(),
                             _watch: watch,
                         },
                     );
@@ -246,9 +252,12 @@ impl Roots {
 /// waits.
 ///
 /// Returns what was answered, by the root's path. One that has not answered
-/// in a second is not in it. Its answer is acted on when it comes, and it is
-/// asked again in the round after that.
-fn ask_the_roots(app: &AppHandle, asking: &drives::Asking) -> HashMap<String, bool> {
+/// in a second is not in it. Its answer is acted on when it comes, and is in
+/// the round after that.
+fn ask_the_roots(
+    app: &AppHandle,
+    asking: &drives::Asking<Option<Volume>>,
+) -> HashMap<String, bool> {
     let p = platform::platform();
     let answers = drives::check_all(app, asking, drives::places(app), |k, there| {
         (there && k.is_root())
@@ -307,9 +316,6 @@ fn ask_the_roots(app: &AppHandle, asking: &drives::Asking) -> HashMap<String, bo
 fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
     let mut roots = Roots::default();
     let mut pending: HashMap<i64, Pending> = HashMap::new();
-    // The files each root's last notice counted as gone, so another comes
-    // when one more has gone, not every time the root is looked at.
-    let mut told: HashMap<i64, BTreeSet<PathBuf>> = HashMap::new();
     let mut reconciled: Option<Instant> = None;
     // A watch that ended or let go of its drive is a drive that is probably
     // leaving, so the roots are looked at again shortly rather than at the
@@ -365,16 +371,15 @@ fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
             };
             // A root let go of since: what it saw goes with it, and a click
             // on the root is there when it is back.
-            let Some(a) = roots.active.get(&id) else {
+            let Some(a) = roots.active.get_mut(&id) else {
                 continue;
             };
-            let (path, label) = (a.path.clone(), a.label.clone());
-            let seen = look(&app.state::<Db>(), id, &path, &p.paths, &|f| {
+            let seen = look(&app.state::<Db>(), id, &a.path, &p.paths, &|f| {
                 platform::platform().in_use(f)
             });
             match seen {
                 Ok(seen) => {
-                    let news = more_gone(told.entry(id).or_default(), &seen);
+                    let news = more_gone(&mut a.told, &seen);
                     if !seen.held.is_empty() {
                         // Kept at their old quiet time, so they are tried
                         // again on the next tick rather than after another
@@ -396,14 +401,14 @@ fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
                             "library-watched",
                             Gone {
                                 root_id: id,
-                                root: label,
+                                root: a.label.clone(),
                                 missing: seen.missing.map_or(0, |m| m.len()),
                             },
                         );
                     }
                 }
                 Err(e) => {
-                    eprintln!("couldn't look at {}: {e}", path.display());
+                    eprintln!("couldn't look at {}: {e}", a.path.display());
                     // What it took in before it stopped is in the library.
                     let _ = app.emit("library-changed", ());
                 }

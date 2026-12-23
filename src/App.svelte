@@ -569,6 +569,8 @@
       }),
       listen("library-changed", () => {
         refreshLibrary();
+        // The drive downloads go to may be what came, went or woke (D218).
+        refreshDownloadDir();
         refreshStorage();
       }),
       // A check marked something, or cleared it (#164).

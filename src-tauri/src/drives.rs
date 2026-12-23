@@ -33,9 +33,10 @@ use crate::pipeline;
 use crate::platform::Volume;
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -46,6 +47,12 @@ use tauri::{AppHandle, Emitter, Manager};
 /// and the watcher before it gets on with the roots that did. A drive that
 /// is awake answers in well under a millisecond.
 pub const ANSWER: Duration = Duration::from_secs(1);
+
+/// How long an answer that came after its round had gone on is good for. The
+/// watcher and the queue come round every ten seconds, so the next round
+/// finds it; one that has lain longer, with nothing asked meanwhile, says
+/// nothing about now.
+const LATE: Duration = Duration::from_secs(30);
 
 /// Whether a root is there now, asked of the disk. **It may wait**, for
 /// longer than a person would: never with the database held, and never on the
@@ -90,89 +97,197 @@ pub mod during {
     }
 }
 
-/// What each root last answered, by its path. The answer is as old as the
-/// last time somebody asked, which the watcher does every ten seconds.
+/// What each root last answered, by its path. The watcher asks every ten
+/// seconds, so an answer is about that old at most, and older only while a
+/// root takes long to answer or a look keeps the watcher (`watch::run`).
 #[derive(Default)]
-pub struct Presence(Mutex<HashMap<String, bool>>);
+pub struct Presence {
+    last: Mutex<HashMap<String, Answer>>,
+    /// How many questions have been put, whoever put them.
+    questions: AtomicU64,
+}
+
+struct Answer {
+    /// `None` for a root that is still to answer for the first time.
+    there: Option<bool>,
+    /// The number of the question, in the order they were put.
+    question: u64,
+}
 
 impl Presence {
-    /// Whether the root at `path` was there when it was last asked. One that
-    /// has never been asked counts as there, as it does in the library window
-    /// (`src/lib/drives.ts`): it was only just made, or its folder just picked.
+    /// Whether what is on the root at `path` can be offered: it was there
+    /// when it was last asked. One that has never been asked counts as there,
+    /// as it does in the library window (`src/lib/drives.ts`): it was only
+    /// just made, or its folder just picked.
     pub fn there(&self, path: &str) -> bool {
-        self.last(path).unwrap_or(true)
+        let last = self.last.lock().unwrap();
+        last.get(path).is_none_or(|a| a.there == Some(true))
     }
 
-    /// What the root at `path` last answered, if it has been asked.
-    pub fn last(&self, path: &str) -> Option<bool> {
-        self.0.lock().unwrap().get(path).copied()
+    /// Whether the root at `path` has said that it is not there, for whoever
+    /// is about to tell a person so. A drive still waking after the launch is
+    /// not offered from, and it is not missing either.
+    pub fn out(&self, path: &str) -> bool {
+        let last = self.last.lock().unwrap();
+        last.get(path).is_some_and(|a| a.there == Some(false))
     }
 
-    /// Keep an answer. Whether it is a different one from the last.
+    /// The root at `path` is about to be asked for the first time, and
+    /// nothing on it is offered before it has answered.
+    pub fn expect(&self, path: &str) {
+        let (there, question) = (None, self.question());
+        let mut last = self.last.lock().unwrap();
+        last.insert(path.to_string(), Answer { there, question });
+    }
+
+    /// The number of a question that is being put now.
+    fn question(&self) -> u64 {
+        self.questions.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Keep the answer to a question. What the root says now, and whether
+    /// that is news.
+    ///
+    /// Several ask, each for itself, and the answers do not come in the order
+    /// of the questions: one put while a server was gone is answered half a
+    /// minute later, after one put since the server came back. The answer to
+    /// the later question stands.
+    fn answer(&self, path: &str, question: u64, there: bool) -> (bool, bool) {
+        let mut last = self.last.lock().unwrap();
+        // One never asked counted as there.
+        let mut said = Some(true);
+        if let Some(a) = last.get(path) {
+            said = a.there;
+            if let (Some(now), true) = (said, a.question > question) {
+                return (now, false);
+            }
+        }
+        let answer = Answer {
+            there: Some(there),
+            question,
+        };
+        last.insert(path.to_string(), answer);
+        (there, said != Some(there))
+    }
+
+    /// An answer to a question put just now, for a test to have one.
+    #[cfg(test)]
     pub fn note(&self, path: &str, there: bool) -> bool {
-        let mut last = self.0.lock().unwrap();
-        last.insert(path.to_string(), there).unwrap_or(true) != there
+        self.answer(path, self.question(), there).1
     }
 }
 
-/// The roots whoever holds this is still waiting to hear from, so that a
-/// server that has gone is asked by one thread, and not by one more every
-/// time round.
-#[derive(Default)]
-pub struct Asking(Mutex<HashMap<String, JoinHandle<()>>>);
+/// The questions whoever holds this has put, and what has been answered. A
+/// root that has not answered is still being asked, so a server that has gone
+/// is asked by one thread, and not by one more every time round.
+pub struct Asking<T>(Mutex<Questions<T>>);
 
-impl Asking {
+struct Questions<T> {
+    /// Who is waiting to hear from which root, by its path.
+    waiting: HashMap<String, JoinHandle<()>>,
+    said: Sender<Said<T>>,
+    heard: Receiver<Said<T>>,
+}
+
+/// What asking the root at `path` gave, and when.
+struct Said<T> {
+    path: String,
+    answer: T,
+    at: Instant,
+}
+
+impl<T> Default for Asking<T> {
+    fn default() -> Self {
+        let (said, heard) = channel();
+        Asking(Mutex::new(Questions {
+            waiting: HashMap::new(),
+            said,
+            heard,
+        }))
+    }
+}
+
+impl<T: Send + 'static> Asking<T> {
     /// Ask every root at once, each on a thread of its own, and return what
     /// was answered within `wait`. One root that does not answer costs the
     /// others nothing, and its own thread goes on waiting: whatever `ask`
     /// does with the answer is done when it comes. A root still being asked
     /// from an earlier round is not asked again.
-    fn all<T: Send + 'static>(
+    ///
+    /// An answer that comes after its round has gone on is the next round's,
+    /// unless the root has a newer one by then. Without that, a folder that
+    /// always takes longer than `wait` has always been asked and never heard.
+    fn all(
         &self,
         roots: Vec<Known>,
         wait: Duration,
         ask: impl Fn(&Known) -> T + Send + Sync + 'static,
     ) -> Vec<(Known, T)> {
         let ask = Arc::new(ask);
-        let (tx, rx) = channel();
-        {
-            let mut asking = self.0.lock().unwrap();
-            asking.retain(|_, waiting| !waiting.is_finished());
-            for k in roots {
-                if asking.contains_key(&k.path) {
-                    continue;
-                }
-                let (path, ask, tx) = (k.path.clone(), ask.clone(), tx.clone());
-                let spawned = std::thread::Builder::new()
-                    .name("hp-ask-root".into())
-                    .spawn(move || {
-                        let answer = ask(&k);
-                        // Nobody may be waiting any more, and that is fine.
-                        let _ = tx.send((k, answer));
-                    });
-                match spawned {
-                    Ok(waiting) => {
-                        asking.insert(path, waiting);
-                    }
-                    Err(e) => eprintln!("couldn't ask whether {path} is there: {e}"),
-                }
+        let mut asking = self.0.lock().unwrap();
+        let Questions {
+            waiting,
+            said,
+            heard,
+        } = &mut *asking;
+
+        let mut answers = HashMap::new();
+        for late in heard.try_iter() {
+            waiting.remove(&late.path);
+            if late.at.elapsed() < LATE {
+                answers.insert(late.path, late.answer);
             }
         }
-        // The threads hold the only senders left, so this also ends when the
-        // last of them has answered.
-        drop(tx);
-        let until = Instant::now() + wait;
-        let mut answered = Vec::new();
-        while let Ok(a) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            answered.push(a);
+        // One that ended without an answer is no longer asking.
+        waiting.retain(|_, thread| !thread.is_finished());
+
+        let mut put = HashSet::new();
+        for k in &roots {
+            if waiting.contains_key(&k.path) {
+                continue;
+            }
+            let (k, ask, said) = (k.clone(), ask.clone(), said.clone());
+            let path = k.path.clone();
+            let spawned = std::thread::Builder::new()
+                .name("hp-ask-root".into())
+                .spawn(move || {
+                    let answer = ask(&k);
+                    // Whoever asked may have gone, and that is fine.
+                    let _ = said.send(Said {
+                        path: k.path,
+                        answer,
+                        at: Instant::now(),
+                    });
+                });
+            match spawned {
+                Ok(thread) => {
+                    put.insert(path.clone());
+                    waiting.insert(path, thread);
+                }
+                Err(e) => eprintln!("couldn't ask whether {path} is there: {e}"),
+            }
         }
-        answered
+
+        let until = Instant::now() + wait;
+        while !put.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            let Ok(a) = heard.recv_timeout(left) else {
+                break;
+            };
+            put.remove(&a.path);
+            waiting.remove(&a.path);
+            answers.insert(a.path, a.answer);
+        }
+        roots
+            .into_iter()
+            .filter_map(|k| answers.remove(&k.path).map(|a| (k, a)))
+            .collect()
     }
 }
 
 /// Ask whether a root is there, and act on the answer: let its files play,
 /// keep the answer, and have the library drawn again when it is news. Whether
-/// it is there. It may wait, as `here` may.
+/// it is there, by the latest anybody has heard. It may wait, as `here` may.
 pub fn check(app: &AppHandle, path: &str, volume: Option<&str>) -> bool {
     let (there, news) = settle(
         &app.state::<Presence>(),
@@ -198,11 +313,12 @@ fn settle(
     ask: impl FnOnce() -> bool,
     grant: impl FnOnce(),
 ) -> (bool, bool) {
+    let question = memory.question();
     let there = ask();
     if there {
         grant();
     }
-    (there, memory.note(path, there))
+    memory.answer(path, question, there)
 }
 
 /// Ask all of these at once, waiting at most `ANSWER`: the ones that
@@ -210,18 +326,24 @@ fn settle(
 /// runs on the root's own thread, for the rest of what its disk has to say.
 pub fn check_all<T: Send + 'static>(
     app: &AppHandle,
-    asking: &Asking,
+    asking: &Asking<T>,
     roots: Vec<Known>,
     also: impl Fn(&Known, bool) -> T + Send + Sync + 'static,
 ) -> Vec<(Known, bool, T)> {
     let asker = app.clone();
-    asking
-        .all(roots, ANSWER, move |k| {
-            let there = check(&asker, &k.path, k.volume.as_deref());
-            (there, also(k, there))
-        })
+    let answered = asking.all(roots, ANSWER, move |k| {
+        let there = check(&asker, &k.path, k.volume.as_deref());
+        also(k, there)
+    });
+    // What each says now, not what it said then: an answer can be the last
+    // round's, and somebody else may have heard from the root since.
+    let presence = app.state::<Presence>();
+    answered
         .into_iter()
-        .map(|(k, (there, more))| (k, there, more))
+        .map(|(k, more)| {
+            let there = presence.there(&k.path);
+            (k, there, more)
+        })
         .collect()
 }
 
@@ -252,14 +374,14 @@ fn with_downloads(mut roots: Vec<Known>, chosen: Option<String>) -> Vec<Known> {
 /// the asset scope allows is the run's own and does not survive a restart, as
 /// the `library_roots` rows do.
 ///
-/// A root counts as out until it has answered, so nothing is offered from it
-/// before its files can be opened. One that is slow, a drive asleep or a
-/// server that has gone, does not hold up the windows: it goes on being
+/// Nothing is offered from a root until it has answered, which is when its
+/// files can be opened. One that is slow, a drive asleep or a server that has
+/// gone, holds up the windows for `ANSWER` and no longer: it goes on being
 /// asked, and the library is drawn again when it answers.
 pub fn at_launch(app: &AppHandle) {
     let places = places(app);
     for k in &places {
-        app.state::<Presence>().note(&k.path, false);
+        app.state::<Presence>().expect(&k.path);
     }
     check_all(app, &Asking::default(), places, |_, _| ());
 }
@@ -688,7 +810,7 @@ mod tests {
 
         // The next round, with the first question still out: it is waited on
         // by the thread it was, and by no other.
-        let waits = || asking.0.lock().unwrap()["server"].thread().id();
+        let waits = || asking.0.lock().unwrap().waiting["server"].thread().id();
         let first = waits();
         assert!(round(&["server"], Duration::ZERO).is_empty());
         assert_eq!(waits(), first);
@@ -696,14 +818,86 @@ mod tests {
 
         // It answers after all, with nobody waiting.
         release.send(()).unwrap();
-        let waiting = asking.0.lock().unwrap().remove("server").unwrap();
-        waiting.join().unwrap();
+        let waiting = asking.0.lock().unwrap().waiting.remove("server");
+        waiting.unwrap().join().unwrap();
         assert!(presence.there("server"));
 
         // And is asked again from then on.
         drop(release);
         assert_eq!(round(&["server"], Duration::from_secs(5)), ["server"]);
         assert_eq!(times("server"), 2);
+    }
+
+    /// D218: a folder that takes longer to answer than a round waits, every
+    /// time, has answered. Asked anew each round and heard in none, it never
+    /// got its downloads and was never watched, and nothing said why. Its
+    /// answer is the next round's, once, and not when it has lain about.
+    #[test]
+    fn an_answer_that_came_late_is_the_next_rounds() {
+        let asking = Asking::default();
+        let (release, held) = channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let round = || {
+            let held = held.clone();
+            let slow = move |_: &Known| {
+                let _ = held.lock().unwrap().recv();
+            };
+            asking
+                .all(vec![Known::folder("slow")], Duration::ZERO, slow)
+                .len()
+        };
+        assert_eq!(round(), 0);
+        release.send(()).unwrap();
+        let waiting = asking.0.lock().unwrap().waiting.remove("slow");
+        waiting.unwrap().join().unwrap();
+
+        assert_eq!(round(), 1);
+        assert_eq!(round(), 0);
+        let lain = Said {
+            path: "slow".to_string(),
+            answer: (),
+            at: Instant::now() - LATE,
+        };
+        asking.0.lock().unwrap().said.send(lain).unwrap();
+        assert_eq!(round(), 0);
+    }
+
+    /// D218: a server came back, and a question put since says so. The one
+    /// put while it was gone is answered after that, and is out of date: it
+    /// hid the root again until the next round. Whoever put it is told what
+    /// the root says now.
+    #[test]
+    fn a_late_answer_does_not_take_back_a_newer_one() {
+        let presence = Presence::default();
+        presence.note("server", false);
+        let put_while_gone = || {
+            let since = settle(&presence, "server", || true, || {});
+            assert_eq!(since, (true, true));
+            false
+        };
+        let late = settle(&presence, "server", put_while_gone, || {});
+        assert_eq!(late, (true, false));
+        assert!(presence.there("server") && !presence.out("server"));
+        // And the next question is answered as any is.
+        assert_eq!(settle(&presence, "server", || false, || {}), (false, true));
+    }
+
+    /// D218: a drive that is only waking at launch is not offered from, and
+    /// is not called missing, which is what the library's footer and a queued
+    /// download would have said of it. Whichever it turns out to be, the
+    /// windows are told, since each of the two said something else until then.
+    #[test]
+    fn a_root_that_has_not_answered_is_neither_there_nor_out() {
+        let presence = Presence::default();
+        for there in [true, false] {
+            presence.expect("E:/hp");
+            assert!(!presence.there("E:/hp") && !presence.out("E:/hp"));
+            assert!(presence.note("E:/hp", there));
+            assert_eq!(presence.there("E:/hp"), there);
+            assert_eq!(presence.out("E:/hp"), !there);
+        }
+        // One nobody has asked about was only just made or picked.
+        assert!(presence.there("F:/new") && !presence.out("F:/new"));
     }
 
     /// D218: a track is offered only once it will open, so a root is let in
