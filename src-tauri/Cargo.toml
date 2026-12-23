@@ -41,6 +41,11 @@ walkdir = "2"
 tauri-plugin-dialog = "2"
 # A `.wsz` is a zip (D6, D17). Deflate and stored only: a skin is BMPs and two
 # text files, and the exotic compression methods are attack surface for art.
+# 2.4.2 has published advisories, and none is in a call made here: they are in
+# the streaming reader, in the crate's own `extract`, and in AES. Before moving
+# it, ask the new version for `enclosed_name` of an entry named `skin/C:x.bmp`:
+# 9.0.5 answers `C:x.bmp`, which on Windows is outside any folder it is joined
+# to. 9.10.1 answers None, which is right.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 hp-control = { path = "../crates/hp-control" }
 # The Cone theme's radar and alerts (#85, D135), and nothing else: every
