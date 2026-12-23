@@ -17,6 +17,7 @@ import {
   trackShows,
   videoState,
   wearLevel,
+  stripSays,
   windowTitle,
   type Handed,
   type Shown,
@@ -506,6 +507,23 @@ describe("a video window with no level of its own starts at the track's (D214)",
     expect(isPlaying({ paused: false, readyState: 1 })).toBe(false);
     // Nor one that opened and was paused before it played.
     expect(isPlaying({ paused: true, readyState: 4 })).toBe(false);
+  });
+});
+
+describe("Main's title strip says what is wrong with what has the channel (D214)", () => {
+  const gone = "Can't open this file. Moved or deleted?";
+
+  it("says a track's error while the track has the channel", () => {
+    expect(stripSays(gone, false)).toBe(gone);
+  });
+
+  it("says nothing of it while a video is the transport: the strip is the video's", () => {
+    expect(stripSays(gone, true)).toBeNull();
+  });
+
+  it("has nothing to say when nothing is wrong, whoever has the channel", () => {
+    expect(stripSays(null, false)).toBeNull();
+    expect(stripSays(null, true)).toBeNull();
   });
 });
 
