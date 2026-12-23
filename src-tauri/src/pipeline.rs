@@ -1219,6 +1219,7 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
             cookies: jar_state(app, &tail.text()),
         });
     }
+    crate::jobs::reached(app);
 
     let v: serde_json::Value =
         serde_json::from_str(json.trim()).map_err(|e| PipelineError::Metadata(e.to_string()))?;
@@ -1471,6 +1472,7 @@ pub async fn probe_playlist(app: &AppHandle, url: &str) -> Result<PlaylistProbe>
             cookies: jar_state(app, &tail.text()),
         });
     }
+    crate::jobs::reached(app);
     let v: serde_json::Value =
         serde_json::from_str(json.trim()).map_err(|e| PipelineError::Metadata(e.to_string()))?;
     let have = |id: &str| with_db(app, |conn| crate::library::held(conn, id)).unwrap_or_default();
