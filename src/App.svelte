@@ -12,6 +12,7 @@
   import { onDrive, outRoots, sayOut } from "./lib/drives";
   import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Report } from "./lib/integrity";
   import { againAsk, againLine, onItsWay } from "./lib/again";
+  import { deleteAsk, deleteTip, listedBelow } from "./lib/deleting";
   import { between, placeFor, type Place } from "./lib/rows";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
@@ -1519,13 +1520,9 @@
     if (!offer || !offerShowing(notice, [offer.notice])) return;
     const rs = offer.files;
     if (!rs.length) return;
-    // Every path, in the dialog, up to a screenful; past that the count
-    // carries it, and the notice above still lists what was removed.
-    const shown = rs.slice(0, 12).map((r) => r.path);
-    const more = rs.length - shown.length;
-    const list = shown.join("\n") + (more > 0 ? `\n…and ${more} more` : "");
-    const head = rs.length === 1 ? "Delete this file from disk?" : `Delete these ${rs.length} files from disk?`;
-    const yes = await ask(`${head}\n\n${list}\n\nThere is no undo.`, {
+    // Every path, in the dialog, up to a screenful; past that the list under
+    // the notice has them all, and has had since the button was offered.
+    const yes = await ask(deleteAsk(rs.map((r) => r.path)), {
       title: rs.length === 1 ? "Delete the file" : `Delete ${rs.length} files`,
       kind: "warning",
       okLabel: "Delete",
@@ -1878,7 +1875,7 @@
         </button>
       {/if}
       {#if pendingDelete && offerShowing(notice, [pendingDelete.notice])}
-        <button class="mini danger" onclick={deleteFiles} title="Asks first, and shows every path">
+        <button class="mini danger" onclick={deleteFiles} title={deleteTip(pendingDelete.files.length)}>
           {pendingDelete.files.length === 1 ? "Delete the file…" : `Delete the ${pendingDelete.files.length} files…`}
         </button>
       {/if}
@@ -1886,6 +1883,17 @@
         <button class="mini" onclick={pruneMissing}>Remove {pendingPrune.count === 1 ? "it" : `those ${pendingPrune.count}`} from the library</button>
       {/if}
     </p>
+    <!-- More files than the delete's dialog can print, so every path is here,
+         for as long as the button is (D84, D220). -->
+    {#if pendingDelete && listedBelow(pendingDelete.files.length) && offerShowing(notice, [pendingDelete.notice])}
+      <section class="listpick" aria-label="The files on disk">
+        <ul>
+          {#each pendingDelete.files as f (f.id)}
+            <li><span class="at">{f.path}</span></li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
   {/if}
 
   {#if error}<p class="error">{error}</p>{/if}
@@ -2544,6 +2552,8 @@
   .listpick .tag { flex: 0 0 auto; font-size: 9px; letter-spacing: 0.06em; text-transform: uppercase;
                    color: var(--warn); }
   .listpick .dur { flex: 0 0 auto; font-size: 11px; color: color-mix(in srgb, var(--text) 55%, transparent); }
+  /* A path about to be deleted wraps; cut short, it would not be shown. */
+  .listpick .at { min-width: 0; overflow-wrap: anywhere; }
   /* Search, type and sort above the list (D121). */
   .findbar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
   .findbar .find { flex: 1 1 auto; min-width: 0; font: inherit; font-size: 12px; padding: 4px 8px;
