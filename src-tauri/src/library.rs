@@ -18,7 +18,7 @@ use crate::db::DbError;
 use crate::playlist;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Removed {
@@ -187,17 +187,13 @@ pub struct Held {
 /// percents are escaped: a YouTube id may contain `_`, which LIKE would
 /// otherwise treat as "any character".
 pub fn held(conn: &Connection, video_id: &str) -> Held {
-    let esc = video_id
-        .replace('\\', "\\\\")
-        .replace('_', "\\_")
-        .replace('%', "\\%");
     let mut out = Held::default();
     let Ok(mut st) =
         conn.prepare(r"SELECT DISTINCT kind FROM media WHERE relpath LIKE ?1 ESCAPE '\'")
     else {
         return out;
     };
-    let Ok(kinds) = st.query_map([format!("%[{esc}]%")], |r| r.get::<_, String>(0)) else {
+    let Ok(kinds) = st.query_map([carrying(video_id)], |r| r.get::<_, String>(0)) else {
         return out;
     };
     for kind in kinds.filter_map(|k| k.ok()) {
@@ -208,6 +204,35 @@ pub fn held(conn: &Connection, video_id: &str) -> Held {
         }
     }
     out
+}
+
+/// The LIKE pattern of a file name that carries this id.
+fn carrying(video_id: &str) -> String {
+    let esc = video_id
+        .replace('\\', "\\\\")
+        .replace('_', "\\_")
+        .replace('%', "\\%");
+    format!("%[{esc}]%")
+}
+
+/// Whether this very file, which carries the id, is a track in the library,
+/// under whichever of its roots (D222). Asked before a download's source is
+/// cleared away, so a root spelled in other capitals counts as the same
+/// folder, and an answer that cannot be had is a yes.
+pub fn holds_file(conn: &Connection, file: &Path, video_id: &str) -> bool {
+    let rows = || -> rusqlite::Result<Vec<PathBuf>> {
+        conn.prepare(
+            r"SELECT r.path, m.relpath FROM media m JOIN library_roots r ON r.id = m.root_id
+              WHERE m.relpath LIKE ?1 ESCAPE '\'",
+        )?
+        .query_map([carrying(video_id)], |r| {
+            Ok(Path::new(&r.get::<_, String>(0)?).join(r.get::<_, String>(1)?))
+        })?
+        .collect()
+    };
+    let plain = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let file = plain(file);
+    rows().map_or(true, |rows| rows.iter().any(|p| plain(p) == file))
 }
 
 #[cfg(test)]
@@ -268,6 +293,13 @@ mod tests {
                 video: true
             }
         );
+        // D222: and it is that file, not another with the same id, that a
+        // finished download may not clear away.
+        let there = |p: &str| holds_file(&conn, Path::new(p), "dQw4w9WgXcQ");
+        assert!(there("C:/lib/youtube/A Song [dQw4w9WgXcQ].mp4"));
+        assert!(there("c:/Lib/youtube/A Song [dQw4w9WgXcQ].mp4"));
+        assert!(!there("C:/lib/youtube/A Song [dQw4w9WgXcQ].webm"));
+        assert!(!there("D:/lib/youtube/A Song [dQw4w9WgXcQ].mp4"));
         // `_` is a LIKE wildcard and a legal character in a YouTube id, so an
         // id that differs only there must not count as a match.
         conn.execute(

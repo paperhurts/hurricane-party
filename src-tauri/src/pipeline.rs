@@ -1677,6 +1677,7 @@ async fn download_media(
     // persisting each one is a SQLite write per tick for every concurrent job.
     // Throttle to ~4Hz; the final state is always written on completion below.
     let mut last_persist = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let no_single_before = want_video && single_file(root, &probed.id).is_none();
     // The file this download wrote, once it can be told which one that is
     // (D204). Looked for as the transfer ends, not only when yt-dlp exits:
     // the tags and the cover are still to come then, and a Pause or a kill
@@ -1749,7 +1750,29 @@ async fn download_media(
             PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id))
         })?,
     };
+    // A video that came as one file is this download's own when there was no
+    // such file before it (D222).
+    if wrote.is_none() && no_single_before && single_file(root, &probed.id).as_ref() == Some(&out) {
+        wrote = Some(out.clone());
+        if let Some(id) = job_id {
+            with_db(app, |conn| crate::jobs::set_output(conn, id, &out).ok());
+        }
+    }
     Ok((out, wrote))
+}
+
+/// A video a site sent as one file, in whatever container it has there: a
+/// `.webm`, mostly (D222). Nothing is merged then, so `--merge-output-format`
+/// does not apply. Only what the library takes for a video, and only when it
+/// is the one such file with the id, where the template puts it.
+///
+/// Never taken for a finished video before a download, when a `.webm` can be
+/// the audio path's intermediate (`find_video_by_id`). Once yt-dlp has ended
+/// well it has written this file, or said that it is there already.
+fn single_file(root: &Path, id: &str) -> Option<PathBuf> {
+    sole_by_id(root, id, |p| {
+        crate::localimport::kind_of(p) == Some("video")
+    })
 }
 
 /// The file a download just wrote, when it can be told which one that is
@@ -1769,6 +1792,12 @@ fn sole_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
     } else {
         |_| true
     };
+    sole_by_id(root, id, keep)
+}
+
+/// The one file of a kind under `root` that carries `[id]`, one folder below
+/// it, or none when there are two.
+fn sole_by_id(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<PathBuf> {
     let mut all = all_by_id_where(root, id, keep);
     if all.len() != 1 {
         return None;
@@ -1818,10 +1847,11 @@ fn all_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Vec<PathBu
 /// video path must find its MP4 even when an earlier audio import left an
 /// MP3 with the same id beside it (#22): the general lookup prefers the MP3,
 /// and reporting that path made the video's row collide with the audio's,
-/// leaving the MP4 on disk with no row in the library.
+/// leaving the MP4 on disk with no row in the library. A video that is in
+/// none of the containers a merge makes is the one file it came as.
 fn downloaded_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
     if want_video {
-        find_video_by_id(root, id)
+        find_video_by_id(root, id).or_else(|| single_file(root, id))
     } else {
         find_by_id(root, id)
     }
@@ -1858,7 +1888,8 @@ fn find_by_id(root: &Path, id: &str) -> Option<PathBuf> {
 /// the audio path's intermediate is a webm, and a dead job leaves one behind
 /// (D26), so a webm here would be taken for a finished video and served as
 /// one, silent picture and all. The video path merges to mp4 (D3), so the
-/// cost is at most one re-download of a single-stream fallback.
+/// cost is one more ask of yt-dlp for a video that is a single `.webm`: it
+/// says the file is there already, and `single_file` takes it.
 fn find_video_by_id(root: &Path, id: &str) -> Option<PathBuf> {
     find_by_id_where(root, id, is_video_container)
 }
@@ -1956,22 +1987,29 @@ fn own_source(mine: Option<&Path>, found: &Path, root: &Path) -> Option<PathBuf>
 /// at all. Cleanup that only runs on one branch leaves a 64 MB `.webm` next to
 /// every interrupted job, and a stray cover next to every video.
 ///
-/// The source goes only when it is one of the audio path's intermediates,
-/// the same seven kinds as before. A video container is never removed: a
-/// finished video next to an MP3 is not scratch, it is the other kind's
-/// result, and the audio path derives its MP3 *from* it (D3) — so stripping
-/// `.mp4` here deleted the user's video the moment they asked for the audio
-/// as well (#22, D80). A FLAC stays too, as it always has. So nothing is
-/// removed now that was not removed before; a great deal less is.
+/// The source goes when it is one of the audio path's intermediates, and
+/// when it is a whole video the audio path was sent because the site has no
+/// audio by itself (`MUXED`, D222): it was in no list and on no meter, and an
+/// audio-only import took the room of a video. A finished video next to an
+/// MP3 is another matter: it is the other kind's result, and the audio path
+/// derives its MP3 *from* it (D3), so stripping every `.mp4` here deleted the
+/// user's video the moment they asked for the audio as well (#22, D80). That
+/// one is never `source`: this job did not fetch it, or fetched it as a video
+/// before it was made audio only, and then its row has forgotten it
+/// (`jobs::switch_idle`). A FLAC stays, as it always has.
 fn tidy_own(keep: &Path, source: Option<&Path>) {
     let Some(source) = source else {
         return;
     };
-    let scratch = source
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|e| INTERMEDIATES.contains(&e.as_str()));
+    let ext = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default()
+    };
+    let kind = ext(source);
+    let scratch = INTERMEDIATES.contains(&kind.as_str())
+        || (ext(keep) == "mp3" && MUXED.contains(&kind.as_str()));
     if scratch && source != keep {
         let _ = std::fs::remove_file(source);
     }
@@ -1986,6 +2024,12 @@ fn tidy_own(keep: &Path, source: Option<&Path>) {
 /// What the audio path's own download can be, and so may be cleared away
 /// once the MP3 is made from it.
 const INTERMEDIATES: [&str; 7] = ["webm", "m4a", "opus", "ogg", "oga", "aac", "wav"];
+
+/// What else it can be: the picture and the sound in one file, from a site
+/// that has no audio by itself, or a container only older sites still send.
+const MUXED: [&str; 10] = [
+    "mp4", "mkv", "mov", "m4v", "avi", "flv", "ts", "3gp", "mka", "wma",
+];
 
 /// What a download leaves beside its file under the same name: the cover
 /// yt-dlp writes for `--write-thumbnail --convert-thumbnails jpg`, before
@@ -2025,6 +2069,12 @@ fn is_media_ext(p: &Path) -> bool {
                 | "aac"
                 | "mov"
                 | "m4v"
+                | "avi"
+                | "flv"
+                | "ts"
+                | "3gp"
+                | "mka"
+                | "wma"
         )
     )
 }
@@ -2342,6 +2392,12 @@ pub async fn import_job(
         }
     };
 
+    // A file the library has as a track is no scratch, though this job
+    // fetched it (D222): a video job for the same link can have found it
+    // finished while this one was paused, and landed it.
+    let source = source.filter(|s| {
+        with_db(app, |conn| crate::library::holds_file(conn, s, &probed.id)) == Some(false)
+    });
     // Runs on every path to a finished MP3, including the resume path that
     // found one already converted and skipped extraction entirely.
     tidy_own(&mp3, source.as_deref());
@@ -2870,8 +2926,8 @@ mod tests {
     /// D3 says the MP3 derives from the video; D80 says the video is then a
     /// finished import of its own kind. Cleanup after the extract must leave
     /// it, while still stripping the audio path's own intermediate. And a
-    /// video is left even when it is the very file the job fetched: a video
-    /// download made audio only part way (D138) has a video for its source.
+    /// video that is the audio path's own intermediate goes as one (D222):
+    /// what a site that has no audio by itself sends for an audio download.
     #[test]
     fn tidy_after_an_audio_import_keeps_a_finished_video() {
         let tmp = std::env::temp_dir().join("hp-tidy-keep-video-test");
@@ -2905,20 +2961,65 @@ mod tests {
         );
         assert!(!tmp.join("Clip [abc123].jpg").exists());
 
-        // The job's own download was the video itself.
+        // The job's own download was the video itself, for its sound.
         fill();
         tidy_own(&mp3, Some(&tmp.join("Clip [abc123].mp4")));
         assert!(mp3.exists());
         assert!(
-            tmp.join("Clip [abc123].mp4").exists(),
-            "a video is never scratch, whoever fetched it"
+            !tmp.join("Clip [abc123].mp4").exists(),
+            "an audio download left the whole video behind"
         );
-        assert!(
-            tmp.join("Clip [abc123].m4a").exists(),
-            "and the m4a was not what it fetched"
-        );
+        for f in ["Clip [abc123].mkv", "Clip [abc123].m4a"] {
+            assert!(tmp.join(f).exists(), "{f} was not what it fetched");
+        }
         assert!(!tmp.join("Clip [abc123].jpg").exists());
+
+        // It fetched nothing: the video was there, and all of it stays.
+        fill();
+        tidy_own(&mp3, None);
+        assert!(tmp.join("Clip [abc123].mp4").exists());
+        // And a video download keeps its video, whatever else it is told.
+        tidy_own(
+            &tmp.join("Clip [abc123].mkv"),
+            Some(&tmp.join("Clip [abc123].mp4")),
+        );
+        assert!(tmp.join("Clip [abc123].mp4").exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// D222: a video a site sends as one file is finished in the container
+    /// it came in, when the library takes that for a video. The bundled
+    /// binary (2026.08.19), with the download's own arguments and a server
+    /// on this machine, leaves a `.webm` as it is and ends well, and on the
+    /// next run says it has it and ends well again; the lookup used to miss
+    /// it both times, so the row failed however often it was retried.
+    #[test]
+    fn a_video_sent_as_one_file_is_finished_as_it_came() {
+        let root = std::env::temp_dir().join("hp-222-single-file");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("generic");
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        let webm = dir.join("Clip [abc123].webm");
+        std::fs::write(&webm, b"x").unwrap();
+        // The MP3 of an earlier audio import, and another video.
+        std::fs::write(dir.join("Clip [abc123].mp3"), b"x").unwrap();
+        std::fs::write(dir.join("Other [zzz999].webm"), b"x").unwrap();
+        assert_eq!(
+            find_video_by_id(&root, "abc123"),
+            None,
+            "before a download it may be an audio job's source"
+        );
+        assert_eq!(downloaded_output(&root, "abc123", true), Some(webm));
+        // Not one the library would not show.
+        let flv = dir.join("Tape [def456].flv");
+        std::fs::write(&flv, b"x").unwrap();
+        assert_eq!(downloaded_output(&root, "def456", true), None);
+        // For its sound alone, that one will do.
+        assert_eq!(downloaded_output(&root, "def456", false), Some(flv));
+        // Two of them cannot be told apart.
+        std::fs::write(dir.join("kept").join("Clip [abc123].webm"), b"x").unwrap();
+        assert_eq!(downloaded_output(&root, "abc123", true), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Found by hand test: the video downloaded, then the job reported the

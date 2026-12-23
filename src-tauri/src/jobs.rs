@@ -1322,8 +1322,11 @@ fn switch_idle(conn: &Connection, id: i64) -> Result<Option<Idle>, DbError> {
     // Stage is kept, as a retry keeps it: the audio path works out what is
     // already on disk for itself (`import_job`), and a finished video there
     // is a source to extract from rather than something to fetch again (D80).
+    // The file its video download wrote is forgotten: it is a finished video,
+    // which the audio job reads and leaves, and not a source it fetched for
+    // the sound, which it clears away (D204, D222).
     let changed = conn.execute(
-        "UPDATE jobs SET want_video = 0, want_audio = 1, updated_at = ?2
+        "UPDATE jobs SET want_video = 0, want_audio = 1, outtmpl = NULL, updated_at = ?2
          WHERE id = ?1 AND want_video = 1 AND status IN ('queued', 'paused', 'failed')",
         params![id, db::now()],
     )?;
@@ -2498,9 +2501,9 @@ mod tests {
         ));
         assert_eq!(own_output(&conn, 2), None);
 
-        // One whose video was whole before it was switched keeps knowing
-        // it: the audio path extracts from that file, and never removes a
-        // video (D80).
+        // One whose video was whole before it was switched forgets it: the
+        // audio path extracts from that file, and would clear away as its
+        // own a source that it had fetched for the sound (D80, D222).
         job(&conn, 3, "failed", true, Some("ghi"));
         let video = Path::new("D:/Music/youtube/Clip [ghi].mp4");
         set_output(&conn, 3, video).unwrap();
@@ -2508,7 +2511,7 @@ mod tests {
             switch_idle(&conn, 3).unwrap(),
             Some(("switched", _))
         ));
-        assert_eq!(own_output(&conn, 3).as_deref(), Some(video));
+        assert_eq!(own_output(&conn, 3), None);
 
         // The runner's claim leaves the note where it is.
         assert!(

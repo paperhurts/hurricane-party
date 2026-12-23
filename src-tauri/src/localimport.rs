@@ -64,7 +64,7 @@ pub struct ScanReport {
 ///
 /// The returned string is written straight into `media.kind`, so the two lists
 /// and the column cannot drift apart.
-fn kind_of(p: &Path) -> Option<&'static str> {
+pub(crate) fn kind_of(p: &Path) -> Option<&'static str> {
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     if AUDIO_EXTS.contains(&ext.as_str()) {
         Some("audio")
