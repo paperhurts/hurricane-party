@@ -20,9 +20,7 @@ use hp_control::{
 };
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 /// What each transport last reported. Not authoritative — a mirror.
@@ -72,7 +70,8 @@ type Told = (&'static str, String);
 /// it is let go (D219): a minute of the fastest thing the player sends, the
 /// layout during a drag. Everything else comes at the pace of a person or of
 /// a song, and what waits here is on top of the 64 KB the pipe itself holds.
-/// An event is under a kilobyte, so that is a megabyte a connection at most.
+/// The longest event in ordinary use is about a kilobyte, so that is about a
+/// megabyte a connection.
 const BACKLOG: usize = 60_000 / crate::layout::EVERY.as_millis() as usize;
 
 /// The broadcaster's end of one connection.
@@ -434,7 +433,7 @@ pub fn spawn_server(app: AppHandle, broadcaster: Broadcaster) {
 /// events sent, each within a limit (D219). `answer` is `handle`, passed in
 /// so this can be held to those limits without an app.
 async fn converse(
-    conn: impl AsyncRead + AsyncWrite,
+    mut conn: crate::platform::pipe::Conn,
     mut sub: Subscription,
     mut answer: impl FnMut(&mut Option<Vec<&'static str>>, &Request) -> Response,
 ) {
@@ -442,7 +441,7 @@ async fn converse(
     let talk = async {
         // Nothing is granted, and no event is sent, until hello (#184).
         let mut granted: Option<Vec<&'static str>> = None;
-        let (reader, mut writer) = tokio::io::split(conn);
+        let (reader, mut writer) = tokio::io::split(&mut conn);
         let mut reader = BufReader::new(reader);
         let mut line = Vec::new();
         loop {
@@ -489,6 +488,8 @@ async fn converse(
         // this task is waiting to write to.
         _ = &mut sub.let_go => {
             eprintln!("hp-control: a client stopped reading and was let go, {BACKLOG} events behind");
+            // It may go on sending all the same, and has to hear of it there.
+            conn.cut_off();
         }
     }
 }
@@ -635,6 +636,7 @@ fn apply(app: &AppHandle, change: impl FnOnce(&mut Mirror)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::pipe;
 
     fn cmd(json: &str) -> Command {
         serde_json::from_str::<Request>(json)
@@ -659,10 +661,20 @@ mod tests {
         }
     }
 
-    /// A client on a connection whose far end buffers `room` bytes, talking
-    /// to `converse` with an `answer` that grants everything at hello and
-    /// says which command it was handed. The task ends when the connection
-    /// does.
+    impl pipe::Stream for tokio::io::DuplexStream {}
+
+    /// `converse` at the player's end of a connection, with an `answer` that
+    /// grants everything at hello and says which command it was handed. The
+    /// task ends when the connection does.
+    fn talk_on(server: pipe::Conn, bc: &Broadcaster) -> tauri::async_runtime::JoinHandle<()> {
+        tauri::async_runtime::spawn(converse(server, bc.subscribe(), |granted, req| {
+            *granted = Some(hp_control::granted(None));
+            Response::ok(req.id, serde_json::json!(req.cmd))
+        }))
+    }
+
+    /// A client talking to it, on a connection whose far end buffers `room`
+    /// bytes.
     fn connected(
         bc: &Broadcaster,
         room: usize,
@@ -671,15 +683,12 @@ mod tests {
         tauri::async_runtime::JoinHandle<()>,
     ) {
         let (client, server) = tokio::io::duplex(room);
-        let task = tauri::async_runtime::spawn(converse(server, bc.subscribe(), |granted, req| {
-            *granted = Some(hp_control::granted(None));
-            Response::ok(req.id, serde_json::json!(req.cmd))
-        }));
+        let task = talk_on(Box::new(server), bc);
         (BufReader::new(client), task)
     }
 
     /// The next line the client is sent; None once the connection is closed.
-    async fn hears(client: &mut BufReader<tokio::io::DuplexStream>) -> Option<serde_json::Value> {
+    async fn hears(client: &mut (impl AsyncBufRead + Unpin)) -> Option<serde_json::Value> {
         let mut line = String::new();
         client.read_line(&mut line).await.unwrap();
         (!line.is_empty()).then(|| serde_json::from_str(&line).unwrap())
@@ -788,6 +797,7 @@ mod tests {
     /// one more lets the connection go.
     #[test]
     fn a_connection_is_let_go_when_it_falls_a_whole_backlog_behind() {
+        assert_eq!(BACKLOG, 1200, "the number control-api.md gives");
         let bc = Broadcaster::default();
         let mut sub = bc.subscribe();
         for round in 0..2 {
@@ -811,21 +821,35 @@ mod tests {
     }
 
     /// The task is waiting to write to a client that will never read, which
-    /// is where it must be ended from.
+    /// is where it must be ended from. One that only sends, a pad of buttons
+    /// say, hears of it when it next does. On the transport itself: a named
+    /// pipe that is only dropped would go on taking what it sends.
     #[test]
     fn a_client_that_stops_reading_is_disconnected() {
         run(async {
+            let name = format!(r"\\.\pipe\hp-test-{}-let-go", std::process::id());
+            let mut l = pipe::listen(&name, pipe::ListenOptions::default()).unwrap();
+            let c = pipe::connect(&pipe::endpoint(&name)).await.unwrap();
+            let mut c = BufReader::new(c);
             let bc = Broadcaster::default();
-            let (mut c, task) = connected(&bc, 64);
+            let task = talk_on(l.accept().await.unwrap(), &bc);
             c.write_all(b"{\"cmd\":\"hello\"}\n").await.unwrap();
             assert!(hears(&mut c).await.is_some());
-            // More than may wait, than the far end buffers, and than the task
-            // has in hand.
-            for n in 0..BACKLOG + 64 {
+            // More than the transport holds. Once the task has taken it, there
+            // is room for one more in its hand, and all after that waits.
+            bc.send(&Event::StateChanged {
+                state: "x".repeat(1024 * 1024),
+            });
+            while bc.0.lock().unwrap()[0].tx.capacity() < BACKLOG {
+                tokio::task::yield_now().await;
+            }
+            for n in 0..=BACKLOG + 1 {
                 bc.send(&event(n));
             }
             assert!(!bc.has_clients());
             task.await.unwrap();
+            let sent = c.write_all(b"{\"cmd\":\"toggle\"}\n").await;
+            assert!(sent.is_err(), "it was taken, with no one there to hear it");
         });
     }
 

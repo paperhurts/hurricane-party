@@ -189,7 +189,7 @@ The 24 colours the analyser draws with right now, darkest first, each `#rrggbb` 
 | `layout_changed` | `layout` | a window moved, resized, shaded, shown or hidden, a bond was made or broken, a display came or went. At most every 50 ms during a drag, always once after the last change, never twice the same. Same shape as `layout`'s result |
 | `palette_changed` | `palette` | the skin or the theme changed the ramp. Same shape as `palette`'s result |
 
-**Keep reading.** Events wait for a client that is slow, 1,200 of them, which is a minute of a window being dragged without a stop. A connection that falls further behind than that has stopped reading, and is closed (D219). Its viz pipes are not: they have a rule of their own, below. A client that wants no events says so with `want`, and one that is finished closes the connection.
+**Keep reading.** Events wait for a client that is slow, 1,200 of them, which is a minute of a window being dragged without a stop. A connection that falls further behind than that has stopped reading, and is closed, and what it had not read may go with it (D219). Its viz pipes stay open: they have a rule of their own, below. A client that only sends commands is sent events like any other, and has to read them if only to throw them away. Only `viz` and `library` come with none, so a client that asks for no more than those at `hello` is sent none. One that is finished closes the connection.
 
 ---
 

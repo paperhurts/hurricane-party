@@ -16,8 +16,16 @@
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// A connected byte stream. `Box<dyn ...>` so the callers name no OS type.
-pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
+    /// End the connection now, for a client that has stopped reading (D219).
+    /// What it was sent and has not read may be thrown away.
+    ///
+    /// Dropping the stream closes a socket at once, and that is all it takes.
+    /// A named pipe that is dropped stays open to the client until it has
+    /// read the last thing written, which is how an answer can be the last
+    /// thing written. One that reads nothing would never learn it was over.
+    fn cut_off(&self) {}
+}
 pub type Conn = Box<dyn Stream>;
 
 /// How much the OS may hold on the outbound side before a write waits.
@@ -31,13 +39,27 @@ pub struct ListenOptions {
     pub out_buffer: u32,
 }
 
+/// The client's end, as a program written against control-api.md opens it.
+#[cfg(test)]
+pub use imp::connect;
 pub use imp::{endpoint, listen, Listener};
 
 #[cfg(windows)]
 mod imp {
-    use super::{Conn, ListenOptions};
+    use super::{Conn, ListenOptions, Stream};
     use std::io;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    impl Stream for NamedPipeServer {
+        fn cut_off(&self) {
+            let _ = self.disconnect();
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn connect(at: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        tokio::net::windows::named_pipe::ClientOptions::new().open(at)
+    }
 
     /// The pipe, with an instance always waiting. An instance serves one
     /// client, so the next is created as each one connects, *before* it is
@@ -88,11 +110,18 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
-    use super::{Conn, ListenOptions};
+    use super::{Conn, ListenOptions, Stream};
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
-    use tokio::net::UnixListener;
+    use tokio::net::{UnixListener, UnixStream};
+
+    impl Stream for UnixStream {}
+
+    #[cfg(test)]
+    pub async fn connect(at: &str) -> io::Result<UnixStream> {
+        UnixStream::connect(at).await
+    }
 
     /// The socket, bound at its path until it is dropped.
     pub struct Listener {
@@ -282,18 +311,6 @@ mod last_words {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    #[cfg(windows)]
-    async fn connect(at: &str) -> impl Stream {
-        tokio::net::windows::named_pipe::ClientOptions::new()
-            .open(at)
-            .unwrap()
-    }
-
-    #[cfg(unix)]
-    async fn connect(at: &str) -> impl Stream {
-        tokio::net::UnixStream::connect(at).await.unwrap()
-    }
-
     /// A line that is too long is answered and the connection closed (D219),
     /// with the client perhaps still in the middle of sending it. The answer
     /// is only worth giving if it can still be read.
@@ -302,7 +319,7 @@ mod last_words {
         let all = async {
             let name = format!(r"\\.\pipe\hp-test-{}-last-words", std::process::id());
             let mut l = listen(&name, ListenOptions::default()).unwrap();
-            let mut client = connect(&endpoint(&name)).await;
+            let mut client = connect(&endpoint(&name)).await.unwrap();
             let mut server = l.accept().await.unwrap();
             let client = tauri::async_runtime::spawn(async move {
                 // Whether this is refused is the transport's affair: a named
