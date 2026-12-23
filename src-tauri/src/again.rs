@@ -986,6 +986,35 @@ mod tests {
         }
     }
 
+    /// D220: Downloads lists two hundred, and past them the one that is for
+    /// a track already here, in its own place in the order: the track's row
+    /// goes by it, and a person told that it is in Downloads finds it there.
+    #[test]
+    fn its_download_is_listed_however_long_the_queue() {
+        let dir = scratch("listed");
+        let mut conn = library(&dir);
+        press(&mut conn, 1).unwrap();
+        let job = queued(&conn)[0].0;
+        let later = db::now() + 1;
+        for i in 0..250 {
+            conn.execute(
+                "INSERT INTO jobs (url, status, created_at, updated_at)
+                 VALUES ('https://youtu.be/x', 'queued', ?1, ?1)",
+                [later + i],
+            )
+            .unwrap();
+        }
+        let listed: Vec<i64> = crate::jobs::list(&conn)
+            .unwrap()
+            .iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(listed.len(), 201);
+        assert_eq!(listed.last(), Some(&job));
+        assert_eq!(listed[0], conn.last_insert_rowid(), "the newest is first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// D220: a track removed while its download runs is not brought back in
     /// another's row, though SQLite gives the next track its id. The
     /// download is then one like any other, and so is every plain one.

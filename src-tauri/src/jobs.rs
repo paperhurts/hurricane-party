@@ -176,19 +176,26 @@ pub fn enqueue_with(app: &AppHandle, job: NewJob) -> Result<i64, DbError> {
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<Job>, DbError> {
+    // The first two hundred, and past them any that is for a track already in
+    // the library (D220): that track's row says what its download is doing,
+    // and Download again… sends a person here for one that is on its way.
     let mut st = conn.prepare(
-        "SELECT j.*, p.name AS playlist_name FROM jobs j
-         LEFT JOIN playlists p ON p.id = j.playlist_id
-         WHERE (j.status != 'done' OR j.updated_at > ?1)
-           AND NOT (j.status = 'done' AND j.dismissed)
+        "SELECT * FROM (
+         SELECT j.*, p.name AS playlist_name,
          -- A paused job keeps a running job's place (D117): pressing Pause
          -- must not move the row out from under the pointer, or the Resume
          -- that replaces the button is somewhere else by the time anyone
          -- reaches for it.
+         ROW_NUMBER() OVER (
          ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'paused' THEN 0
                                 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END,
-                  j.created_at DESC
-         LIMIT 200",
+                  j.created_at DESC) AS place
+         FROM jobs j
+         LEFT JOIN playlists p ON p.id = j.playlist_id
+         WHERE (j.status != 'done' OR j.updated_at > ?1)
+           AND NOT (j.status = 'done' AND j.dismissed))
+         WHERE place <= 200 OR replaces IS NOT NULL
+         ORDER BY place",
     )?;
     // Finished jobs stay visible for a few minutes so a completed download
     // doesn't vanish the instant it lands.
@@ -794,6 +801,12 @@ async fn run_one(app: AppHandle, job: Job) {
                             }
                         }
                         let _ = finish(&conn, job.id);
+                    }
+                    // A row that was waiting for this file has said it had
+                    // none (D220). It has one now, and a film is minutes to
+                    // fingerprint.
+                    if job.replaces.is_some() {
+                        let _ = app.emit("library-changed", ());
                     }
                     // Fingerprinted as it lands, and checked against the
                     // length the site said (#164, D142). Off the async

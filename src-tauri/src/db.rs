@@ -294,6 +294,12 @@ pub fn migrate(conn: &Connection) -> Result<(), DbError> {
             "ALTER TABLE jobs ADD COLUMN replaces INTEGER REFERENCES media(id) ON DELETE SET NULL;",
         )?;
     }
+    // Every track that goes is looked for here by its foreign key, and without
+    // an index that reads every job there has been. It is made here and not in
+    // `SCHEMA`, which an old database runs before it has the column.
+    if has_column(conn, "jobs", "replaces")? {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_jobs_replaces ON jobs(replaces);")?;
+    }
     // #121, D178: a track's own EQ is a preset row the person's list leaves
     // out; one whose track has gone (a row removed, a duplicate merged) is
     // swept away here, every launch.
@@ -866,6 +872,16 @@ mod tests {
         conn.execute("DELETE FROM media WHERE id = ?1", [song])
             .unwrap();
         assert_eq!(replaces(1), None, "the id may be another track's next");
+        // SQLite looks for such a job at every removal: by the index, not by
+        // reading every job there has been.
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM jobs WHERE replaces = 1",
+                [],
+                |r| r.get("detail"),
+            )
+            .unwrap();
+        assert!(plan.contains("idx_jobs_replaces"), "{plan}");
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
