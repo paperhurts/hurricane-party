@@ -47,9 +47,14 @@ async fn probe_url(
     pipeline::probe(&app, url.trim(), None).await
 }
 
-/// Queue a URL. Returns immediately; the runner picks it up.
+/// Queue a URL, or find it queued already (D222). Returns immediately; the
+/// runner picks it up.
 #[tauri::command]
-fn enqueue_url(app: AppHandle, url: String, want_video: Option<bool>) -> Result<i64, String> {
+fn enqueue_url(
+    app: AppHandle,
+    url: String,
+    want_video: Option<bool>,
+) -> Result<jobs::Queued, String> {
     // Validate before it reaches the queue so a bad URL fails at the button,
     // not three seconds later inside a worker.
     let clean = pipeline::validate_url(&url).map_err(|e| e.to_string())?;
@@ -62,7 +67,7 @@ fn enqueue_url(app: AppHandle, url: String, want_video: Option<bool>) -> Result<
                 .to_string(),
         );
     }
-    jobs::enqueue(&app, url.trim(), want_video.unwrap_or(false), None).map_err(|e| e.to_string())
+    jobs::enqueue(&app, url.trim(), want_video.unwrap_or(false)).map_err(|e| e.to_string())
 }
 
 /// Read a pasted list without downloading anything (#137): its title, and
@@ -78,9 +83,9 @@ async fn probe_playlist(
 /// Queue the entries a person kept, into a playlist named after the list
 /// (#137).
 ///
-/// The playlist is made first and every job carries its id, so the association
-/// survives a kill: forty jobs that come back after a power cut still know
-/// which list they were for. Returns the playlist and how many jobs went in.
+/// Every job carries the playlist's id, so the association survives a kill:
+/// forty jobs that come back after a power cut still know which list they
+/// were for. Returns the playlist and how many jobs went in.
 #[tauri::command]
 fn enqueue_playlist(
     app: AppHandle,
@@ -93,23 +98,23 @@ fn enqueue_playlist(
     }
     let name = name.trim();
     let name = if name.is_empty() { "Playlist" } else { name };
-    let playlist_id = {
+    // The folder is decided at the press, as it is for one link (D136).
+    let root = pipeline::library_root(&app)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let (playlist_id, ids) = {
         let state = app.state::<Db>();
-        let conn = state.0.lock().unwrap();
-        playlist::create(&conn, name).map_err(|e| e.to_string())?
+        let mut conn = state.0.lock().unwrap();
+        jobs::queue_list(
+            &mut conn,
+            name,
+            &urls,
+            want_video.unwrap_or(false),
+            root.as_deref(),
+        )
+        .map_err(|e| e.to_string())?
     };
-    let mut ids = Vec::with_capacity(urls.len());
-    for url in urls {
-        ids.push(
-            jobs::enqueue(
-                &app,
-                url.trim(),
-                want_video.unwrap_or(false),
-                Some(playlist_id),
-            )
-            .map_err(|e| e.to_string())?,
-        );
-    }
+    jobs::tell_queued(&app);
     let _ = app.emit("library-changed", ());
     Ok(QueuedList {
         playlist_id,
@@ -445,8 +450,9 @@ fn audio_from_video(app: AppHandle, id: i64) -> Result<FromVideo, String> {
             .map(|_| format!("https://www.youtube.com/watch?v={video_id}"))
     })
     .ok_or_else(no_link)?;
-    let job_id =
-        jobs::enqueue_in(&app, &url, false, None, Some(root)).map_err(|e| e.to_string())?;
+    let job_id = jobs::enqueue_in(&app, &url, false, Some(root))
+        .map_err(|e| e.to_string())?
+        .id;
     Ok(FromVideo {
         job_id,
         title,
@@ -1467,11 +1473,18 @@ fn get_concurrency(app: AppHandle) -> usize {
     db::concurrency(&conn)
 }
 
+/// How many downloads run at once. The runner is woken for it: with every
+/// slot taken it sleeps until one frees, and a person who raised the number
+/// saw nothing start until a film had ended (D222).
 #[tauri::command]
 fn set_concurrency(app: AppHandle, n: usize) -> Result<(), db::DbError> {
-    let state = app.state::<Db>();
-    let conn = state.0.lock().unwrap();
-    db::set_setting(&conn, "download.concurrency", &n.clamp(1, 4).to_string())
+    {
+        let state = app.state::<Db>();
+        let conn = state.0.lock().unwrap();
+        db::set_setting(&conn, "download.concurrency", &n.clamp(1, 4).to_string())?;
+    }
+    app.state::<jobs::RunnerHandle>().notify.notify_one();
+    Ok(())
 }
 
 /// Shuffle and repeat (#115, D97). The library holds them while it runs and

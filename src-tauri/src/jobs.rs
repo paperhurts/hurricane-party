@@ -15,7 +15,7 @@ use crate::db::{self, Db, DbError};
 use crate::drives::{self, Asking, Presence};
 use crate::pipeline::{self, Progress};
 use crate::unpacked::Unpacked;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -197,11 +197,142 @@ pub(crate) fn starting(app: &AppHandle) -> Option<Starting> {
     app.state::<RunnerHandle>().in_flight.start()
 }
 
+/// What the queue has seen of the network since the app opened (D222): who
+/// has just had an answer from a site, how often nobody has since, and the
+/// downloads whose own site gave none although another's just had. That is
+/// how a site that is gone is told from a connection that is, with no host
+/// asked that was not going to be asked anyway (D141).
+///
+/// Kept in memory. A relaunch forgets it, and forgetting only makes a
+/// download wait longer. Its lock is an inner one, as `Holds`' is.
+#[derive(Default)]
+pub struct Network(Mutex<Seen>);
+
+#[derive(Default)]
+struct Seen {
+    /// Who has had an answer lately, and when: a download, or `None` for a
+    /// link that was only read.
+    answers: HashMap<Option<i64>, i64>,
+    /// The failures for want of a connection since the last answer, and the
+    /// download that had the last of them.
+    silent: i64,
+    last: Option<i64>,
+    /// The downloads whose last failure had no answer beside it yet, and
+    /// when that was. One may still come.
+    unmatched: HashMap<i64, i64>,
+    /// How often in a row each download got no answer beside another one
+    /// getting one (`BESIDE`).
+    passed_over: HashMap<i64, u32>,
+}
+
+/// What a download that got no answer has run into. The number is how many
+/// failures there have been since anything answered, this one included.
+#[derive(Debug, PartialEq)]
+enum NoAnswer {
+    /// The connection, as far as anyone can tell: another download got none
+    /// just before it.
+    Offline(i64),
+    /// The connection or its own site: it is the only one to have got none.
+    Alone(i64),
+    /// Its own site, for the last time.
+    Gone,
+}
+
+/// How many times in a row a download gets no answer, each beside another
+/// one getting one, before it is failed.
+const GONE_AFTER: u32 = 3;
+
+/// How near to a failure, in seconds, another download's answer says that
+/// the connection was there: so long before it or after. After is the usual
+/// one. The slot a failure frees asks for the next download at once, where
+/// the other slot can be minutes into a film.
+const BESIDE: i64 = 20;
+
+fn beside(then: i64, now: i64) -> bool {
+    (0..=BESIDE).contains(&(now - then))
+}
+
+impl Network {
+    /// A download has had an answer from its site, or a link that was only
+    /// read has (`None`). It counts against the others that have just had
+    /// none. Against the download that got it, never: its own answer ends
+    /// what was counted.
+    fn answered(&self, by: Option<i64>, now: i64) {
+        let mut seen = self.0.lock().unwrap();
+        seen.answers.retain(|_, then| beside(*then, now));
+        seen.answers.insert(by, now);
+        seen.silent = 0;
+        seen.last = None;
+        for (id, then) in std::mem::take(&mut seen.unmatched) {
+            if beside(then, now) {
+                *seen.passed_over.entry(id).or_default() += 1;
+            }
+        }
+        if let Some(id) = by {
+            seen.passed_over.remove(&id);
+        }
+    }
+
+    /// The connection is known to have gone: one download lost it with its
+    /// bytes coming in. Whatever else failed about then failed for that.
+    fn dropped(&self) {
+        let mut seen = self.0.lock().unwrap();
+        seen.answers.clear();
+        seen.unmatched.clear();
+        seen.passed_over.clear();
+    }
+
+    /// A new download has the id a cancelled one had.
+    fn forget(&self, id: i64) {
+        let mut seen = self.0.lock().unwrap();
+        seen.unmatched.remove(&id);
+        seen.passed_over.remove(&id);
+    }
+
+    /// A download has had no answer, and what that makes of it. With another
+    /// one's answer beside it, it counts against the download; one that comes
+    /// just after counts it then (`answered`).
+    ///
+    /// When two different downloads in a row have had none, and no answer is
+    /// that near, it is the connection, and nothing that was counted while it
+    /// was going is held against anybody. With one that near both are counted
+    /// all the same: two dead links can lie side by side.
+    fn no_answer(&self, id: i64, now: i64) -> NoAnswer {
+        let mut seen = self.0.lock().unwrap();
+        seen.silent += 1;
+        let another_too = seen.last.replace(id).is_some_and(|last| last != id);
+        let others_answered = seen
+            .answers
+            .iter()
+            .any(|(who, then)| *who != Some(id) && beside(*then, now));
+        if others_answered {
+            *seen.passed_over.entry(id).or_default() += 1;
+        } else {
+            if another_too {
+                seen.unmatched.clear();
+                seen.passed_over.clear();
+            }
+            seen.unmatched.insert(id, now);
+        }
+        if seen.passed_over.get(&id).is_some_and(|n| *n >= GONE_AFTER) {
+            seen.unmatched.remove(&id);
+            seen.passed_over.remove(&id);
+            return NoAnswer::Gone;
+        }
+        if another_too {
+            NoAnswer::Offline(seen.silent)
+        } else {
+            NoAnswer::Alone(seen.silent)
+        }
+    }
+}
+
 /// Wakes the runner when work arrives or a slot frees, so the loop isn't a
 /// busy poll.
 pub struct RunnerHandle {
     pub notify: Arc<Notify>,
     pub active: Arc<AtomicUsize>,
+    pub network: Network,
     /// The runs that have not returned yet (#162, D206) and the kills stops
     /// still owe (D210). A paused job's row says `paused` the moment Pause
     /// is pressed, but its run is still unwinding and the child the stop
@@ -222,24 +353,20 @@ impl Default for RunnerHandle {
         Self {
             notify: Arc::new(Notify::new()),
             active: Arc::new(AtomicUsize::new(0)),
+            network: Network::default(),
             in_flight: Arc::new(Holds::default()),
         }
     }
 }
 
-pub fn enqueue(
-    app: &AppHandle,
-    url: &str,
-    want_video: bool,
-    playlist_id: Option<i64>,
-) -> Result<i64, DbError> {
+pub fn enqueue(app: &AppHandle, url: &str, want_video: bool) -> Result<Queued, DbError> {
     // The folder it is for is decided now (#154, D136): a person who picks
     // another folder later sends the downloads they queue after that there,
     // and this one still lands, or resumes, where it was going.
     let root = pipeline::library_root(app)
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    enqueue_in(app, url, want_video, playlist_id, root)
+    enqueue_in(app, url, want_video, root)
 }
 
 /// Queue a download for a given folder: the one a finished video is in, when
@@ -249,15 +376,14 @@ pub fn enqueue_in(
     app: &AppHandle,
     url: &str,
     want_video: bool,
-    playlist_id: Option<i64>,
     root: Option<String>,
-) -> Result<i64, DbError> {
+) -> Result<Queued, DbError> {
     enqueue_with(
         app,
         NewJob {
             url,
             want_video,
-            playlist_id,
+            playlist_id: None,
             root,
             batch_id: None,
             estimate_bytes: None,
@@ -278,31 +404,106 @@ pub struct NewJob<'a> {
     pub estimate_bytes: Option<i64>,
 }
 
-pub fn enqueue_with(app: &AppHandle, job: NewJob) -> Result<i64, DbError> {
-    let id = {
+/// The row a press came to, and whether it was there before it (D222).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct Queued {
+    pub id: i64,
+    pub already: bool,
+}
+
+pub fn enqueue_with(app: &AppHandle, job: NewJob) -> Result<Queued, DbError> {
+    let queued = {
         let db = app.state::<Db>();
         let conn = db.0.lock().unwrap();
-        let t = db::now();
-        conn.execute(
-            "INSERT INTO jobs (url, want_video, want_audio, status, stage, playlist_id,
-                               created_at, updated_at, download_root, batch_id, estimate_bytes)
-             VALUES (?1, ?2, ?3, 'queued', 'probe', ?5, ?4, ?4, ?6, ?7, ?8)",
-            params![
-                job.url,
-                job.want_video as i64,
-                !job.want_video as i64,
-                t,
-                job.playlist_id,
-                job.root,
-                job.batch_id,
-                job.estimate_bytes
-            ],
-        )?;
-        conn.last_insert_rowid()
+        queue(&conn, &job)?
     };
+    tell_queued(app);
+    Ok(queued)
+}
+
+/// Something was queued: wake the runner and redraw, once for a whole press.
+pub fn tell_queued(app: &AppHandle) {
     app.state::<RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
-    Ok(id)
+}
+
+/// Queue the entries a person kept of a list, into a playlist of its own
+/// (#137), all of it or nothing (D222): a kill half way left a playlist that
+/// looked whole and was not. Returns the playlist and the jobs, in order.
+pub fn queue_list(
+    conn: &mut Connection,
+    name: &str,
+    urls: &[String],
+    want_video: bool,
+    root: Option<&str>,
+) -> Result<(i64, Vec<i64>), DbError> {
+    let tx = conn.transaction()?;
+    let playlist_id = crate::playlist::create(&tx, name)?;
+    let mut ids = Vec::with_capacity(urls.len());
+    for url in urls {
+        let job = NewJob {
+            url: url.trim(),
+            want_video,
+            playlist_id: Some(playlist_id),
+            root: root.map(str::to_string),
+            batch_id: None,
+            estimate_bytes: None,
+        };
+        ids.push(queue(&tx, &job)?.id);
+    }
+    tx.commit()?;
+    Ok((playlist_id, ids))
+}
+
+/// Queue a download, or find it there (D222). A link pasted twice is the
+/// row it already has, as long as that has not finished: the same link, for
+/// the same kind and folder. Asking again is asking for it now, so a row
+/// that was paused, had failed or was waiting for a connection is set going,
+/// as its own Resume or Retry would.
+///
+/// Only a link by itself. One queued for a list has that list to be filed
+/// in, and one of a prep run is counted in that run, so each has a row of
+/// its own; two rows for one video take turns (`set_identity`).
+pub fn queue(conn: &Connection, job: &NewJob) -> Result<Queued, DbError> {
+    if job.playlist_id.is_none() && job.batch_id.is_none() {
+        let there: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM jobs
+                 WHERE status IN ('running', 'queued', 'paused', 'failed')
+                   AND url = ?1 AND want_video = ?2 AND download_root IS ?3
+                 ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1
+                                      WHEN 'paused' THEN 2 ELSE 3 END,
+                          created_at LIMIT 1",
+                params![job.url, job.want_video as i64, job.root],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = there {
+            resume_in(conn, id)?;
+            retry_in(conn, id)?;
+            return Ok(Queued { id, already: true });
+        }
+    }
+    let t = db::now();
+    conn.execute(
+        "INSERT INTO jobs (url, want_video, want_audio, status, stage, playlist_id,
+                           created_at, updated_at, download_root, batch_id, estimate_bytes)
+         VALUES (?1, ?2, ?3, 'queued', 'probe', ?5, ?4, ?4, ?6, ?7, ?8)",
+        params![
+            job.url,
+            job.want_video as i64,
+            !job.want_video as i64,
+            t,
+            job.playlist_id,
+            job.root,
+            job.batch_id,
+            job.estimate_bytes
+        ],
+    )?;
+    Ok(Queued {
+        id: conn.last_insert_rowid(),
+        already: false,
+    })
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<Job>, DbError> {
@@ -379,6 +580,22 @@ fn folders_queued(conn: &Connection, default_root: &Path) -> Result<Vec<drives::
         .collect()
 }
 
+/// A queued download, as a claim looks at it.
+struct InLine {
+    id: i64,
+    root: Option<String>,
+    not_before: Option<i64>,
+    /// When something last happened to it: for one that waits for a
+    /// connection, when it was last tried.
+    touched: i64,
+    video_id: Option<String>,
+}
+
+/// The words on a download that waits for another row's download of the same
+/// video.
+const SAME_VIDEO: &str =
+    "Waiting for another download of the same video. It carries on when that one is done.";
+
 /// The words on a download that is waiting for its folder.
 fn waiting_for(dir: &Path) -> String {
     format!(
@@ -397,6 +614,12 @@ fn waiting_for(dir: &Path) -> String {
 /// back, and so does a new download given a cancelled one's id. This is the
 /// only place that writes `running`, so a row that says it is the one run's.
 ///
+/// While the queue rests for want of a connection (D222), one download a
+/// minute is claimed to test it, and no other until that one has been
+/// answered (`reached`) or a minute has gone by. And one run a video
+/// and folder at a time: a job whose video another run is fetching into the
+/// same folder is passed over until that run is done (`set_identity`).
+///
 /// `present` is what each folder said, asked before the lock was taken
 /// (D218, `said`). One that has not said is passed over until it has: it is
 /// neither waited for here nor called missing. And a folder that has been
@@ -408,13 +631,22 @@ fn claim_next(
     busy: &HashSet<i64>,
     present: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<Claim, DbError> {
-    let all: Vec<(i64, Option<String>, Option<i64>)> = {
+    let all: Vec<InLine> = {
         let mut st = conn.prepare(
-            "SELECT id, download_root, not_before FROM jobs WHERE status = 'queued' ORDER BY created_at",
+            "SELECT id, download_root, not_before, updated_at, video_id FROM jobs
+             WHERE status = 'queued' ORDER BY created_at",
         )?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = st.query_map([], |r| {
+            Ok(InLine {
+                id: r.get(0)?,
+                root: r.get(1)?,
+                not_before: r.get(2)?,
+                touched: r.get(3)?,
+                video_id: r.get(4)?,
+            })
+        })?;
         rows.filter_map(|r| r.ok())
-            .filter(|(id, _, _)| !busy.contains(id))
+            .filter(|q| !busy.contains(&q.id))
             .collect()
     };
     if all.is_empty() {
@@ -423,25 +655,61 @@ fn claim_next(
     // A download waiting out a lost connection is not tried before its time
     // (D141). The runner looks again every ten seconds while any wait.
     let now = db::now();
-    let queued: Vec<(i64, Option<String>)> = all
+    let fetching: HashSet<(String, Option<String>)> = {
+        let mut st = conn.prepare(
+            "SELECT video_id, download_root FROM jobs
+             WHERE status = 'running' AND video_id IS NOT NULL",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let (behind, mut due): (Vec<InLine>, Vec<InLine>) = all
         .into_iter()
-        .filter(|(_, _, not_before)| not_before.is_none_or(|t| t <= now))
-        .map(|(id, root, _)| (id, root))
-        .filter(|(_, root)| present(root.as_deref().map_or(default_root, Path::new)).is_some())
-        .collect();
-    if queued.is_empty() {
+        .filter(|q| q.not_before.is_none_or(|t| t <= now))
+        .partition(|q| {
+            q.video_id
+                .as_ref()
+                .is_some_and(|v| fetching.contains(&(v.clone(), q.root.clone())))
+        });
+    for q in &behind {
+        conn.execute(
+            "UPDATE jobs SET error = ?2
+             WHERE id = ?1 AND status = 'queued' AND not_before IS NULL AND error IS NOT ?2",
+            params![q.id, SAME_VIDEO],
+        )?;
+    }
+    due.retain(|q| present(q.root.as_deref().map_or(default_root, Path::new)).is_some());
+    if due.is_empty() {
         return Ok(Claim::Waiting);
     }
+    let queued: Vec<(i64, Option<String>)> = due.iter().map(|q| (q.id, q.root.clone())).collect();
     let (ready, waiting) = first_ready(&queued, default_root, |p| present(p) == Some(true));
     for (id, dir) in &waiting {
+        // A folder that is not there is what it waits for now, whatever it
+        // waited for before.
         conn.execute(
-            "UPDATE jobs SET error = ?2 WHERE id = ?1 AND status = 'queued' AND IFNULL(error, '') != ?2",
+            "UPDATE jobs SET error = ?2, not_before = NULL
+             WHERE id = ?1 AND status = 'queued' AND IFNULL(error, '') != ?2",
             params![id, waiting_for(dir)],
         )?;
     }
-    let Some(id) = ready else {
+    let Some(mut id) = ready else {
         return Ok(Claim::Waiting);
     };
+    // They take turns to test the connection: the one tried longest ago is
+    // next (D222). The oldest every time would be one link testing for all
+    // the others, and when its own site is what has gone they would never be
+    // tried again; and so, for hours, would the one tried least often, when
+    // it was added to a queue that had waited out a night.
+    let mut tests: Vec<_> = due.iter().filter(|q| q.not_before.is_some()).collect();
+    let testing = tests.iter().any(|q| q.id == id);
+    if testing {
+        tests.sort_by_key(|q| q.touched);
+        let tests: Vec<_> = tests.iter().map(|q| (q.id, q.root.clone())).collect();
+        id = first_ready(&tests, default_root, |p| present(p) == Some(true))
+            .0
+            .unwrap_or(id);
+    }
     let t = db::now();
     let claimed: Option<i64> = conn
         .query_row(
@@ -453,6 +721,12 @@ fn claim_next(
             |r| r.get(0),
         )
         .ok();
+    if testing && claimed.is_some() {
+        conn.execute(
+            "UPDATE jobs SET not_before = ?1 WHERE status = 'queued' AND not_before <= ?2",
+            params![now + OFFLINE_RETRY_SECS, now],
+        )?;
+    }
     match claimed {
         None => Ok(Claim::Empty),
         Some(id) => Ok(Claim::Job(Box::new(conn.query_row(
@@ -485,17 +759,40 @@ fn claim(
     }
 }
 
+/// Write down which video a job is, as soon as its probe has said, and say
+/// whether its run may go on to fetch it (D222).
+///
+/// It may not while another run is fetching the same video into the same
+/// folder. The two would write one `.part` between them, since a file is
+/// named after its video (D49); and that is so for the audio and the video
+/// of it too, which share their cover, and whose streams each would take for
+/// its own. So the later one goes back in the queue and is claimed when the
+/// other's run is done (`claim_next`). It finds the file there then, and
+/// files it in its own list, which is why it waits and is not dropped: a
+/// video in two lists lands in both.
+///
+/// Asked and written under one hold of the lock, so of two that learn it at
+/// once exactly one goes on.
 pub fn set_identity(
     conn: &Connection,
     id: i64,
     title: &str,
     video_id: &str,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     conn.execute(
         "UPDATE jobs SET title = ?2, video_id = ?3, updated_at = ?4 WHERE id = ?1",
         params![id, title, video_id, db::now()],
     )?;
-    Ok(())
+    let sent_back = conn.execute(
+        "UPDATE jobs SET status = 'queued', error = ?2, updated_at = ?3
+         WHERE id = ?1 AND status = 'running'
+           AND EXISTS (SELECT 1 FROM jobs o
+                       WHERE o.status = 'running' AND o.id != jobs.id
+                         AND o.video_id = jobs.video_id
+                         AND o.download_root IS jobs.download_root)",
+        params![id, SAME_VIDEO, db::now()],
+    )?;
+    Ok(sent_back == 0)
 }
 
 /// Write down the file a job's own download wrote (D26's "resolved output
@@ -583,35 +880,139 @@ fn finish(conn: &Connection, id: i64) -> Result<(), DbError> {
     Ok(())
 }
 
-/// How long a download that lost its connection waits before it tries again
-/// (D141).
+/// How long the queue rests when a download finds no connection, before one
+/// of its downloads tries again (D141, D222).
 pub const OFFLINE_RETRY_SECS: i64 = 60;
 
 /// The words on a download that is waiting for the connection to come back.
 pub const OFFLINE_WAIT: &str =
     "No connection. It tries again every minute until there is one, and carries on from where it stopped.";
 
+/// The same when only a few wait, on one that has been tried again. So few
+/// cannot say whether it is the connection, so neither do the words.
+const OFFLINE_FEW: &str =
+    "No connection, or no answer from its site. It tries again every few minutes, and carries on from where it stopped.";
+
+/// The longest one of those waits, in minutes: each wait is a minute longer
+/// than the last until then. And how many downloads are not a few: that many
+/// taking turns, one a minute, wait as long.
+const LONGEST_WAIT: i64 = 5;
+
+/// The words on a download that gets no answer while another's bytes come in.
+const SITE_SILENT: &str =
+    "Nothing comes from its site, and other downloads get through. It tries again in a few minutes.";
+
 /// Put a download that failed for want of a connection back in the queue,
 /// not to be tried for a minute (D141). A storm takes the connection for
 /// hours; a download that failed for good would need a person to notice and
 /// press Retry for each one, after the power is back.
-fn hold_offline(conn: &Connection, id: i64) -> Result<(), DbError> {
-    let now = db::now();
+///
+/// The whole queue rests with it (D222): there is one connection, and a
+/// queue of two hundred that each had to find it gone started yt-dlp without
+/// a pause for as long as the storm lasted. A second one that was running
+/// when the connection went moves the same rest on and does not add one. A
+/// download that is waiting for its folder goes on saying so, and so does one
+/// whose own site is silent: it is not sent on with the others (`lift`), or
+/// two dead links would be tried one behind the other after every rest and
+/// cause the next.
+///
+/// When only a few wait, each is tried less and less often, `silent` being
+/// how many failures there have been without an answer: they may be links
+/// that will never have one, and they alone cannot tell. None is failed for
+/// it, however long that goes on, since a week without a connection looks
+/// the same.
+fn hold_offline(conn: &Connection, id: i64, silent: i64) -> Result<(), DbError> {
+    let until = db::now() + OFFLINE_RETRY_SECS;
+    if !hold(conn, id, OFFLINE_WAIT, 1)? {
+        return Ok(());
+    }
     conn.execute(
-        "UPDATE jobs SET status = 'queued', error = ?2, not_before = ?3, updated_at = ?4
-         WHERE id = ?1 AND status = 'running'",
-        params![id, OFFLINE_WAIT, now + OFFLINE_RETRY_SECS, now],
+        "UPDATE jobs SET error = IIF(error IN (?4, ?5), error, ?1), not_before = ?2
+         WHERE status = 'queued' AND IFNULL(not_before, 0) < ?2
+           AND (not_before IS NOT NULL OR error IS NULL OR error = ?3)",
+        params![OFFLINE_WAIT, until, SAME_VIDEO, OFFLINE_FEW, SITE_SILENT],
     )?;
+    if silent > 1 {
+        conn.execute(
+            "UPDATE jobs SET error = ?2, not_before = updated_at + ?3
+             WHERE id = ?1 AND ?4 > (SELECT COUNT(*) FROM jobs
+                                     WHERE status = 'queued' AND not_before IS NOT NULL)",
+            params![
+                id,
+                OFFLINE_FEW,
+                silent.min(LONGEST_WAIT) * OFFLINE_RETRY_SECS,
+                LONGEST_WAIT
+            ],
+        )?;
+    }
     Ok(())
 }
 
-fn fail(conn: &Connection, id: i64, msg: &str) -> Result<(), DbError> {
-    conn.execute(
+/// Put a running download back in the queue, with the reason and for so many
+/// minutes. Says whether it was still running.
+fn hold(conn: &Connection, id: i64, why: &str, minutes: i64) -> Result<bool, DbError> {
+    let now = db::now();
+    let held = conn.execute(
+        "UPDATE jobs SET status = 'queued', error = ?2, not_before = ?3, updated_at = ?4
+         WHERE id = ?1 AND status = 'running'",
+        params![id, why, now + minutes * OFFLINE_RETRY_SECS, now],
+    )?;
+    Ok(held > 0)
+}
+
+/// How lately another download must have had bytes, in seconds, for them to
+/// say that the connection is there. A download writes down what it has four
+/// times a second while they come (`pipeline::download_media`).
+const BYTES_LATELY: i64 = 10;
+
+/// Whether another download is getting its bytes, or has just ended well.
+fn another_gets_bytes(conn: &Connection, id: i64) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE id != ?1 AND updated_at >= ?2
+           AND (status = 'done' OR (status = 'running' AND stage = 'download' AND bytes_done > 0)))",
+        params![id, db::now() - BYTES_LATELY],
+        |r| r.get(0),
+    )?)
+}
+
+/// End the rest (D222): every download that waits for a connection may be
+/// tried now. One whose own site is silent still waits out its own time, or
+/// each answer another site gives would try it again at once. Returns how
+/// many that was.
+fn lift(conn: &Connection) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "UPDATE jobs SET error = NULL, not_before = NULL
+         WHERE status = 'queued' AND not_before IS NOT NULL AND error IS NOT ?1",
+        [SITE_SILENT],
+    )?)
+}
+
+/// yt-dlp has had an answer from a site, for a job or for a link that is only
+/// being read, so the connection is there: what waited for one goes on at
+/// once (D222).
+pub(crate) fn reached(app: &AppHandle, job_id: Option<i64>) {
+    app.state::<RunnerHandle>()
+        .network
+        .answered(job_id, db::now());
+    let lifted = {
+        let db = app.state::<Db>();
+        let conn = db.0.lock().unwrap();
+        lift(&conn).unwrap_or(0)
+    };
+    if lifted > 0 {
+        app.state::<RunnerHandle>().notify.notify_one();
+        let _ = app.emit("jobs-changed", ());
+    }
+}
+
+/// Says whether the row took it: one that was stopped does not.
+fn fail(conn: &Connection, id: i64, msg: &str) -> Result<bool, DbError> {
+    let failed = conn.execute(
         "UPDATE jobs SET status = 'failed', error = ?2, updated_at = ?3
          WHERE id = ?1 AND status = 'running'",
         params![id, msg, db::now()],
     )?;
-    Ok(())
+    Ok(failed > 0)
 }
 
 /// What a run that did not finish writes. A killed child fails its stage; if
@@ -621,16 +1022,74 @@ fn fail(conn: &Connection, id: i64, msg: &str) -> Result<(), DbError> {
 /// row does still say so, and is left saying it (D221).
 fn came_to_nothing(
     conn: &Connection,
-    holds: &Holds,
+    runner: &RunnerHandle,
     id: i64,
     e: &pipeline::PipelineError,
 ) -> Result<(), DbError> {
-    if holds.is_leaving() {
+    if runner.in_flight.is_leaving() {
         Ok(())
     } else if e.is_offline() {
-        hold_offline(conn, id)
+        no_answer(conn, &runner.network, id, e)
     } else {
-        fail(conn, id, &e.to_string())
+        // Refused is answered: whatever is wrong with this link, it is not
+        // the connection, so a queue that rests for one goes on. A yt-dlp
+        // that a stop ended has said nothing, and its row takes no failure.
+        if fail(conn, id, &e.to_string())? && matches!(e, pipeline::PipelineError::YtDlp { .. }) {
+            lift(conn)?;
+        }
+        Ok(())
+    }
+}
+
+/// A download got no answer. It waits for the connection (D141), and the
+/// queue with it, unless its own site is what has gone (D222): while
+/// another's bytes come in it waits by itself, and when others have been
+/// answered often enough and it has not, it is failed, in yt-dlp's words, for
+/// a person to look at.
+fn no_answer(
+    conn: &Connection,
+    network: &Network,
+    id: i64,
+    e: &pipeline::PipelineError,
+) -> Result<(), DbError> {
+    // A run starts its row's bytes at nothing when it probes, so any there
+    // are now came in this run, and the site was there to send them.
+    let (first, had_bytes): (bool, bool) = conn
+        .query_row(
+            "SELECT attempts <= 1, stage = 'download' AND bytes_done > 0 FROM jobs WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((true, false));
+    if had_bytes {
+        network.dropped();
+        return hold_offline(conn, id, 1);
+    }
+    if first {
+        network.forget(id);
+    }
+    match network.no_answer(id, db::now()) {
+        NoAnswer::Alone(silent) if another_gets_bytes(conn, id)? => {
+            hold(conn, id, SITE_SILENT, silent.min(LONGEST_WAIT))?;
+            Ok(())
+        }
+        NoAnswer::Alone(silent) | NoAnswer::Offline(silent) => hold_offline(conn, id, silent),
+        NoAnswer::Gone => {
+            let said = match e {
+                pipeline::PipelineError::YtDlp { code, tail, .. } => {
+                    format!("yt-dlp ({code}) said: {tail}")
+                }
+                other => other.to_string(),
+            };
+            fail(
+                conn,
+                id,
+                &format!(
+                    "Its site gave no answer {GONE_AFTER} times in a row, while other links got one, so the link is wrong, or the site is down or gone.\n\n{said}"
+                ),
+            )?;
+            Ok(())
+        }
     }
 }
 
@@ -968,10 +1427,12 @@ pub fn pause(app: &AppHandle, id: i64) -> Result<(), DbError> {
 }
 
 /// Park one job's row, and name the job only if that stopped it: one that
-/// was neither waiting nor running has no child of its own left to end.
+/// was neither waiting nor running has no child of its own left to end. What
+/// it was waiting for goes off the row (D222): a paused download tries
+/// nothing again by itself.
 fn pause_row(conn: &Connection, id: i64) -> Result<Vec<i64>, DbError> {
     let parked = conn.execute(
-        "UPDATE jobs SET status = 'paused', updated_at = ?2
+        "UPDATE jobs SET status = 'paused', error = NULL, not_before = NULL, updated_at = ?2
          WHERE id = ?1 AND status IN ('queued', 'running')",
         params![id, db::now()],
     )?;
@@ -983,15 +1444,19 @@ pub fn resume(app: &AppHandle, id: i64) -> Result<(), DbError> {
     {
         let db = app.state::<Db>();
         let conn = db.0.lock().unwrap();
-        conn.execute(
-            "UPDATE jobs SET status = 'queued', error = NULL, not_before = NULL, updated_at = ?2
-             WHERE id = ?1 AND status = 'paused'",
-            params![id, db::now()],
-        )?;
+        resume_in(&conn, id)?;
     }
     app.state::<RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
     Ok(())
+}
+
+fn resume_in(conn: &Connection, id: i64) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "UPDATE jobs SET status = 'queued', error = NULL, not_before = NULL, updated_at = ?2
+         WHERE id = ?1 AND status = 'paused'",
+        params![id, db::now()],
+    )?)
 }
 
 /// Clear finished downloads from the Downloads list, before the five minutes
@@ -1083,8 +1548,11 @@ fn switch_idle(conn: &Connection, id: i64) -> Result<Option<Idle>, DbError> {
     // Stage is kept, as a retry keeps it: the audio path works out what is
     // already on disk for itself (`import_job`), and a finished video there
     // is a source to extract from rather than something to fetch again (D80).
+    // The file its video download wrote is forgotten: it is a finished video,
+    // which the audio job reads and leaves, and not a source it fetched for
+    // the sound, which it clears away (D204, D222).
     let changed = conn.execute(
-        "UPDATE jobs SET want_video = 0, want_audio = 1, updated_at = ?2
+        "UPDATE jobs SET want_video = 0, want_audio = 1, outtmpl = NULL, updated_at = ?2
          WHERE id = ?1 AND want_video = 1 AND status IN ('queued', 'paused', 'failed')",
         params![id, db::now()],
     )?;
@@ -1249,7 +1717,8 @@ fn stop_rows(conn: &Connection, of: Many, action: ListAction) -> Result<Vec<i64>
     let mut ids = match action {
         ListAction::Pause => returning(
             format!(
-                "UPDATE jobs SET status = 'paused', updated_at = ?2 WHERE {these} RETURNING id"
+                "UPDATE jobs SET status = 'paused', error = NULL, not_before = NULL,
+                                 updated_at = ?2 WHERE {these} RETURNING id"
             ),
             params![key, db::now()],
         )?,
@@ -1459,8 +1928,7 @@ async fn run_one(app: AppHandle, job: Job) {
         }
         Err(e) => {
             let conn = db.0.lock().unwrap();
-            let holds = app.state::<RunnerHandle>().in_flight.clone();
-            let _ = came_to_nothing(&conn, &holds, job.id, &e);
+            let _ = came_to_nothing(&conn, &app.state::<RunnerHandle>(), job.id, &e);
         }
     }
     let_go(&app.state::<Running>().0, job.id);
@@ -1633,7 +2101,7 @@ mod tests {
             [here.to_string_lossy()],
         )
         .unwrap();
-        hold_offline(&conn, 1).unwrap();
+        hold_offline(&conn, 1, 1).unwrap();
         let (status, error): (String, String) = conn
             .query_row("SELECT status, error FROM jobs WHERE id = 1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -1654,6 +2122,1032 @@ mod tests {
             Claim::Job(j) => assert_eq!((j.id, j.error), (1, None)),
             _ => panic!("the wait was over, and it was not claimed"),
         }
+    }
+
+    /// A queue of `waiting` downloads in `here`, numbered from 1, behind two
+    /// that are running, 1001 and 1002: what a storm finds.
+    fn storm(waiting: i64, here: &Path) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema_for_tests()).unwrap();
+        let rows = (1..=waiting)
+            .map(|id| (id, "queued"))
+            .chain([(1001, "running"), (1002, "running")]);
+        for (id, status) in rows {
+            conn.execute(
+                "INSERT INTO jobs (id, url, status, stage, created_at, updated_at, download_root)
+                 VALUES (?1, 'https://youtu.be/' || ?1, ?2, 'probe', ?1, ?1, ?3)",
+                params![id, status, here.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// So many seconds go by: everything the queue and its record of the
+    /// network hold a time for is that much longer ago.
+    fn pass(conn: &Connection, network: &Network, secs: i64) {
+        conn.execute(
+            "UPDATE jobs SET not_before = not_before - ?1, updated_at = updated_at - ?1",
+            [secs],
+        )
+        .unwrap();
+        let mut seen = network.0.lock().unwrap();
+        for then in seen.answers.values_mut() {
+            *then -= secs;
+        }
+        for then in seen.unmatched.values_mut() {
+            *then -= secs;
+        }
+    }
+
+    /// The queue's minute goes by.
+    fn a_minute_later(conn: &Connection, network: &Network) {
+        pass(conn, network, OFFLINE_RETRY_SECS + 1);
+    }
+
+    /// How long a row that waits was told to, in minutes.
+    fn minutes_held(conn: &Connection, id: i64) -> i64 {
+        conn.query_row(
+            "SELECT (not_before - updated_at) / 60 FROM jobs WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A queue of `waiting` downloads and none running.
+    fn queue_of(waiting: i64, here: &Path) -> Connection {
+        let conn = storm(waiting, here);
+        conn.execute("DELETE FROM jobs WHERE id > 1000", [])
+            .unwrap();
+        conn
+    }
+
+    /// Every job the runner would start now, one after another.
+    fn claimed_now(conn: &Connection, here: &Path) -> Vec<i64> {
+        let mut ids = Vec::new();
+        while let Claim::Job(j) = claim_next(conn, here, &idle()).unwrap() {
+            ids.push(j.id);
+        }
+        ids
+    }
+
+    /// How many rows say they wait for a connection.
+    fn waiting_offline(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM jobs
+             WHERE status = 'queued' AND not_before IS NOT NULL AND error = ?1",
+            [OFFLINE_WAIT],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// D222: when the connection goes, the queue rests, all of it, and one
+    /// download a minute tests it, however long the queue is and however
+    /// many may run at once. Two that lose it together make one rest. Each
+    /// minute's test is another download, so one bad link does not test for
+    /// everybody.
+    #[test]
+    fn when_the_connection_goes_the_queue_rests_and_one_a_minute_tests_it() {
+        let here = std::env::temp_dir();
+        let conn = storm(200, &here);
+        let net = Network::default();
+        hold_offline(&conn, 1001, 1).unwrap();
+        assert_eq!(waiting_offline(&conn), 201, "the queue did not rest");
+        hold_offline(&conn, 1002, 2).unwrap();
+        assert_eq!(waiting_offline(&conn), 202);
+        assert!(claimed_now(&conn, &here).is_empty(), "it did not rest");
+
+        let mut tried = Vec::new();
+        for n in 0..5 {
+            a_minute_later(&conn, &net);
+            // Every slot the runner has asks, and one gets a job.
+            let started = claimed_now(&conn, &here);
+            assert_eq!(started.len(), 1, "one test a minute");
+            hold_offline(&conn, started[0], 3 + n).unwrap();
+            assert!(claimed_now(&conn, &here).is_empty());
+            tried.extend(started);
+        }
+        assert_eq!(tried, [1, 2, 3, 4, 5], "the same link tested again");
+        assert_eq!(waiting_offline(&conn), 202);
+    }
+
+    /// D222: one answer is the connection back, and the rest of the queue
+    /// goes on at once, oldest first, with nothing left on it about a
+    /// connection.
+    #[test]
+    fn one_answer_sends_the_whole_queue_on() {
+        let here = std::env::temp_dir();
+        let conn = storm(5, &here);
+        let runner = RunnerHandle::default();
+        hold_offline(&conn, 1001, 1).unwrap();
+        a_minute_later(&conn, &runner.network);
+        assert_eq!(claimed_now(&conn, &here), [1]);
+        assert_eq!(lift(&conn).unwrap(), 5);
+        assert_eq!(waiting_offline(&conn), 0);
+        assert_eq!(claimed_now(&conn, &here), [2, 3, 4, 5, 1001]);
+
+        // A test that is refused was answered too: the link failed, and the
+        // queue goes on.
+        let conn = storm(3, &here);
+        hold_offline(&conn, 1001, 1).unwrap();
+        a_minute_later(&conn, &runner.network);
+        assert_eq!(claimed_now(&conn, &here), [1]);
+        let gone = said("ERROR: [youtube] abc: Video unavailable");
+        came_to_nothing(&conn, &runner, 1, &gone).unwrap();
+        assert_eq!(status(&conn, 1).as_deref(), Some("failed"));
+        assert_eq!(claimed_now(&conn, &here), [2, 3, 1001]);
+
+        // One that a person stopped was not: its yt-dlp was ended, and had
+        // nothing to say. The others go on resting.
+        let conn = storm(3, &here);
+        hold_offline(&conn, 1001, 1).unwrap();
+        a_minute_later(&conn, &runner.network);
+        assert_eq!(claimed_now(&conn, &here), [1]);
+        pause_row(&conn, 1).unwrap();
+        came_to_nothing(&conn, &runner, 1, &said("(no output)")).unwrap();
+        assert_eq!(status(&conn, 1).as_deref(), Some("paused"));
+        assert!(
+            claimed_now(&conn, &here).is_empty(),
+            "a Pause was an answer"
+        );
+        assert_eq!(waiting_offline(&conn), 3);
+    }
+
+    /// D222: the downloads take turns to test the connection by when each was
+    /// last tried, not by how often it ever was. A link whose site is gone,
+    /// pasted beside downloads that had waited out a night, was the least
+    /// tried for as long as that night had been.
+    #[test]
+    fn a_new_link_does_not_test_for_those_that_waited_all_night() {
+        let here = std::env::temp_dir();
+        let conn = queue_of(6, &here);
+        let runner = RunnerHandle::default();
+        conn.execute("UPDATE jobs SET attempts = 100 WHERE id < 6", [])
+            .unwrap();
+        let none = |_| false;
+        assert_eq!(turn(&conn, &runner, &here, none), Some(1));
+        // Tried at once, as a link that was just pasted is.
+        retry_in(&conn, 6).unwrap();
+        assert_eq!(turn(&conn, &runner, &here, none), Some(6));
+        for id in [2, 3, 4, 5, 1, 6, 2] {
+            a_minute_later(&conn, &runner.network);
+            assert_eq!(turn(&conn, &runner, &here, none), Some(id));
+        }
+    }
+
+    /// D222: a paused download tries nothing again by itself, and does not
+    /// say that it does, whatever it was waiting for when it was paused.
+    #[test]
+    fn a_paused_download_does_not_say_it_tries_again() {
+        let here = std::env::temp_dir();
+        let conn = storm(3, &here);
+        conn.execute(
+            "INSERT INTO playlists (id, name, created_at, position) VALUES (7, 'list', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE jobs SET playlist_id = 7 WHERE id IN (2, 3)", [])
+            .unwrap();
+        hold_offline(&conn, 1001, 1).unwrap();
+        pause_row(&conn, 1).unwrap();
+        stop_rows(&conn, Many::List(7), ListAction::Pause).unwrap();
+        for id in [1, 2, 3] {
+            assert_eq!(status(&conn, id).as_deref(), Some("paused"));
+            assert_eq!(words(&conn, id), "", "job {id}");
+        }
+        let held: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE status = 'paused' AND not_before IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 0);
+    }
+
+    /// D222: a person's own Retry, and a link they queue, are tried at once
+    /// while the queue rests, and the others go on resting.
+    #[test]
+    fn a_persons_own_try_does_not_wait_for_the_rest() {
+        let here = std::env::temp_dir();
+        let conn = storm(5, &here);
+        hold_offline(&conn, 1001, 1).unwrap();
+        assert!(claimed_now(&conn, &here).is_empty());
+        assert_eq!(retry_in(&conn, 4).unwrap(), 1);
+        assert_eq!(claimed_now(&conn, &here), [4]);
+        conn.execute(
+            "INSERT INTO jobs (id, url, status, stage, created_at, updated_at, download_root)
+             VALUES (6, 'https://youtu.be/6', 'queued', 'probe', 6, 6, ?1)",
+            [here.to_string_lossy()],
+        )
+        .unwrap();
+        assert_eq!(claimed_now(&conn, &here), [6]);
+        assert_eq!(waiting_offline(&conn), 5);
+    }
+
+    /// D136, D222: a download whose folder is not there says that, and goes
+    /// on saying it, while the queue rests for want of a connection. It does
+    /// not test the connection either.
+    #[test]
+    fn a_rest_leaves_a_download_that_waits_for_its_folder_alone() {
+        let here = std::env::temp_dir();
+        let conn = storm(3, &here);
+        let net = Network::default();
+        let gone = here.join("hp-222-no-such-drive");
+        conn.execute(
+            "UPDATE jobs SET download_root = ?1 WHERE id = 1",
+            [gone.to_string_lossy()],
+        )
+        .unwrap();
+        hold_offline(&conn, 1001, 1).unwrap();
+        a_minute_later(&conn, &net);
+        assert_eq!(claimed_now(&conn, &here), [2]);
+        assert!(words(&conn, 1).starts_with("Waiting for the download folder"));
+        // Half a minute goes by before yt-dlp gives up.
+        conn.execute("UPDATE jobs SET not_before = not_before - 30", [])
+            .unwrap();
+        hold_offline(&conn, 2, 2).unwrap();
+        assert!(words(&conn, 1).starts_with("Waiting for the download folder"));
+        assert_eq!(words(&conn, 3), OFFLINE_WAIT);
+        a_minute_later(&conn, &net);
+        assert_eq!(claimed_now(&conn, &here), [3]);
+    }
+
+    /// What a row says is the matter with it.
+    fn words(conn: &Connection, id: i64) -> String {
+        conn.query_row(
+            "SELECT IFNULL(error, '') FROM jobs WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn said(tail: &str) -> pipeline::PipelineError {
+        pipeline::PipelineError::YtDlp {
+            code: 1,
+            tail: tail.into(),
+            cookies: pipeline::Jar::None,
+        }
+    }
+
+    /// What yt-dlp says of a name that does not resolve, whether the name is
+    /// gone or the connection is.
+    fn unresolved() -> pipeline::PipelineError {
+        said("ERROR: [generic] Unable to download webpage: Failed to resolve 'gone.example' ([Errno 11001] getaddrinfo failed) (caused by TransportError(...))")
+    }
+
+    /// The runner's turn: start the job that is due, and let `answers` say
+    /// whether its site is there. Returns the job that ran.
+    fn turn(
+        conn: &Connection,
+        runner: &RunnerHandle,
+        here: &Path,
+        answers: impl Fn(i64) -> bool,
+    ) -> Option<i64> {
+        let Claim::Job(j) = claim_next(conn, here, &idle()).unwrap() else {
+            return None;
+        };
+        if answers(j.id) {
+            runner.network.answered(Some(j.id), db::now());
+            lift(conn).unwrap();
+            finish(conn, j.id).unwrap();
+        } else {
+            came_to_nothing(conn, runner, j.id, &unresolved()).unwrap();
+        }
+        Some(j.id)
+    }
+
+    /// D222: a link whose site is gone, among links that are not, is failed,
+    /// in yt-dlp's words, once others have been answered and it has not,
+    /// three times in a row; and the others do not wait for it.
+    #[test]
+    fn a_link_whose_site_is_gone_is_failed_when_the_others_get_through() {
+        let here = std::env::temp_dir();
+        let conn = queue_of(7, &here);
+        let runner = RunnerHandle::default();
+        let up = |id: i64| id != 1;
+        // The oldest is the dead one. Nothing has answered yet, so it may
+        // well be the connection: the queue rests.
+        assert_eq!(turn(&conn, &runner, &here, up), Some(1));
+        assert_eq!(words(&conn, 1), OFFLINE_WAIT);
+        assert_eq!(turn(&conn, &runner, &here, up), None);
+        a_minute_later(&conn, &runner.network);
+        // The test is another link, and it is answered.
+        assert_eq!(turn(&conn, &runner, &here, up), Some(2));
+        // Tried again beside it: it waits by itself, and the next answer
+        // does not hurry it.
+        assert_eq!(turn(&conn, &runner, &here, up), Some(1));
+        assert_eq!(words(&conn, 1), SITE_SILENT);
+        assert_eq!(turn(&conn, &runner, &here, up), Some(3));
+        assert_eq!(turn(&conn, &runner, &here, up), Some(4));
+        // Its minute goes by, and another starts just before it is over;
+        // twice.
+        for other in [5, 6] {
+            assert_eq!(status(&conn, 1).as_deref(), Some("queued"));
+            pass(&conn, &runner.network, 55);
+            assert_eq!(turn(&conn, &runner, &here, up), Some(other));
+            pass(&conn, &runner.network, 6);
+            assert_eq!(turn(&conn, &runner, &here, up), Some(1));
+        }
+        assert_eq!(status(&conn, 1).as_deref(), Some("failed"));
+        assert!(
+            words(&conn, 1).contains("Failed to resolve 'gone.example'"),
+            "not in yt-dlp's words: {}",
+            words(&conn, 1)
+        );
+        assert!(!words(&conn, 1).contains("no connection to the internet"));
+        assert_eq!(turn(&conn, &runner, &here, up), Some(7));
+
+        // A person's Retry starts it over.
+        assert_eq!(retry_in(&conn, 1).unwrap(), 1);
+        assert_eq!(turn(&conn, &runner, &here, up), Some(1));
+        assert_eq!(status(&conn, 1).as_deref(), Some("queued"));
+    }
+
+    /// D222: one that gets no answer while another's bytes come in waits by
+    /// itself, and holds nobody up. With no bytes coming in it may be the
+    /// connection, and the queue rests; and so it does when a second one gets
+    /// none right after it, bytes or no bytes.
+    #[test]
+    fn a_download_waits_by_itself_only_while_anothers_bytes_come_in() {
+        let here = std::env::temp_dir();
+        let beside = |stage: &str, bytes: i64, ago: i64| {
+            let conn = storm(3, &here);
+            conn.execute("DELETE FROM jobs WHERE id = 1002", [])
+                .unwrap();
+            conn.execute(
+                "UPDATE jobs SET stage = ?1, bytes_done = ?2, updated_at = ?3 WHERE id = 1001",
+                params![stage, bytes, db::now() - ago],
+            )
+            .unwrap();
+            let runner = RunnerHandle::default();
+            assert_eq!(turn(&conn, &runner, &here, |_| false), Some(1));
+            (conn, runner)
+        };
+        for (stage, bytes, ago) in [
+            ("probe", 0, 0),
+            ("download", 0, 0),
+            ("extract", 0, 0),
+            ("download", 4096, 30),
+        ] {
+            let (conn, _) = beside(stage, bytes, ago);
+            assert_eq!(words(&conn, 1), OFFLINE_WAIT, "{stage} {bytes} {ago}");
+            assert!(claimed_now(&conn, &here).is_empty());
+        }
+
+        let (conn, runner) = beside("download", 4096, 0);
+        assert_eq!(words(&conn, 1), SITE_SILENT);
+        assert_eq!(waiting_offline(&conn), 0);
+        // The next one does not either, and that is two.
+        pass(&conn, &runner.network, 30);
+        assert_eq!(turn(&conn, &runner, &here, |_| false), Some(2));
+        assert_eq!(words(&conn, 2), OFFLINE_FEW);
+        assert_eq!(words(&conn, 3), OFFLINE_WAIT);
+        assert!(claimed_now(&conn, &here).is_empty());
+        // The answer that ends the rest is not the first one's.
+        lift(&conn).unwrap();
+        assert_eq!(claimed_now(&conn, &here), [2, 3]);
+        assert_eq!(words(&conn, 1), SITE_SILENT);
+
+        // By itself all along, beside a film: tried less and less often.
+        let (conn, runner) = beside("download", 4096, 0);
+        conn.execute("DELETE FROM jobs WHERE id IN (2, 3)", [])
+            .unwrap();
+        let mut waits = vec![minutes_held(&conn, 1)];
+        for _ in 0..5 {
+            pass(&conn, &runner.network, LONGEST_WAIT * 60 + 1);
+            conn.execute(
+                "UPDATE jobs SET updated_at = ?1 WHERE id = 1001",
+                [db::now()],
+            )
+            .unwrap();
+            assert_eq!(turn(&conn, &runner, &here, |_| false), Some(1));
+            waits.push(minutes_held(&conn, 1));
+        }
+        assert_eq!(waits, [1, 2, 3, 4, 5, 5]);
+        assert_eq!(words(&conn, 1), SITE_SILENT);
+    }
+
+    /// The run's probe is answered and its download gets nothing at all: the
+    /// connection went between the two, or the files are on another host.
+    fn answered_and_no_bytes(conn: &Connection, runner: &RunnerHandle, id: i64) {
+        runner.network.answered(Some(id), db::now());
+        lift(conn).unwrap();
+        came_to_nothing(conn, runner, id, &unresolved()).unwrap();
+    }
+
+    /// D222: the answer a download's own probe had is not another download
+    /// getting through. Taken for one, it failed a good download for good
+    /// when the connection came and went, one alone in the queue included,
+    /// and a whole queue whose pages answered when its files did not.
+    #[test]
+    fn a_downloads_own_answer_is_not_held_against_it() {
+        let here = std::env::temp_dir();
+        let conn = queue_of(1, &here);
+        let runner = RunnerHandle::default();
+        for n in 0..10 {
+            assert_eq!(claimed_now(&conn, &here), [1], "try {n}");
+            answered_and_no_bytes(&conn, &runner, 1);
+            assert_eq!(status(&conn, 1).as_deref(), Some("queued"), "try {n}");
+            assert_eq!(
+                (words(&conn, 1).as_str(), minutes_held(&conn, 1)),
+                (OFFLINE_WAIT, 1)
+            );
+            // Pressed again at once, twice, and the connection is still gone.
+            for _ in 0..2 {
+                retry_in(&conn, 1).unwrap();
+                turn(&conn, &runner, &here, |_| false).expect("a Retry");
+                assert_eq!(status(&conn, 1).as_deref(), Some("queued"), "try {n}");
+            }
+            pass(&conn, &runner.network, LONGEST_WAIT * 60 + 1);
+        }
+
+        let conn = queue_of(40, &here);
+        let runner = RunnerHandle::default();
+        for _ in 0..200 {
+            let mut started = 0;
+            while let Claim::Job(j) = claim_next(&conn, &here, &idle()).unwrap() {
+                answered_and_no_bytes(&conn, &runner, j.id);
+                started += 1;
+            }
+            assert_eq!(started, 1, "the queue did not rest");
+            a_minute_later(&conn, &runner.network);
+        }
+        assert_eq!(waiting_offline(&conn), 40, "a download was failed");
+    }
+
+    /// D222: three times in a row is since the download's own site last
+    /// answered.
+    #[test]
+    fn its_own_answer_starts_the_count_again() {
+        let net = Network::default();
+        let mut now = 0;
+        let mut miss = |own: bool| {
+            now += 100;
+            net.answered(Some(1), now);
+            if own {
+                net.answered(Some(7), now);
+            }
+            net.no_answer(7, now + 1)
+        };
+        for own in [false, false, true, false, true, false] {
+            assert_eq!(miss(own), NoAnswer::Alone(1));
+        }
+        assert_eq!(miss(false), NoAnswer::Gone);
+    }
+
+    /// D222: a few dead links left at the end of a run cannot tell that they
+    /// are, and wait like the connection had gone; each longer than the last
+    /// time, so that they do not start yt-dlp once a minute for ever.
+    #[test]
+    fn a_few_that_never_get_an_answer_are_tried_less_and_less_often() {
+        let here = std::env::temp_dir();
+        for (left, most) in [(1, 15), (2, 28), (4, 54), (5, 60)] {
+            let conn = queue_of(left, &here);
+            let runner = RunnerHandle::default();
+            let mut tries = 0;
+            for _ in 0..60 {
+                while turn(&conn, &runner, &here, |_| false).is_some() {
+                    tries += 1;
+                }
+                a_minute_later(&conn, &runner.network);
+            }
+            assert!(
+                (most * 4 / 5..=most).contains(&tries),
+                "{left} left: tried {tries} times in an hour"
+            );
+            let says = if left < LONGEST_WAIT {
+                OFFLINE_FEW
+            } else {
+                OFFLINE_WAIT
+            };
+            for id in 1..=left {
+                assert_eq!(status(&conn, id).as_deref(), Some("queued"));
+                assert_eq!(words(&conn, id), says, "{left} left, job {id}");
+            }
+        }
+    }
+
+    /// The queue as the runner works it, second by second: two at once, and
+    /// a connection that is there when `up` says so. A probe takes three
+    /// seconds, the first byte four more and the rest `secs` or so, no two
+    /// the same or the two slots would run in step. They carry on from where
+    /// they stopped; bytes that stop coming are waited for `patience`
+    /// seconds, as yt-dlp tries again by itself. Returns how long it took
+    /// until nothing was left, or `until`.
+    fn by_the_clock(
+        conn: &Connection,
+        here: &Path,
+        dead: &[i64],
+        (secs, patience, until): (i64, i64, i64),
+        up: impl Fn(i64) -> bool,
+    ) -> i64 {
+        struct Run {
+            id: i64,
+            age: i64,
+            left: i64,
+            stalled: i64,
+        }
+        let runner = RunnerHandle::default();
+        let mut runs: Vec<Run> = Vec::new();
+        let mut left: HashMap<i64, i64> = HashMap::new();
+        for t in 0..until {
+            let busy: HashSet<i64> = runs.iter().map(|r| r.id).collect();
+            while runs.len() < 2 {
+                match claim_next(conn, here, &busy).unwrap() {
+                    Claim::Job(j) => {
+                        conn.execute(
+                            "UPDATE jobs SET stage = 'probe', bytes_done = 0 WHERE id = ?1",
+                            [j.id],
+                        )
+                        .unwrap();
+                        runs.push(Run {
+                            id: j.id,
+                            age: 0,
+                            left: left
+                                .get(&j.id)
+                                .copied()
+                                .unwrap_or(secs / 2 + j.id * 7919 % (secs + 1)),
+                            stalled: 0,
+                        });
+                    }
+                    Claim::Empty if runs.is_empty() => return t,
+                    _ => break,
+                }
+            }
+            pass(conn, &runner.network, 1);
+            runs.retain_mut(|r| {
+                r.age += 1;
+                let there = up(t) && !dead.contains(&r.id);
+                match r.age {
+                    3 | 7 if !there => {
+                        came_to_nothing(conn, &runner, r.id, &unresolved()).unwrap();
+                        return false;
+                    }
+                    3 => {
+                        runner.network.answered(Some(r.id), db::now());
+                        lift(conn).unwrap();
+                    }
+                    ..7 => {}
+                    _ if there => {
+                        r.stalled = 0;
+                        r.left -= 1;
+                        conn.execute(
+                            "UPDATE jobs SET stage = 'download', bytes_done = 4096, updated_at = ?2
+                             WHERE id = ?1",
+                            params![r.id, db::now()],
+                        )
+                        .unwrap();
+                        if r.left <= 0 {
+                            finish(conn, r.id).unwrap();
+                            return false;
+                        }
+                    }
+                    _ => {
+                        r.stalled += 1;
+                        if r.stalled > patience {
+                            left.insert(r.id, r.left);
+                            came_to_nothing(conn, &runner, r.id, &unresolved()).unwrap();
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+        }
+        until
+    }
+
+    /// D222: dead links among forty, side by side and at the head of the
+    /// queue where they are tried first, or one in the middle of a run of
+    /// films, where another download's answer is minutes away. Each is
+    /// failed, none of the others is, and the rest take hardly longer for
+    /// them.
+    #[test]
+    fn a_queue_with_dead_links_gets_through_the_rest() {
+        let here = std::env::temp_dir();
+        let run = |secs: i64, dead: &[i64]| {
+            let conn = queue_of(40, &here);
+            let took = by_the_clock(&conn, &here, dead, (secs, 20, 12_000), |_| true);
+            for id in 1..=40 {
+                let ends = if dead.contains(&id) { "failed" } else { "done" };
+                assert_eq!(status(&conn, id).as_deref(), Some(ends), "job {id}");
+            }
+            took
+        };
+        for (secs, dead) in [(90, &[1, 2, 3, 20][..]), (300, &[20])] {
+            let (without, with) = (run(secs, &[]), run(secs, dead));
+            assert!(with < without + 300, "{with} seconds, {without} without");
+        }
+    }
+
+    /// D141, D222: a connection that is there for twenty seconds in every
+    /// sixty-seven fails nothing, whether what is running loses it at once or
+    /// waits a while. When a download's own answer counted against it, two
+    /// hours of this failed the whole queue.
+    #[test]
+    fn a_connection_that_comes_and_goes_fails_no_good_link() {
+        let here = std::env::temp_dir();
+        for (jobs, patience) in [(1, 0), (1, 20), (20, 0), (20, 20)] {
+            let conn = queue_of(jobs, &here);
+            by_the_clock(&conn, &here, &[], (120, patience, 7_200), |t| t % 67 < 20);
+            let failed: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE status = 'failed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(failed, 0, "{jobs} downloads, patience {patience}");
+        }
+    }
+
+    /// D222: the connection going, seen by a download that had bytes coming
+    /// in, is not held against one that was starting up beside it.
+    #[test]
+    fn a_connection_seen_to_drop_counts_against_nobody() {
+        let net = Network::default();
+        for n in 0..10 {
+            net.answered(Some(1), n * 1000);
+            assert_eq!(net.no_answer(7, n * 1000 + 5), NoAnswer::Alone(1));
+            net.dropped();
+            // And one that starts after the drop has no answer to go by.
+            assert_eq!(net.no_answer(8, n * 1000 + 6), NoAnswer::Offline(2));
+        }
+        // The drop is enough by itself, with nothing failing after it.
+        for n in 10..20 {
+            net.answered(Some(1), n * 1000);
+            assert_eq!(net.no_answer(7, n * 1000 + 5), NoAnswer::Alone(1));
+            net.dropped();
+        }
+    }
+
+    /// D222: what counts against a download is another one's answer within
+    /// twenty seconds of its failure, before it or after; three times.
+    #[test]
+    fn an_answer_counts_only_beside_a_failure() {
+        let net = Network::default();
+        net.answered(Some(1), 0);
+        assert_eq!(net.no_answer(7, 21), NoAnswer::Alone(1));
+        net.answered(Some(1), 42);
+        // Neither of those did. These do, each once.
+        assert_eq!(net.no_answer(7, 62), NoAnswer::Alone(1));
+        net.answered(Some(2), 63);
+        assert_eq!(net.no_answer(7, 100), NoAnswer::Alone(1));
+        net.answered(Some(1), 120);
+        net.answered(Some(2), 121);
+        assert_eq!(net.no_answer(7, 200), NoAnswer::Alone(1));
+        net.answered(None, 201);
+        assert_eq!(net.no_answer(7, 1000), NoAnswer::Gone);
+        // And it starts over.
+        assert_eq!(net.no_answer(7, 1001), NoAnswer::Alone(2));
+    }
+
+    /// D141, D222: an outage fails nothing, however long it is, whether the
+    /// last answer came long before it or in the minute it began, and
+    /// everything is still there to go on when it ends.
+    #[test]
+    fn an_outage_fails_nothing_however_long() {
+        let here = std::env::temp_dir();
+        let conn = queue_of(6, &here);
+        let runner = RunnerHandle::default();
+        for storms in 0..3 {
+            // An answer, and the connection goes in the same minute.
+            runner.network.answered(None, db::now());
+            turn(&conn, &runner, &here, |_| false).expect("a download was running");
+            // Ten hours of it.
+            for _ in 0..600 {
+                a_minute_later(&conn, &runner.network);
+                turn(&conn, &runner, &here, |_| false).expect("nothing tested the connection");
+            }
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE status = 'queued'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 6, "storm {storms} failed a download");
+            lift(&conn).unwrap();
+        }
+    }
+
+    /// D222: a download that has had bytes has a site that is there. The
+    /// connection may drop under it as often as it likes, each time in the
+    /// very minute something else got through, and one that was starting up
+    /// beside it lost the same connection.
+    #[test]
+    fn a_connection_that_comes_and_goes_does_not_fail_what_was_downloading() {
+        let here = std::env::temp_dir();
+        let conn = queue_of(2, &here);
+        let runner = RunnerHandle::default();
+        for _ in 0..10 {
+            assert_eq!(claimed_now(&conn, &here), [1, 2]);
+            runner.network.answered(None, db::now());
+            conn.execute(
+                "UPDATE jobs SET stage = 'download', bytes_done = 4096 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+            for id in [2, 1] {
+                came_to_nothing(&conn, &runner, id, &unresolved()).unwrap();
+                assert_eq!(status(&conn, id).as_deref(), Some("queued"), "job {id}");
+            }
+            assert_eq!(words(&conn, 1), OFFLINE_WAIT);
+            conn.execute("UPDATE jobs SET not_before = NULL", [])
+                .unwrap();
+        }
+    }
+
+    /// D222: a download alone in the queue has no other to say whether it is
+    /// the connection or the link. It is tried less and less often, five
+    /// minutes apart at most, never failed for it, and says it may be
+    /// either; and the first answer anything else has sends it on at once.
+    #[test]
+    fn a_download_alone_is_tried_less_often_and_never_failed_for_it() {
+        let here = std::env::temp_dir();
+        let conn = queue_of(1, &here);
+        let runner = RunnerHandle::default();
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            turn(&conn, &runner, &here, |_| false).expect("it was not tried again");
+            waits.push(minutes_held(&conn, 1));
+            conn.execute("UPDATE jobs SET not_before = 1", []).unwrap();
+        }
+        assert_eq!(waits, [1, 2, 3, 4, 5, 5, 5]);
+        assert_eq!(words(&conn, 1), OFFLINE_FEW);
+        assert_eq!(status(&conn, 1).as_deref(), Some("queued"));
+        assert_eq!(lift(&conn).unwrap(), 1);
+        assert_eq!(claimed_now(&conn, &here), [1]);
+    }
+
+    /// D222: what is known against a download is not held against a new one
+    /// that was given its id, which SQLite does when the last row goes.
+    #[test]
+    fn a_new_download_does_not_inherit_a_cancelled_ones_record() {
+        let here = std::env::temp_dir();
+        let conn = queue_of(1, &here);
+        let runner = RunnerHandle::default();
+        for _ in 1..GONE_AFTER {
+            runner.network.answered(None, db::now());
+            turn(&conn, &runner, &here, |_| false).unwrap();
+            a_minute_later(&conn, &runner.network);
+        }
+        cancel_row(&conn, 1).unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, url, status, stage, created_at, updated_at, download_root)
+             VALUES (1, 'https://youtu.be/new', 'queued', 'probe', 1, 1, ?1)",
+            [here.to_string_lossy()],
+        )
+        .unwrap();
+        runner.network.answered(None, db::now());
+        turn(&conn, &runner, &here, |_| false).unwrap();
+        assert_eq!(status(&conn, 1).as_deref(), Some("queued"));
+    }
+
+    fn new_job<'a>(url: &'a str, want_video: bool, root: &str) -> NewJob<'a> {
+        NewJob {
+            url,
+            want_video,
+            playlist_id: None,
+            root: Some(root.to_string()),
+            batch_id: None,
+            estimate_bytes: None,
+        }
+    }
+
+    /// D222: a link queued a second time is the row it has, whatever that
+    /// row is doing short of finished, and one that had stopped is set
+    /// going. Another kind, another folder, a list or a prep run is another
+    /// download.
+    #[test]
+    fn a_link_queued_again_is_the_row_it_already_has() {
+        let conn = fixture();
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        conn.execute("INSERT INTO batches (id, created_at) VALUES (1, 0)", [])
+            .unwrap();
+        let link = "https://youtu.be/abc";
+        let first = queue(&conn, &new_job(link, false, "D:/Music")).unwrap();
+        assert!(!first.already);
+        let again = Queued {
+            id: first.id,
+            already: true,
+        };
+        for (was, then) in [
+            ("queued", "queued"),
+            ("running", "running"),
+            ("paused", "queued"),
+            ("failed", "queued"),
+        ] {
+            conn.execute("UPDATE jobs SET status = ?1, error = 'Oh no'", [was])
+                .unwrap();
+            assert_eq!(
+                queue(&conn, &new_job(link, false, "D:/Music")).unwrap(),
+                again,
+                "{was}"
+            );
+            assert_eq!(status(&conn, first.id).as_deref(), Some(then), "{was}");
+        }
+        // Waiting for a connection: tried at once.
+        conn.execute("UPDATE jobs SET not_before = 99999999999", [])
+            .unwrap();
+        assert_eq!(
+            queue(&conn, &new_job(link, false, "D:/Music")).unwrap(),
+            again
+        );
+        let held: Option<i64> = conn
+            .query_row("SELECT not_before FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held, None);
+
+        let mut others = vec![
+            new_job(link, true, "D:/Music"),
+            new_job(link, false, "E:/Music"),
+            new_job("https://youtu.be/def", false, "D:/Music"),
+        ];
+        others.push(NewJob {
+            playlist_id: Some(7),
+            ..new_job(link, false, "D:/Music")
+        });
+        others.push(NewJob {
+            batch_id: Some(1),
+            ..new_job(link, false, "D:/Music")
+        });
+        for (n, other) in others.iter().enumerate() {
+            assert!(!queue(&conn, other).unwrap().already, "number {n}");
+        }
+        // Finished: a new download, as it always was.
+        conn.execute("UPDATE jobs SET status = 'done'", []).unwrap();
+        assert!(
+            !queue(&conn, &new_job(link, false, "D:/Music"))
+                .unwrap()
+                .already
+        );
+    }
+
+    /// D222: a list is queued whole or not at all, its playlist with it, and
+    /// every job of it knows the playlist (#137).
+    #[test]
+    fn a_list_is_queued_whole_or_not_at_all() {
+        let mut conn = fixture();
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        let urls = [
+            "https://youtu.be/a",
+            " https://youtu.be/b ",
+            "https://youtu.be/a",
+        ]
+        .map(str::to_string);
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER full BEFORE INSERT ON jobs WHEN new.url LIKE '%/b'
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+        assert!(queue_list(&mut conn, "Songs", &urls, true, Some("D:/Music")).is_err());
+        assert_eq!((count(&conn, "playlists"), count(&conn, "jobs")), (1, 0));
+
+        conn.execute_batch("DROP TRIGGER full;").unwrap();
+        let (list, ids) = queue_list(&mut conn, "Songs", &urls, true, Some("D:/Music")).unwrap();
+        assert_eq!(ids.len(), 3, "an entry a list has twice is queued twice");
+        let whole: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE playlist_id = ?1 AND want_video = 1
+                 AND status = 'queued' AND download_root = 'D:/Music'",
+                [list],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(whole, 3);
+    }
+
+    /// Three downloads of one video that nobody knew were one until they had
+    /// asked: its audio for two lists, and its video.
+    fn one_video_three_times(here: &Path) -> Connection {
+        let conn = fixture();
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        conn.execute(
+            "INSERT INTO playlists (id, name, created_at, position) VALUES (8, 'other', 0, 1)",
+            [],
+        )
+        .unwrap();
+        for (id, want_video, list) in [(1, 0, Some(7)), (2, 0, Some(8)), (3, 1, None)] {
+            conn.execute(
+                "INSERT INTO jobs (id, url, status, stage, want_video, playlist_id,
+                                   created_at, updated_at, download_root)
+                 VALUES (?1, 'https://youtu.be/abc?n=' || ?1, 'queued', 'probe', ?2, ?3, ?1, ?1, ?4)",
+                params![id, want_video, list, here.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// D222: one run a video and folder at a time. Of two that find out
+    /// while both run that they are one video, the later goes back in the
+    /// queue and says what it waits for; and none of the others is started
+    /// beside the one that went on, its video for its audio included. Then
+    /// they go, one after another.
+    #[test]
+    fn two_downloads_of_one_video_take_turns() {
+        let here = std::env::temp_dir();
+        let conn = one_video_three_times(&here);
+        assert_eq!(claimed_now(&conn, &here), [1, 2, 3], "nobody knows yet");
+        assert!(set_identity(&conn, 2, "Some Talk", "abc").unwrap());
+        for later in [1, 3] {
+            assert!(!set_identity(&conn, later, "Some Talk", "abc").unwrap());
+            assert_eq!(status(&conn, later).as_deref(), Some("queued"));
+            assert_eq!(words(&conn, later), SAME_VIDEO);
+        }
+        // Asked again, the one that went on still may.
+        assert!(set_identity(&conn, 2, "Some Talk", "abc").unwrap());
+        assert!(matches!(
+            claim_next(&conn, &here, &idle()).unwrap(),
+            Claim::Waiting
+        ));
+        finish(&conn, 2).unwrap();
+        assert_eq!(claimed_now(&conn, &here), [1], "one at a time");
+        assert_eq!(words(&conn, 1), "");
+        finish(&conn, 1).unwrap();
+        assert_eq!(claimed_now(&conn, &here), [3]);
+    }
+
+    /// D222: another folder is another file, and does not wait. A download
+    /// whose twin was paused or lost its connection does not either: there
+    /// is no run to wait for, and it picks up the bytes.
+    #[test]
+    fn only_a_run_into_the_same_folder_is_waited_for() {
+        let here = std::env::temp_dir();
+        let conn = one_video_three_times(&here);
+        conn.execute("UPDATE jobs SET video_id = 'abc'", [])
+            .unwrap();
+        let there = here.join("hp-222-other");
+        std::fs::create_dir_all(&there).unwrap();
+        conn.execute(
+            "UPDATE jobs SET download_root = ?1 WHERE id = 3",
+            [there.to_string_lossy()],
+        )
+        .unwrap();
+        assert_eq!(claimed_now(&conn, &here), [1, 3]);
+        assert!(set_identity(&conn, 3, "Some Talk", "abc").unwrap());
+        assert_eq!(words(&conn, 2), SAME_VIDEO);
+        pause_row(&conn, 1).unwrap();
+        assert_eq!(claimed_now(&conn, &here), [2]);
+        // The one that was waiting rests with the queue.
+        resume_in(&conn, 1).unwrap();
+        assert!(claimed_now(&conn, &here).is_empty());
+        assert_eq!(words(&conn, 1), SAME_VIDEO);
+        hold_offline(&conn, 2, 1).unwrap();
+        assert_eq!(words(&conn, 1), OFFLINE_WAIT);
+        assert!(claimed_now(&conn, &here).is_empty());
+        let _ = std::fs::remove_dir_all(&there);
+    }
+
+    /// D222: a video queued for two lists is one file and one track, in both
+    /// of them.
+    #[test]
+    fn a_video_in_two_lists_lands_in_both() {
+        let here = std::env::temp_dir();
+        let conn = one_video_three_times(&here);
+        let track = pipeline::Track {
+            id: "abc".into(),
+            title: "Some Talk".into(),
+            uploader: None,
+            duration_s: Some(60.0),
+            path: here
+                .join("youtube")
+                .join("Some Talk [abc].mp3")
+                .to_string_lossy()
+                .into_owned(),
+            filesize: 7_000,
+            kind: "audio".into(),
+            root: here.to_string_lossy().into_owned(),
+        };
+        let claim = || match claim_next(&conn, &here, &idle()).unwrap() {
+            Claim::Job(j) => *j,
+            _ => panic!("nothing was claimed"),
+        };
+        let (first, second) = (claim(), claim());
+        assert!(set_identity(&conn, first.id, "Some Talk", "abc").unwrap());
+        assert!(!set_identity(&conn, second.id, "Some Talk", "abc").unwrap());
+        conn.execute("DELETE FROM jobs WHERE id = 3", []).unwrap();
+        let media = land(&conn, &first, None, &track).expect("the first lands");
+        let second = claim();
+        assert!(set_identity(&conn, second.id, "Some Talk", "abc").unwrap());
+        assert_eq!(land(&conn, &second, None, &track), Some(media));
+        let filed: Vec<(i64, i64)> = conn
+            .prepare("SELECT playlist_id, media_id FROM playlist_items ORDER BY playlist_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert_eq!(filed, [(7, media), (8, media)]);
     }
 
     /// D204: a job knows the file its own download wrote from the moment it
@@ -1694,9 +3188,9 @@ mod tests {
         ));
         assert_eq!(own_output(&conn, 2), None);
 
-        // One whose video was whole before it was switched keeps knowing
-        // it: the audio path extracts from that file, and never removes a
-        // video (D80).
+        // One whose video was whole before it was switched forgets it: the
+        // audio path extracts from that file, and would clear away as its
+        // own a source that it had fetched for the sound (D80, D222).
         job(&conn, 3, "failed", true, Some("ghi"));
         let video = Path::new("D:/Music/youtube/Clip [ghi].mp4");
         set_output(&conn, 3, video).unwrap();
@@ -1704,7 +3198,7 @@ mod tests {
             switch_idle(&conn, 3).unwrap(),
             Some(("switched", _))
         ));
-        assert_eq!(own_output(&conn, 3).as_deref(), Some(video));
+        assert_eq!(own_output(&conn, 3), None);
 
         // The runner's claim leaves the note where it is.
         assert!(
@@ -1955,10 +3449,15 @@ mod tests {
     #[test]
     fn a_run_writes_its_end_only_over_the_row_it_holds() {
         type End = fn(&Connection, i64);
-        let ends: [(&str, End); 3] = [
+        let ends: [(&str, End); 4] = [
             ("done", |c, id| finish(c, id).unwrap()),
-            ("failed", |c, id| fail(c, id, "yt-dlp failed (1)").unwrap()),
-            ("queued", |c, id| hold_offline(c, id).unwrap()),
+            ("failed", |c, id| {
+                fail(c, id, "yt-dlp failed (1)").unwrap();
+            }),
+            ("queued", |c, id| hold_offline(c, id, 3).unwrap()),
+            ("queued", |c, id| {
+                hold(c, id, SITE_SILENT, 1).unwrap();
+            }),
         ];
         for (written, end) in ends {
             let conn = fixture();
@@ -2322,11 +3821,11 @@ mod tests {
             tail: String::new(),
             cookies: pipeline::Jar::None,
         };
-        let holds = Holds::default();
-        holds.leave(0);
-        came_to_nothing(&conn, &holds, 2, &killed).unwrap();
+        let closing = RunnerHandle::default();
+        closing.in_flight.leave(0);
+        came_to_nothing(&conn, &closing, 2, &killed).unwrap();
         assert_eq!(status(&conn, 2).as_deref(), Some("running"));
-        came_to_nothing(&conn, &Holds::default(), 2, &killed).unwrap();
+        came_to_nothing(&conn, &RunnerHandle::default(), 2, &killed).unwrap();
         assert_eq!(status(&conn, 2).as_deref(), Some("failed"));
     }
 
@@ -3014,7 +4513,7 @@ mod tests {
         assert_eq!((state.as_str(), error), ("queued", None));
 
         // Waiting its minute for a connection: a Retry cuts the wait short.
-        hold_offline(&conn, 2).unwrap();
+        hold_offline(&conn, 2, 1).unwrap();
         assert_eq!(retry_in(&conn, 2).unwrap(), 1);
         let (state, error, not_before): (String, Option<String>, Option<i64>) = conn
             .query_row(
@@ -3141,7 +4640,7 @@ mod tests {
         let presence = Presence::default();
         let claim = |round: &[(&str, bool)]| {
             let round = round.iter().map(|(p, t)| (p.to_string(), *t)).collect();
-            let present = |dir: &Path| said(&round, &presence, dir);
+            let present = |dir: &Path| super::said(&round, &presence, dir);
             super::claim_next(&conn, Path::new("/app/library"), &idle(), &present).unwrap()
         };
         let words = || -> Option<String> {

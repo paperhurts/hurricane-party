@@ -37,11 +37,16 @@ pub enum PipelineError {
     MissingOutput(String),
     #[error("{0}")]
     BadUrl(String),
+    /// The link is a channel, an album or a playlist, and a job is one video
+    /// (D222).
+    #[error("This link is a whole list{}, not one video, so nothing was downloaded. Paste the link of the one you want from it. A YouTube playlist can be picked from: paste its own link, the one with list= in it.", .0.as_deref().map(|t| format!(", \"{t}\"")).unwrap_or_default())]
+    WholeList(Option<String>),
     #[error("{0}")]
     Io(String),
     /// The job was paused or cancelled, and its run found that out between
     /// two of its children (D206). Not a failure, and never written to the
     /// row as one: a row that has been stopped takes no ending from its run.
+    /// Or its video is one another run is fetching (D222), and the row waits.
     #[error("the download was stopped")]
     Stopped,
 }
@@ -119,9 +124,17 @@ impl PipelineError {
 /// yt-dlp raises its `TransportError` for both, where a refusal from YouTube is
 /// an HTTP error or an extractor's message instead. The rest are the same
 /// failure on a network that is down in another way.
+///
+/// While it downloads yt-dlp says the same failures without that name, and a
+/// router that is up with no internet behind it is a wait that runs out:
+/// `Read timed out` of a connection that was there, `(connect timeout=` of
+/// one that is never made. Read off the real binary too, against a server on
+/// this machine that stops answering after the first look (D222).
 pub fn is_offline(tail: &str) -> bool {
     const SIGNS: &[&str] = &[
         "TransportError",
+        "Read timed out",
+        "(connect timeout=",
         "getaddrinfo failed",
         "Failed to resolve",
         "NameResolutionError",
@@ -1293,10 +1306,14 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
     );
 
     let mut args = ytdlp_base(app);
-    // `--` ends option parsing: everything after it is a positional argument.
+    // Two entries are enough to know a list by (D222), and a channel can have
+    // thousands. `--` ends option parsing: everything after it is a
+    // positional argument.
     args.extend([
         "-J".to_string(),
         "--flat-playlist".into(),
+        "--playlist-items".into(),
+        "1:2".into(),
         "--".into(),
         url.to_string(),
     ]);
@@ -1323,19 +1340,37 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
             cookies: jar_state(app, &tail.text()),
         });
     }
+    crate::jobs::reached(app, job_id);
 
     let v: serde_json::Value =
         serde_json::from_str(json.trim()).map_err(|e| PipelineError::Metadata(e.to_string()))?;
 
-    // A playlist URL yields entries[]; v0.1 takes the first and moves on.
-    // Selecting from the list is v0.2's job (architecture.md phase 1).
-    let node = v
-        .get("entries")
-        .and_then(|e| e.as_array())
-        .and_then(|a| a.first())
-        .unwrap_or(&v);
+    probed_from(one_video(&v)?)
+}
 
-    probed_from(node)
+/// The one video a probe's answer is about, or the refusal of a link that is
+/// a list of them (D222).
+///
+/// Told by the answer, never by how the link is spelled: a channel, an album
+/// or a set has no `list=` in it, `--no-playlist` does not reduce it, and
+/// yt-dlp downloaded all of it under one row, of which the first was recorded.
+/// A list of one is that one, when the answer names it: a file is found by
+/// its video's id (D49), and a feed's entry has none.
+fn one_video(v: &serde_json::Value) -> Result<&serde_json::Value> {
+    let Some(entries) = v.get("entries").and_then(|e| e.as_array()) else {
+        return Ok(v);
+    };
+    match entries.as_slice() {
+        // A channel with one tab is a list with one list in it.
+        [only]
+            if only.get("entries").is_none() && only.get("id").is_some_and(|i| i.is_string()) =>
+        {
+            Ok(only)
+        }
+        _ => Err(PipelineError::WholeList(
+            v.get("title").and_then(|t| t.as_str()).map(str::to_string),
+        )),
+    }
 }
 
 /// What a download is called and who it is by (#156, D134), from one video's
@@ -1569,6 +1604,7 @@ pub async fn probe_playlist(app: &AppHandle, url: &str) -> Result<PlaylistProbe>
             cookies: jar_state(app, &tail.text()),
         });
     }
+    crate::jobs::reached(app, None);
     let v: serde_json::Value =
         serde_json::from_str(json.trim()).map_err(|e| PipelineError::Metadata(e.to_string()))?;
     let have = |id: &str| with_db(app, |conn| crate::library::held(conn, id)).unwrap_or_default();
@@ -1718,7 +1754,11 @@ async fn download_media(
         "--convert-thumbnails".into(),
         "jpg".into(),
         "--continue".into(), // D26: resume, don't restart
-        "--newline".into(),  // without this every progress line concatenates
+        // A link answered as a list of one is that one (`one_video`), and
+        // stays it if the list has grown since.
+        "--playlist-items".into(),
+        "1".into(),
+        "--newline".into(), // without this every progress line concatenates
         "--progress-template".into(),
         "download:HPPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|\
          %(progress.speed)s|%(progress.eta)s|%(progress.status)s"
@@ -1740,6 +1780,7 @@ async fn download_media(
     // persisting each one is a SQLite write per tick for every concurrent job.
     // Throttle to ~4Hz; the final state is always written on completion below.
     let mut last_persist = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let no_single_before = want_video && single_file(root, &probed.id).is_none();
     // The file this download wrote, once it can be told which one that is
     // (D204). Looked for as the transfer ends, not only when yt-dlp exits:
     // the tags and the cover are still to come then, and a Pause or a kill
@@ -1812,7 +1853,29 @@ async fn download_media(
             PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id))
         })?,
     };
+    // A video that came as one file is this download's own when there was no
+    // such file before it (D222).
+    if wrote.is_none() && no_single_before && single_file(root, &probed.id).as_ref() == Some(&out) {
+        wrote = Some(out.clone());
+        if let Some(id) = job_id {
+            with_db(app, |conn| crate::jobs::set_output(conn, id, &out).ok());
+        }
+    }
     Ok((out, wrote))
+}
+
+/// A video a site sent as one file, in whatever container it has there: a
+/// `.webm`, mostly (D222). Nothing is merged then, so `--merge-output-format`
+/// does not apply. Only what the library takes for a video, and only when it
+/// is the one such file with the id, where the template puts it.
+///
+/// Never taken for a finished video before a download, when a `.webm` can be
+/// the audio path's intermediate (`find_video_by_id`). Once yt-dlp has ended
+/// well it has written this file, or said that it is there already.
+fn single_file(root: &Path, id: &str) -> Option<PathBuf> {
+    sole_by_id(root, id, |p| {
+        crate::localimport::kind_of(p) == Some("video")
+    })
 }
 
 /// The file a download just wrote, when it can be told which one that is
@@ -1832,6 +1895,12 @@ fn sole_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
     } else {
         |_| true
     };
+    sole_by_id(root, id, keep)
+}
+
+/// The one file of a kind under `root` that carries `[id]`, one folder below
+/// it, or none when there are two.
+fn sole_by_id(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<PathBuf> {
     let mut all = all_by_id_where(root, id, keep);
     if all.len() != 1 {
         return None;
@@ -1881,10 +1950,11 @@ fn all_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Vec<PathBu
 /// video path must find its MP4 even when an earlier audio import left an
 /// MP3 with the same id beside it (#22): the general lookup prefers the MP3,
 /// and reporting that path made the video's row collide with the audio's,
-/// leaving the MP4 on disk with no row in the library.
+/// leaving the MP4 on disk with no row in the library. A video that is in
+/// none of the containers a merge makes is the one file it came as.
 fn downloaded_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
     if want_video {
-        find_video_by_id(root, id)
+        find_video_by_id(root, id).or_else(|| single_file(root, id))
     } else {
         find_by_id(root, id)
     }
@@ -1921,7 +1991,8 @@ fn find_by_id(root: &Path, id: &str) -> Option<PathBuf> {
 /// the audio path's intermediate is a webm, and a dead job leaves one behind
 /// (D26), so a webm here would be taken for a finished video and served as
 /// one, silent picture and all. The video path merges to mp4 (D3), so the
-/// cost is at most one re-download of a single-stream fallback.
+/// cost is one more ask of yt-dlp for a video that is a single `.webm`: it
+/// says the file is there already, and `single_file` takes it.
 fn find_video_by_id(root: &Path, id: &str) -> Option<PathBuf> {
     find_by_id_where(root, id, is_video_container)
 }
@@ -2019,22 +2090,29 @@ fn own_source(mine: Option<&Path>, found: &Path, root: &Path) -> Option<PathBuf>
 /// at all. Cleanup that only runs on one branch leaves a 64 MB `.webm` next to
 /// every interrupted job, and a stray cover next to every video.
 ///
-/// The source goes only when it is one of the audio path's intermediates,
-/// the same seven kinds as before. A video container is never removed: a
-/// finished video next to an MP3 is not scratch, it is the other kind's
-/// result, and the audio path derives its MP3 *from* it (D3) — so stripping
-/// `.mp4` here deleted the user's video the moment they asked for the audio
-/// as well (#22, D80). A FLAC stays too, as it always has. So nothing is
-/// removed now that was not removed before; a great deal less is.
+/// The source goes when it is one of the audio path's intermediates, and
+/// when it is a whole video the audio path was sent because the site has no
+/// audio by itself (`MUXED`, D222): it was in no list and on no meter, and an
+/// audio-only import took the room of a video. A finished video next to an
+/// MP3 is another matter: it is the other kind's result, and the audio path
+/// derives its MP3 *from* it (D3), so stripping every `.mp4` here deleted the
+/// user's video the moment they asked for the audio as well (#22, D80). That
+/// one is never `source`: this job did not fetch it, or fetched it as a video
+/// before it was made audio only, and then its row has forgotten it
+/// (`jobs::switch_idle`). A FLAC stays, as it always has.
 fn tidy_own(keep: &Path, source: Option<&Path>) {
     let Some(source) = source else {
         return;
     };
-    let scratch = source
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|e| INTERMEDIATES.contains(&e.as_str()));
+    let ext = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default()
+    };
+    let kind = ext(source);
+    let scratch = INTERMEDIATES.contains(&kind.as_str())
+        || (ext(keep) == "mp3" && MUXED.contains(&kind.as_str()));
     if scratch && source != keep {
         let _ = std::fs::remove_file(source);
     }
@@ -2049,6 +2127,12 @@ fn tidy_own(keep: &Path, source: Option<&Path>) {
 /// What the audio path's own download can be, and so may be cleared away
 /// once the MP3 is made from it.
 const INTERMEDIATES: [&str; 7] = ["webm", "m4a", "opus", "ogg", "oga", "aac", "wav"];
+
+/// What else it can be: the picture and the sound in one file, from a site
+/// that has no audio by itself, or a container only older sites still send.
+const MUXED: [&str; 10] = [
+    "mp4", "mkv", "mov", "m4v", "avi", "flv", "ts", "3gp", "mka", "wma",
+];
 
 /// What a download leaves beside its file under the same name: the cover
 /// yt-dlp writes for `--write-thumbnail --convert-thumbnails jpg`, before
@@ -2088,6 +2172,12 @@ fn is_media_ext(p: &Path) -> bool {
                 | "aac"
                 | "mov"
                 | "m4v"
+                | "avi"
+                | "flv"
+                | "ts"
+                | "3gp"
+                | "mka"
+                | "wma"
         )
     )
 }
@@ -2300,11 +2390,16 @@ pub async fn import_job(
     let probed = probe(app, url, job_id).await?;
 
     // Give the queue row a human name as soon as we have one, so a resumed job
-    // isn't an anonymous URL in the UI.
+    // isn't an anonymous URL in the UI. If another run is fetching the same
+    // video into the same folder, the row is back in the queue and this run
+    // is over (D222).
     if let Some(id) = job_id {
-        with_db(app, |conn| {
-            crate::jobs::set_identity(conn, id, &probed.title, &probed.id).ok()
+        let goes_on = with_db(app, |conn| {
+            crate::jobs::set_identity(conn, id, &probed.title, &probed.id)
         });
+        if matches!(goes_on, Some(Ok(false))) {
+            return Err(PipelineError::Stopped);
+        }
     }
 
     // The folder the job was queued for (#154), not whatever is chosen now: a
@@ -2402,6 +2497,12 @@ pub async fn import_job(
         }
     };
 
+    // A file the library has as a track is no scratch, though this job
+    // fetched it (D222): a video job for the same link can have found it
+    // finished while this one was paused, and landed it.
+    let source = source.filter(|s| {
+        with_db(app, |conn| crate::library::holds_file(conn, s, &probed.id)) == Some(false)
+    });
     // Runs on every path to a finished MP3, including the resume path that
     // found one already converted and skipped extraction entirely.
     tidy_own(&mp3, source.as_deref());
@@ -2930,8 +3031,8 @@ mod tests {
     /// D3 says the MP3 derives from the video; D80 says the video is then a
     /// finished import of its own kind. Cleanup after the extract must leave
     /// it, while still stripping the audio path's own intermediate. And a
-    /// video is left even when it is the very file the job fetched: a video
-    /// download made audio only part way (D138) has a video for its source.
+    /// video that is the audio path's own intermediate goes as one (D222):
+    /// what a site that has no audio by itself sends for an audio download.
     #[test]
     fn tidy_after_an_audio_import_keeps_a_finished_video() {
         let tmp = std::env::temp_dir().join("hp-tidy-keep-video-test");
@@ -2965,20 +3066,65 @@ mod tests {
         );
         assert!(!tmp.join("Clip [abc123].jpg").exists());
 
-        // The job's own download was the video itself.
+        // The job's own download was the video itself, for its sound.
         fill();
         tidy_own(&mp3, Some(&tmp.join("Clip [abc123].mp4")));
         assert!(mp3.exists());
         assert!(
-            tmp.join("Clip [abc123].mp4").exists(),
-            "a video is never scratch, whoever fetched it"
+            !tmp.join("Clip [abc123].mp4").exists(),
+            "an audio download left the whole video behind"
         );
-        assert!(
-            tmp.join("Clip [abc123].m4a").exists(),
-            "and the m4a was not what it fetched"
-        );
+        for f in ["Clip [abc123].mkv", "Clip [abc123].m4a"] {
+            assert!(tmp.join(f).exists(), "{f} was not what it fetched");
+        }
         assert!(!tmp.join("Clip [abc123].jpg").exists());
+
+        // It fetched nothing: the video was there, and all of it stays.
+        fill();
+        tidy_own(&mp3, None);
+        assert!(tmp.join("Clip [abc123].mp4").exists());
+        // And a video download keeps its video, whatever else it is told.
+        tidy_own(
+            &tmp.join("Clip [abc123].mkv"),
+            Some(&tmp.join("Clip [abc123].mp4")),
+        );
+        assert!(tmp.join("Clip [abc123].mp4").exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// D222: a video a site sends as one file is finished in the container
+    /// it came in, when the library takes that for a video. The bundled
+    /// binary (2026.08.19), with the download's own arguments and a server
+    /// on this machine, leaves a `.webm` as it is and ends well, and on the
+    /// next run says it has it and ends well again; the lookup used to miss
+    /// it both times, so the row failed however often it was retried.
+    #[test]
+    fn a_video_sent_as_one_file_is_finished_as_it_came() {
+        let root = std::env::temp_dir().join("hp-222-single-file");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("generic");
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        let webm = dir.join("Clip [abc123].webm");
+        std::fs::write(&webm, b"x").unwrap();
+        // The MP3 of an earlier audio import, and another video.
+        std::fs::write(dir.join("Clip [abc123].mp3"), b"x").unwrap();
+        std::fs::write(dir.join("Other [zzz999].webm"), b"x").unwrap();
+        assert_eq!(
+            find_video_by_id(&root, "abc123"),
+            None,
+            "before a download it may be an audio job's source"
+        );
+        assert_eq!(downloaded_output(&root, "abc123", true), Some(webm));
+        // Not one the library would not show.
+        let flv = dir.join("Tape [def456].flv");
+        std::fs::write(&flv, b"x").unwrap();
+        assert_eq!(downloaded_output(&root, "def456", true), None);
+        // For its sound alone, that one will do.
+        assert_eq!(downloaded_output(&root, "def456", false), Some(flv));
+        // Two of them cannot be told apart.
+        std::fs::write(dir.join("kept").join("Clip [abc123].webm"), b"x").unwrap();
+        assert_eq!(downloaded_output(&root, "abc123", true), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Found by hand test: the video downloaded, then the job reported the
@@ -3090,6 +3236,43 @@ mod tests {
         // No query at all is a plain URL, which is a job like any other.
         assert!(names_a_video("https://example.com/song.mp3"));
         assert!(!names_a_video("https://www.youtube.com/watch?v=&list=PL1"));
+    }
+
+    /// D222: a link is one job only when yt-dlp's answer is one video. The
+    /// shapes are the bundled binary's (2026.08.19), asked with the probe's
+    /// own arguments of a feed and of pages served on this machine: a page's
+    /// videos carry their ids, a feed's entries carry none. A channel's tabs
+    /// are as one was answered when the fault was found.
+    #[test]
+    fn a_link_that_is_a_list_is_not_one_job() {
+        let list = |entries: serde_json::Value| serde_json::json!({"_type": "playlist", "id": "two", "title": "A page", "entries": entries});
+        let video = |id: &str| serde_json::json!({"id": id, "url": "http://127.0.0.1/b.mp4", "title": "A page (2)"});
+        let item = serde_json::json!({"_type": "url_transparent", "url": "http://127.0.0.1/first.mp4", "title": "First"});
+
+        let alone = serde_json::json!({"_type": "video", "id": "one-1", "title": "A page (1)"});
+        assert_eq!(one_video(&alone).unwrap()["id"], "one-1");
+        let one = list(serde_json::json!([video("two-2")]));
+        assert_eq!(one_video(&one).unwrap()["id"], "two-2");
+
+        for list in [
+            list(serde_json::json!([video("two-1"), video("two-2")])),
+            list(serde_json::json!([])),
+            // A feed, of two and of one.
+            list(serde_json::json!([item, item])),
+            list(serde_json::json!([item])),
+            // A bare channel: its tabs, each a list.
+            list(serde_json::json!([list(serde_json::json!([video("a")]))])),
+        ] {
+            let said = one_video(&list).unwrap_err();
+            assert!(!said.is_offline());
+            let said = said.to_string();
+            assert!(
+                said.contains("a whole list, \"A page\", not one video"),
+                "{said}"
+            );
+        }
+        let nameless = PipelineError::WholeList(None).to_string();
+        assert!(nameless.starts_with("This link is a whole list, not one video"));
     }
 
     #[test]
@@ -3794,8 +3977,15 @@ mod tests {
         let refused = "ERROR: [youtube:tab] PLx: Unable to download API page: ('Unable to connect to proxy', NewConnectionError(\"HTTPSConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [WinError 10061] No connection could be made because the target machine actively refused it\"))";
         let forbidden =
             "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 403: Forbidden";
-        assert!(is_offline(dns));
-        assert!(is_offline(refused));
+        // What a download that was under way says of a server that went
+        // silent, of one that stopped half way, and of one that no longer
+        // takes a connection.
+        let silent = "ERROR: / [download] Got error: HTTPConnectionPool(host='127.0.0.1', port=56389): Read timed out. (read timeout=2.0). Giving up after 2 retries";
+        let stopped = "ERROR: / [download] Got error: HTTPConnectionPool(host='127.0.0.1', port=55280): Read timed out.. Giving up after 2 retries";
+        let never = "ERROR: / [download] Got error: (<HTTPConnection(host='127.0.0.1', port=56395) at 0x1c2b01fab00>, 'Connection to 127.0.0.1 timed out. (connect timeout=2.0)'). Giving up after 2 retries";
+        for gone in [dns, refused, silent, stopped, never] {
+            assert!(is_offline(gone), "{gone}");
+        }
         assert!(!is_offline(forbidden));
         assert!(!is_offline("ERROR: [youtube] abc: Video unavailable"));
         assert_eq!(

@@ -890,9 +890,15 @@
 
   async function queueOne(u: string) {
     try {
-      const id = await invoke<number>("enqueue_url", { url: u, wantVideo });
+      const { id, already } = await invoke<{ id: number; already: boolean }>("enqueue_url", { url: u, wantVideo });
       url = "";
       refreshJobs();
+      // Queued before and not finished (D222): the row that is there is the
+      // one, and nothing was added to warn about.
+      if (already) {
+        notice = "That link is already in Downloads.";
+        return;
+      }
       // Its size is not known until it is probed, so the warning is about
       // where the budget stands now. It is queued either way (#162).
       await refreshStorage();

@@ -323,18 +323,20 @@ A `DynamicsCompressorNode` as a limiter is the lazier option and it colors the s
 
 On launch: `UPDATE jobs SET status='queued' WHERE status='running'` — recover anything interrupted.
 
-**That means "re-enter the runner," not "start over" (D26).** The row keeps its `stage`, `outtmpl` and `video_id`, and the runner picks the recovery that matches where it died:
+**That means "re-enter the runner," not "start over" (D26).** Every run begins with the probe, whatever the row's `stage` says, and then goes on from what it finds on disk with the video's `[id]` in its name:
 
-| Died in | Recovery |
+| On disk | Recovery |
 |---|---|
-| `probe` | Re-probe. Cheap, no partial state |
-| `download` | Re-invoke yt-dlp with `--continue` against the preserved `.part` |
-| `extract` | Delete the truncated MP3 and re-run ffmpeg. The source video is intact |
-| `verify` | Re-hash |
+| The finished file: the MP3, or the video for a video download | Nothing to fetch. It is recorded and fingerprinted (D142) |
+| The source, whole | No download. ffmpeg runs again from the start; a conversion is written to a `.part.mp3` and takes its name when it is whole, so half an MP3 is never taken for one |
+| A `.part` | yt-dlp with `--continue` carries on from the bytes there |
+| Nothing | Fetch from the start |
+
+**So recovering needs a connection, even when only the conversion is left.** The probe is where the title, the artist and the length come from, and the row does not keep them all. Without one the download waits, as any other does (D141, D222), and a source that is whole stays on disk until it is back.
 
 **Never delete `.part` files on startup.** A 2 GB video interrupted at 90% is the case this whole property exists for, and a well-meaning "clean up temp files on launch" pass silently converts resume into restart.
 
-*As built:* the recovery is read from what is on disk, not from `stage`, which only drives what the row shows (`pipeline::import_job`): a finished MP3 is done, a whole source is extracted again, a `.part` is carried on with `--continue` and found by the `[id]` in its name. `outtmpl` is the file a job's own download wrote, written as its transfer ends, when it is the only file carrying the id. It is what lets the run after a kill clear that source and its cover away, and what stops a job from deleting a file it only found (D204).
+`stage` only drives what the row shows (`pipeline::import_job`). `outtmpl` is the file a job's own download wrote, written as its transfer ends, when it is the only file carrying the id. It is what lets the run after a kill clear that source and its cover away, and what stops a job from deleting a file it only found (D204).
 
 ---
 
@@ -350,7 +352,7 @@ yt-dlp -J --flat-playlist "<url>"
 
 Returns JSON. For a playlist you get the item list without hitting every video. Parse it, show a checklist with estimated sizes, let her deselect. *This is the difference between a good app and a frustrating one* — a 200-video playlist that starts downloading on paste is hostile.
 
-**Built at v0.5** (#137, D114). `probe_playlist` is that one call — the only one that drops `--no-playlist`, so the list expands there and nowhere else. The picker shows every entry with its duration and marks what the library already has, the kept entries queue as one job each, and the list becomes a playlist they are filed into as they finish (`jobs.playlist_id`). A `RD…` mix is refused: YouTube makes those up per person, so there is nothing to snapshot.
+**Built at v0.5** (#137, D114). `probe_playlist` is that one call — the only one that drops `--no-playlist`, so the list expands there and nowhere else. The picker shows every entry with its duration and marks what the library already has, the kept entries queue as one job each, and the list becomes a playlist they are filed into as they finish (`jobs.playlist_id`). A `RD…` mix is refused: YouTube makes those up per person, so there is nothing to snapshot. A job's own probe asks for two entries at most, and an answer that has them is a list and no job: a channel or an album is refused there, before anything is downloaded (D222).
 
 ### Phase 2 — fetch
 
@@ -364,6 +366,7 @@ yt-dlp \
   --write-thumbnail --convert-thumbnails jpg \
   --no-playlist \
   --continue \
+  --playlist-items 1 \
   --newline \
   --progress-template "download:HPPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.speed)s|%(progress.eta)s|%(progress.status)s" \
   --merge-output-format mp4 \

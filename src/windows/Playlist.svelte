@@ -223,8 +223,12 @@
     urlMode = false;
     if (!u) return;
     try {
-      await invoke("enqueue_url", { url: u, wantVideo: false });
-      say("Queued. It shows up in the library when the download finishes.");
+      const { already } = await invoke<{ already: boolean }>("enqueue_url", { url: u, wantVideo: false });
+      say(
+        already
+          ? "That link is already in the library's Downloads."
+          : "Queued. It shows up in the library when the download finishes.",
+      );
     } catch (e) {
       say(String(e));
     }

@@ -3,7 +3,7 @@
 //! A storm has a name and there are hours. A person pastes every link they
 //! want, one per line, sees what it comes to against the drive, and presses
 //! one button. Everything goes into the queue that already survives a power
-//! cut (D10), through the same `jobs::enqueue` the library uses; a list still
+//! cut (D10), through the same `jobs::queue` the library uses; a list still
 //! becomes its own playlist (D114). One press is one batch, so its progress
 //! can be shown as one thing and outlasts a restart like the jobs do.
 //!
@@ -150,51 +150,57 @@ pub fn go(app: &AppHandle, run: &Go) -> Result<i64, String> {
     let root = pipeline::library_root(app)
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    let (batch_id, playlists) = {
+    let batch_id = {
         let state = app.state::<Db>();
-        let conn = state.0.lock().unwrap();
-        conn.execute(
-            "INSERT INTO batches (want_video, created_at) VALUES (?1, ?2)",
-            params![run.want_video as i64, db::now()],
-        )
-        .map_err(|e| e.to_string())?;
-        let batch_id = conn.last_insert_rowid();
-        let mut playlists = Vec::new();
-        for list in &run.lists {
-            let name = list.name.trim();
-            let name = if name.is_empty() { "Playlist" } else { name };
-            playlists.push(crate::playlist::create(&conn, name).map_err(|e| e.to_string())?);
-        }
-        db::set_setting(&conn, DRAFT_SETTING, &run.remaining).map_err(|e| e.to_string())?;
-        (batch_id, playlists)
+        let mut conn = state.0.lock().unwrap();
+        write(&mut conn, run, root.as_deref()).map_err(|e| e.to_string())?
     };
-    let queue = |one: &GoOne, playlist_id: Option<i64>| {
-        jobs::enqueue_with(
-            app,
-            NewJob {
-                url: one.url.trim(),
-                want_video: run.want_video,
-                playlist_id,
-                root: root.clone(),
-                batch_id: Some(batch_id),
-                estimate_bytes: one.estimate_bytes,
-            },
-        )
-        .map_err(|e| e.to_string())
-    };
-    for one in &run.singles {
-        queue(one, None)?;
-    }
-    for (list, playlist_id) in run.lists.iter().zip(playlists) {
-        for one in &list.entries {
-            queue(one, Some(playlist_id))?;
-        }
-    }
+    jobs::tell_queued(app);
     if !run.lists.is_empty() {
         let _ = app.emit("library-changed", ());
     }
     // The radar loop fills beside the downloads, whatever the theme (D140).
     crate::radar::wake(app);
+    Ok(batch_id)
+}
+
+/// Write a whole press down: the batch, the playlists, every download and
+/// the draft that is left, all of it or nothing (D222). One at a time, a
+/// kill or a refused row between two of them left the box emptied of links
+/// that were in no queue either.
+fn write(conn: &mut Connection, run: &Go, root: Option<&str>) -> Result<i64, DbError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO batches (want_video, created_at) VALUES (?1, ?2)",
+        params![run.want_video as i64, db::now()],
+    )?;
+    let batch_id = tx.last_insert_rowid();
+    let queue = |one: &GoOne, playlist_id: Option<i64>| {
+        jobs::queue(
+            &tx,
+            &NewJob {
+                url: one.url.trim(),
+                want_video: run.want_video,
+                playlist_id,
+                root: root.map(str::to_string),
+                batch_id: Some(batch_id),
+                estimate_bytes: one.estimate_bytes,
+            },
+        )
+    };
+    for one in &run.singles {
+        queue(one, None)?;
+    }
+    for list in &run.lists {
+        let name = list.name.trim();
+        let name = if name.is_empty() { "Playlist" } else { name };
+        let playlist_id = crate::playlist::create(&tx, name)?;
+        for one in &list.entries {
+            queue(one, Some(playlist_id))?;
+        }
+    }
+    db::set_setting(&tx, DRAFT_SETTING, &run.remaining)?;
+    tx.commit()?;
     Ok(batch_id)
 }
 
@@ -461,6 +467,85 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// D140, D222: a press is one write. When any part of it is refused, the
+    /// draft is still what it was and there is no batch, no playlist and no
+    /// download of it; when none is, the box holds what was left over and
+    /// every link is in the queue, each list's in its own playlist.
+    #[test]
+    fn a_press_is_written_whole_or_not_at_all() {
+        let mut conn = conn();
+        db::set_setting(&conn, DRAFT_SETTING, "everything pasted").unwrap();
+        let one = |url: &str| GoOne {
+            url: url.into(),
+            estimate_bytes: Some(5),
+        };
+        let run = Go {
+            want_video: false,
+            singles: vec![one("https://youtu.be/a"), one("https://youtu.be/b")],
+            lists: vec![
+                GoList {
+                    name: "Storm songs".into(),
+                    entries: vec![one("https://youtu.be/c")],
+                },
+                GoList {
+                    name: " ".into(),
+                    entries: vec![one("https://youtu.be/d"), one("https://youtu.be/last")],
+                },
+            ],
+            remaining: "not a link".into(),
+        };
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // The last row of the press is refused, as a full disk would.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER full BEFORE INSERT ON jobs WHEN new.url LIKE '%last'
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+        assert!(write(&mut conn, &run, Some("D:/Music")).is_err());
+        assert_eq!(
+            db::get_setting(&conn, DRAFT_SETTING).as_deref(),
+            Some("everything pasted")
+        );
+        for table in ["batches", "playlists", "jobs"] {
+            assert_eq!(count(&conn, table), 0, "{table}");
+        }
+
+        conn.execute_batch("DROP TRIGGER full;").unwrap();
+        let batch = write(&mut conn, &run, Some("D:/Music")).unwrap();
+        assert_eq!(
+            db::get_setting(&conn, DRAFT_SETTING).as_deref(),
+            Some("not a link")
+        );
+        let rows: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT j.url, p.name FROM jobs j LEFT JOIN playlists p ON p.id = j.playlist_id
+                 WHERE j.batch_id = ?1 AND j.status = 'queued' AND j.download_root = 'D:/Music'
+                   AND j.estimate_bytes = 5
+                 ORDER BY j.id",
+            )
+            .unwrap()
+            .query_map([batch], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let list = |s: &str| Some(s.to_string());
+        assert_eq!(
+            rows,
+            [
+                ("https://youtu.be/a".to_string(), None),
+                ("https://youtu.be/b".to_string(), None),
+                ("https://youtu.be/c".to_string(), list("Storm songs")),
+                ("https://youtu.be/d".to_string(), list("Playlist")),
+                ("https://youtu.be/last".to_string(), list("Playlist")),
+            ]
+        );
+        assert_eq!(latest(&conn).unwrap().unwrap().total, 5);
     }
 
     /// One press is one thing: how many are saved, what has been written, what
