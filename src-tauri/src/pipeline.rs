@@ -1250,15 +1250,19 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
 /// Told by the answer, never by how the link is spelled: a channel, an album
 /// or a set has no `list=` in it, `--no-playlist` does not reduce it, and
 /// yt-dlp downloaded all of it under one row, of which the first was recorded.
-/// Some sites' one video is answered as a list of one, and then that one is
-/// what the link is.
+/// A list of one is that one, when the answer names it: a file is found by
+/// its video's id (D49), and a feed's entry has none.
 fn one_video(v: &serde_json::Value) -> Result<&serde_json::Value> {
     let Some(entries) = v.get("entries").and_then(|e| e.as_array()) else {
         return Ok(v);
     };
     match entries.as_slice() {
         // A channel with one tab is a list with one list in it.
-        [only] if only.get("entries").is_none() => Ok(only),
+        [only]
+            if only.get("entries").is_none() && only.get("id").is_some_and(|i| i.is_string()) =>
+        {
+            Ok(only)
+        }
         _ => Err(PipelineError::WholeList(
             v.get("title").and_then(|t| t.as_str()).map(str::to_string),
         )),
@@ -3143,29 +3147,34 @@ mod tests {
 
     /// D222: a link is one job only when yt-dlp's answer is one video. The
     /// shapes are the bundled binary's (2026.08.19), asked with the probe's
-    /// own arguments of a feed and of pages served on this machine; a
-    /// channel's tabs are as one was answered when the fault was found.
+    /// own arguments of a feed and of pages served on this machine: a page's
+    /// videos carry their ids, a feed's entries carry none. A channel's tabs
+    /// are as one was answered when the fault was found.
     #[test]
     fn a_link_that_is_a_list_is_not_one_job() {
-        let feed = |entries: serde_json::Value| serde_json::json!({"_type": "playlist", "id": "feed", "title": "A feed", "entries": entries});
-        let item = |id: &str| serde_json::json!({"_type": "url_transparent", "id": id, "url": "http://127.0.0.1/one.mp4", "title": "One"});
+        let list = |entries: serde_json::Value| serde_json::json!({"_type": "playlist", "id": "two", "title": "A page", "entries": entries});
+        let video = |id: &str| serde_json::json!({"id": id, "url": "http://127.0.0.1/b.mp4", "title": "A page (2)"});
+        let item = serde_json::json!({"_type": "url_transparent", "url": "http://127.0.0.1/first.mp4", "title": "First"});
 
-        let video = serde_json::json!({"_type": "video", "id": "abc", "title": "One"});
-        assert_eq!(one_video(&video).unwrap()["id"], "abc");
-        let one = feed(serde_json::json!([item("def")]));
-        assert_eq!(one_video(&one).unwrap()["id"], "def");
+        let alone = serde_json::json!({"_type": "video", "id": "one-1", "title": "A page (1)"});
+        assert_eq!(one_video(&alone).unwrap()["id"], "one-1");
+        let one = list(serde_json::json!([video("two-2")]));
+        assert_eq!(one_video(&one).unwrap()["id"], "two-2");
 
         for list in [
-            feed(serde_json::json!([item("a"), item("b")])),
-            feed(serde_json::json!([])),
+            list(serde_json::json!([video("two-1"), video("two-2")])),
+            list(serde_json::json!([])),
+            // A feed, of two and of one.
+            list(serde_json::json!([item, item])),
+            list(serde_json::json!([item])),
             // A bare channel: its tabs, each a list.
-            feed(serde_json::json!([feed(serde_json::json!([item("a")]))])),
+            list(serde_json::json!([list(serde_json::json!([video("a")]))])),
         ] {
             let said = one_video(&list).unwrap_err();
             assert!(!said.is_offline());
             let said = said.to_string();
             assert!(
-                said.contains("a whole list, \"A feed\", not one video"),
+                said.contains("a whole list, \"A page\", not one video"),
                 "{said}"
             );
         }
