@@ -13,9 +13,9 @@
 
 use super::stub::StubPlatform;
 use super::{DiskSpace, NativeWindow, TreeEvent, TreeWatch, Volume, WindowPlatform};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::raw::{c_long, c_uchar, c_ulong};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 use x11_dl::xlib;
 
@@ -55,7 +55,7 @@ fn worth_saying(floated: &mut Vec<c_ulong>, w: c_ulong, on: bool) -> bool {
 /// its connection open for good, out of the few hundred an X server takes.
 struct Connection {
     x: xlib::Xlib,
-    d: *mut xlib::Display,
+    d: NonNull<xlib::Display>,
 }
 
 /// Held to open a display and to close one. Xlib keeps the process's
@@ -63,11 +63,16 @@ struct Connection {
 static DISPLAYS: Mutex<()> = Mutex::new(());
 
 impl Connection {
-    fn open() -> Option<Connection> {
+    /// The display of this name, or the one `DISPLAY` names. None when it
+    /// cannot be opened: no X server, or one that has all the clients it takes.
+    fn open(name: Option<&CStr>) -> Option<Connection> {
         let x = xlib::Xlib::open().ok()?;
         let _list = DISPLAYS.lock();
-        let d = unsafe { (x.XOpenDisplay)(ptr::null()) };
-        (!d.is_null()).then_some(Connection { x, d })
+        let d = unsafe { (x.XOpenDisplay)(name.map_or(ptr::null(), CStr::as_ptr)) };
+        // Made only once there is a display to close: dropping one takes the
+        // lock held here, and this thread would wait for itself for good.
+        let d = NonNull::new(d)?;
+        Some(Connection { x, d })
     }
 }
 
@@ -76,20 +81,21 @@ impl Drop for Connection {
         let _list = DISPLAYS.lock();
         // Nothing of ours goes with it: the windows are GTK's. An X error it
         // brings in goes to GDK's handler, which lets another display's be.
-        unsafe { (self.x.XCloseDisplay)(self.d) };
+        unsafe { (self.x.XCloseDisplay)(self.d.as_ptr()) };
     }
 }
 
 thread_local! {
     /// This thread's connection, opened on first use and kept for the life
     /// of the thread. None when there is no X server to talk to.
-    static X: Option<Connection> = Connection::open();
+    static X: Option<Connection> = Connection::open(None);
 }
 
 /// None too as the thread ends, once its connection is closed, for a call
 /// made from another thread-local's destructor.
 fn with_x<R>(f: impl FnOnce(&xlib::Xlib, *mut xlib::Display) -> R) -> Option<R> {
-    X.try_with(|c| c.as_ref().map(|c| f(&c.x, c.d))).ok()?
+    X.try_with(|c| c.as_ref().map(|c| f(&c.x, c.d.as_ptr())))
+        .ok()?
 }
 
 fn atom(x: &xlib::Xlib, d: *mut xlib::Display, name: &str) -> c_ulong {
@@ -427,18 +433,34 @@ mod tests {
         assert!(floated.is_empty());
     }
 
+    /// What `f` gives on a thread that has since ended. One that is stuck
+    /// fails the test in ten seconds, where a join would wait for good.
+    fn on_a_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || tx.send(f()).unwrap());
+        let said = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let said = said.expect("the thread is stuck");
+        thread.join().unwrap();
+        said
+    }
+
+    /// A name with no `:` in it is no display's, so Xlib looks for no server
+    /// and this is the same with an X server and without.
+    #[test]
+    fn a_display_that_cannot_be_opened_is_none() {
+        assert!(on_a_thread(|| Connection::open(Some(c"nowhere")).is_none()));
+    }
+
     /// Needs an X server; where there is none, as on CI, there is no
     /// connection to leave open.
     #[test]
     fn a_thread_that_ends_closes_its_connection() {
-        let socket = std::thread::spawn(|| {
+        let socket = on_a_thread(|| {
             with_x(|x, d| {
                 let fd = unsafe { (x.XConnectionNumber)(d) };
                 std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap()
             })
-        })
-        .join()
-        .unwrap();
+        });
         let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
             .unwrap()
             .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
