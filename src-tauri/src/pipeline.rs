@@ -123,9 +123,17 @@ impl PipelineError {
 /// yt-dlp raises its `TransportError` for both, where a refusal from YouTube is
 /// an HTTP error or an extractor's message instead. The rest are the same
 /// failure on a network that is down in another way.
+///
+/// While it downloads yt-dlp says the same failures without that name, and a
+/// router that is up with no internet behind it is a wait that runs out:
+/// `Read timed out` of a connection that was there, `(connect timeout=` of
+/// one that is never made. Read off the real binary too, against a server on
+/// this machine that stops answering after the first look (D222).
 pub fn is_offline(tail: &str) -> bool {
     const SIGNS: &[&str] = &[
         "TransportError",
+        "Read timed out",
+        "(connect timeout=",
         "getaddrinfo failed",
         "Failed to resolve",
         "NameResolutionError",
@@ -3767,8 +3775,15 @@ mod tests {
         let refused = "ERROR: [youtube:tab] PLx: Unable to download API page: ('Unable to connect to proxy', NewConnectionError(\"HTTPSConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [WinError 10061] No connection could be made because the target machine actively refused it\"))";
         let forbidden =
             "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 403: Forbidden";
-        assert!(is_offline(dns));
-        assert!(is_offline(refused));
+        // What a download that was under way says of a server that went
+        // silent, of one that stopped half way, and of one that no longer
+        // takes a connection.
+        let silent = "ERROR: / [download] Got error: HTTPConnectionPool(host='127.0.0.1', port=56389): Read timed out. (read timeout=2.0). Giving up after 2 retries";
+        let stopped = "ERROR: / [download] Got error: HTTPConnectionPool(host='127.0.0.1', port=55280): Read timed out.. Giving up after 2 retries";
+        let never = "ERROR: / [download] Got error: (<HTTPConnection(host='127.0.0.1', port=56395) at 0x1c2b01fab00>, 'Connection to 127.0.0.1 timed out. (connect timeout=2.0)'). Giving up after 2 retries";
+        for gone in [dns, refused, silent, stopped, never] {
+            assert!(is_offline(gone), "{gone}");
+        }
         assert!(!is_offline(forbidden));
         assert!(!is_offline("ERROR: [youtube] abc: Video unavailable"));
         assert_eq!(
