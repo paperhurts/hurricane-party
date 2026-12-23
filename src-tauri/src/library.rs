@@ -369,17 +369,15 @@ pub fn prune(db: &Db, root_id: i64) -> Result<usize, DbError> {
 /// compared is where the file really is. A root that is not mounted cannot
 /// be canonicalized and simply does not vouch for anything.
 ///
-/// The root the path is written under is asked first, so deleting from one
-/// drive does not wait for another that is out (D218). The order decides
-/// nothing: any root the file is really inside will do.
+/// The first root that vouches is enough, so the ones after it are not asked.
 pub fn delete_file(db: &Db, path: &str) -> Result<(), DbError> {
-    let mut roots: Vec<String> = {
+    let roots: Vec<String> = {
         let conn = db.0.lock().unwrap();
         let mut st = conn.prepare("SELECT path FROM library_roots")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         rows.filter_map(|r| r.ok()).collect()
     };
-    roots.sort_by_key(|r| !Path::new(path).starts_with(r));
+    let roots = its_own_first(roots, Path::new(path));
     let real = std::fs::canonicalize(path)
         .map_err(|e| DbError::Io(format!("{path} is not there: {e}")))?;
     let inside = roots
@@ -398,6 +396,15 @@ pub fn delete_file(db: &Db, path: &str) -> Result<(), DbError> {
     // The one destructive action, on the record beside the removals.
     eprintln!("library: deleted file {path}");
     Ok(())
+}
+
+/// The roots a path is written under, and then the rest: the order to ask them
+/// in, so deleting from one drive does not wait for another that is out
+/// (D218). It decides nothing else, since any root the file is really inside
+/// will do.
+fn its_own_first(mut roots: Vec<String>, path: &Path) -> Vec<String> {
+    roots.sort_by_key(|root| !path.starts_with(root));
+    roots
 }
 
 /// Which kinds of a video the library already holds (#137, D139).
@@ -719,6 +726,22 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&inside);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// D218: a delete asks the root its path is written under before the
+    /// others, one of which may be a server that has gone. A root whose name
+    /// only begins the same is one of the others.
+    #[test]
+    fn a_delete_asks_its_own_root_first() {
+        let roots = || ["/server", "/stick/hp", "/stick/hp2"].map(String::from);
+        let first = |path: &str| {
+            let asked = its_own_first(roots().to_vec(), Path::new(path));
+            assert_eq!(asked.len(), 3);
+            asked[0].clone()
+        };
+        assert_eq!(first("/stick/hp2/a.mp3"), "/stick/hp2");
+        assert_eq!(first("/stick/hp/a.mp3"), "/stick/hp");
+        assert_eq!(first("/elsewhere/a.mp3"), "/server");
     }
 
     fn id_of(conn: &Connection, title: &str) -> i64 {
