@@ -66,6 +66,18 @@ export async function putOn(id: string): Promise<{ theme: string; at: PicturePla
 }
 
 /**
+ * Wear a theme, over the skin that is `on`, and answer with the skin that is
+ * on with it. Some themes put a skin on or take one off (D132), and that is a
+ * pick like any other: a skin still being looked at was asked for before it,
+ * and does not go on over it.
+ */
+export async function putOnTheme(name: string, on: string): Promise<string> {
+  const skin = await invoke<string>("set_theme", { name });
+  if (skin !== on) pick();
+  return skin;
+}
+
+/**
  * One classic window's skin: the function returned reads what is picked now
  * and wears it, and is called again on every change.
  *

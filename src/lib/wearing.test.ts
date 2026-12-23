@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import eyewall from "../../skins/eyewall/manifest.json";
-import { madeManifest } from "./madeskin";
+import { madeManifest, PICTURE_H, pictureFor } from "./madeskin";
 import { type Skin, TOKENS } from "./skin";
 import { type LoadedSkin, loadSkin } from "./skinsheet";
-import { blindTogglesIn, EYEWALL, readSkin } from "./skins";
-import { dresser, putOn, type Refused, sayRefused, turns } from "./wearing";
+import { blindTogglesIn, currentSkin, EYEWALL, readSkin } from "./skins";
+import { dresser, putOn, putOnTheme, type Refused, sayRefused, turns } from "./wearing";
 import { wszManifest } from "./wsz";
 
 // A webview to put a skin on, as much of one as that takes: Rust's side of the
@@ -21,7 +21,9 @@ const app = {
   disk: {} as Record<string, OnDisk>,
   /** Whether the art inside the app opens, as it always does. */
   shipped: true,
-  /** Every skin Rust was told to wear. */
+  /** How many more reads of a manifest land inside a write of it. */
+  torn: 0,
+  /** Every skin Rust was told to wear, and every picture it was given. */
   told: [] as string[],
   /** Every canvas made, by size. */
   canvases: [] as string[],
@@ -51,7 +53,7 @@ async function wait(name: string) {
 
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => path,
-  invoke: async (cmd: string, args: any) => {
+  invoke: async (cmd: string, args: any, options?: any) => {
     switch (cmd) {
       case "get_skin":
         return app.skin;
@@ -67,11 +69,25 @@ vi.mock("@tauri-apps/api/core", () => ({
         await wait(`read ${id}`);
         const s = app.disk[id];
         if (!s) throw `"${id}" is not a skin in the skins folder`;
-        return { manifest: s.manifest, dir: `skins/${id}`, files: Object.keys(s.sheets), pledit: null, viscolor: null };
+        const manifest = app.torn-- > 0 ? s.manifest.slice(0, s.manifest.length / 2) : s.manifest;
+        return { manifest, dir: `skins/${id}`, files: Object.keys(s.sheets), pledit: null, viscolor: null };
       }
       case "write_skin_manifest":
         app.disk[args.id].manifest = args.json;
         return;
+      case "write_skin_picture": {
+        const { "x-hp-skin": id, "x-hp-scale": scale } = options.headers;
+        const size = new TextDecoder().decode(args).split("x").map(Number) as Size;
+        app.disk[id].sheets[scale === "1" ? "picture.png" : "picture@2x.png"] = size;
+        app.told.push(`picture for ${id} at ${scale}x`);
+        return;
+      }
+      case "set_theme":
+        // As `db::wear_theme` pairs them (D132).
+        app.theme = args.name;
+        if (args.name === "purricane") app.skin = "purricane";
+        else if (app.skin === "purricane") app.skin = "eyewall";
+        return app.skin;
       default:
         throw new Error(`nothing here answers ${cmd}`);
     }
@@ -110,7 +126,14 @@ class FakeCanvas {
   ) {}
   getContext() {
     app.canvases.push(`${this.width}x${this.height}`);
-    return { drawImage() {}, getImageData: () => ({ data: [], width: 0, height: 0 }) };
+    // Read back, it is one column, with something in its first hundred rows
+    // and nothing under them.
+    const data = Array.from({ length: this.height * 4 }, (_, i) => (i < 400 ? 255 : 0));
+    return { drawImage() {}, getImageData: () => ({ data, width: 1, height: this.height }) };
+  }
+  /** A file of it, as far as anything here looks into one: its size. */
+  async convertToBlob() {
+    return new Blob([`${this.width}x${this.height}`]);
   }
 }
 
@@ -146,7 +169,7 @@ function windowOf() {
 }
 
 beforeEach(() => {
-  Object.assign(app, { skin: "eyewall", theme: "eyewall", disk: {}, shipped: true, told: [], canvases: [] });
+  Object.assign(app, { skin: "eyewall", theme: "eyewall", disk: {}, shipped: true, torn: 0, told: [], canvases: [] });
   holds.clear();
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -172,6 +195,14 @@ describe("a skin is checked before it is worn (D225)", () => {
       "a nine-slice cut wider than its sprite",
       () => install("bad", (m) => (m.windows.main.elements.frame.insets = [1, 9000, 1, 1])),
       "windows.main.elements.frame.insets: must fit in the sprite",
+    ],
+    [
+      "a font of more glyphs than its sheet has",
+      () =>
+        install("bad", (m) => {
+          m.fonts.chrome = { type: "bitmap", sheet: "chrome", glyphSize: [275, 116], map: "abcdefgh" };
+        }),
+      "fonts.chrome.map: names 8 glyphs, and at 1x chrome.png (275x245) has 3",
     ],
     [
       "a manifest that is no manifest",
@@ -222,6 +253,67 @@ describe("a skin is checked before it is worn (D225)", () => {
     expect(app.canvases).toEqual([]);
   });
 
+  /** A made skin, its picture a hundred rows tall. */
+  function installMade(id: string, mutate: (m: any) => void, sheetH: number) {
+    const palette = Object.fromEntries(TOKENS.map((t) => [t, EYEWALL.palette[t]])) as Skin["palette"];
+    const m = madeManifest({ name: id, palette, viscolor: EYEWALL.viscolor, picture: pictureFor(275, 100) }) as any;
+    mutate(m);
+    app.disk[id] = {
+      manifest: JSON.stringify(m),
+      sheets: { "picture.png": [275, sheetH], "picture@2x.png": [550, 2 * sheetH] },
+    };
+  }
+
+  it("a made skin says where its picture sits, so it can be moved", async () => {
+    installMade("made", () => {}, pictureFor(275, 100).sheet);
+    expect(await putOn("made")).toEqual({ theme: "eyewall", at: "top" });
+    expect(app.told).toEqual(["made"]);
+  });
+
+  it("one from before pictures could move is given its room before a window hears of it (D127)", async () => {
+    // Its sheet was the three windows' height and nothing more, and it kept
+    // no record of a picture.
+    installMade(
+      "old",
+      (m) => {
+        delete m.picture;
+        m.windows.playlist.elements.backdrop.sprite.rect = [0, 232, 275, PICTURE_H - 232];
+      },
+      PICTURE_H,
+    );
+    expect(await putOn("old")).toEqual({ theme: "eyewall", at: "top" });
+    expect(app.told).toEqual(["picture for old at 1x", "picture for old at 2x", "old"]);
+    expect(app.disk.old.sheets["picture.png"]).toEqual([275, pictureFor(275, 100).sheet]);
+  });
+
+  it("an import whose old manifest names letters its sheet has not got is mapped again and worn (D107)", async () => {
+    const sheets: Record<string, Size> = {
+      "main.bmp": [275, 116],
+      "titlebar.bmp": [344, 87],
+      "cbuttons.bmp": [136, 36],
+      "text.bmp": [155, 12],
+    };
+    const { manifest } = wszManifest({ files: Object.keys(sheets), name: "Old" });
+    app.disk.old = { manifest: JSON.stringify({ ...manifest, generator: 6 }), sheets };
+    expect(await putOn("old")).not.toBeNull();
+    expect(app.told).toEqual(["old"]);
+    expect(JSON.parse(app.disk.old.manifest).fonts.chrome.map).toHaveLength(62);
+  });
+
+  it("a manifest read in the middle of a write of it is read again", async () => {
+    install("good");
+    app.torn = 2;
+    expect(await putOn("good")).not.toBeNull();
+    expect(app.told).toEqual(["good"]);
+  });
+
+  it("one that is cut short and stays so is refused", async () => {
+    install("bad");
+    app.torn = Infinity;
+    await expect(putOn("bad")).rejects.toThrow(/JSON/);
+    expect(app.told).toEqual([]);
+  });
+
   it("a good one is worn, and looking at it draws nothing", async () => {
     install("good");
     expect(await putOn("good")).toEqual({ theme: "eyewall", at: null });
@@ -245,6 +337,29 @@ describe("a skin is checked before it is worn (D225)", () => {
     sheet.release();
     expect(await first).toBeNull();
     expect(app.told).toEqual(["quick"]);
+  });
+
+  it("a theme that brings a skin is a newer pick than one still being looked at (D132)", async () => {
+    install("slow");
+    const sheet = hold("skins/slow/chrome.png");
+    const first = putOn("slow");
+    await sheet.reached;
+    expect(await putOnTheme("purricane", "eyewall")).toBe("purricane");
+    sheet.release();
+    expect(await first).toBeNull();
+    expect(app.told).toEqual([]);
+    expect(app.skin).toBe("purricane");
+  });
+
+  it("a theme that leaves the skin alone is not", async () => {
+    install("slow");
+    const sheet = hold("skins/slow/chrome.png");
+    const first = putOn("slow");
+    await sheet.reached;
+    expect(await putOnTheme("cone", "eyewall")).toBe("eyewall");
+    sheet.release();
+    expect(await first).toEqual({ theme: "cone", at: null });
+    expect(app.told).toEqual(["slow"]);
   });
 
   it("one that was on for a moment is not answered as the one that is", async () => {
@@ -349,6 +464,26 @@ describe("a window and the skin it is told to wear (D225)", () => {
     await w.reload();
     expect(w.worn).toEqual(["good"]);
     expect(w.refused).toMatchObject([{ id: "good", kept: "good" }]);
+  });
+
+  it("wears it when its manifest is being written as the window opens", async () => {
+    install("good");
+    app.skin = "good";
+    app.torn = 1;
+    const w = windowOf();
+    await w.reload();
+    expect(w.worn).toEqual(["good"]);
+    expect(w.refused).toEqual([]);
+  });
+
+  it("only the colours of one: they are kept too, and are Eyewall's when there are none yet", async () => {
+    install("good");
+    app.skin = "good";
+    const good = await currentSkin();
+    expect(good.name).toBe("good");
+    delete app.disk.good;
+    expect(await currentSkin(good)).toBe(good);
+    expect(await currentSkin()).toBe(EYEWALL);
   });
 
   /** Two loads: `slow` is asked for, held at `at`, and let go only once

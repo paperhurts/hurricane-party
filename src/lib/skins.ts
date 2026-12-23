@@ -90,17 +90,38 @@ export function pickedSkin(): Promise<string> {
 
 /**
  * The skin the person is wearing (#107), for a window that only takes its
- * colours. Eyewall is bundled and always the fallback: a skin that will not
- * parse, or a folder that has gone from disk, leaves the window dressed
- * rather than bare, and says why in the console.
+ * colours. One that will not parse, or whose folder has gone from disk, leaves
+ * that window as it leaves the classic ones (D225), with the skin it has, which
+ * it hands in as `on`. Eyewall is bundled and is what it has at first.
  */
-export async function currentSkin(): Promise<Wearable> {
+export async function currentSkin(on: Skin = EYEWALL): Promise<Skin> {
   const id = await pickedSkin();
   try {
-    return await readSkin(id);
+    return (await readSkin(id)).skin;
   } catch (e) {
-    console.error(`skin "${id}" could not be read; using Eyewall instead:`, e);
-    return SHIPPED.eyewall;
+    console.error(`skin "${id}" could not be read; keeping the colours of ${on.name}:`, e);
+    return on;
+  }
+}
+
+/**
+ * A skin's folder and its manifest, as Rust has them. A manifest is written
+ * straight over the old one, and at the first launch after Eyewall or the
+ * importer changed, every window writes it as it opens (D107, D124). So a read
+ * can land inside another window's write and come back cut short, and cut
+ * short it never parses. That is a moment, not a broken skin, and it is given
+ * a few more before it is believed: what is refused at launch loses its place
+ * as the skin that is on (D225).
+ */
+async function onDisk(id: string): Promise<{ on: SkinOnDisk; written: Record<string, any> }> {
+  for (let left = 3; ; left--) {
+    const on = await invoke<SkinOnDisk>("read_skin", { id });
+    try {
+      return { on, written: JSON.parse(on.manifest) ?? {} };
+    } catch (e) {
+      if (left === 0) throw e;
+    }
+    await new Promise((again) => setTimeout(again, 50));
   }
 }
 
@@ -112,13 +133,11 @@ export async function currentSkin(): Promise<Wearable> {
  */
 export async function readSkin(id: string): Promise<Wearable> {
   if (isShipped(id)) return SHIPPED[id];
-  const on = await invoke<SkinOnDisk>("read_skin", { id });
+  const { on, written } = await onDisk(id);
   const own = (file: string) => convertFileSrc(`${on.dir}/${file}`);
-  const written = (JSON.parse(on.manifest) ?? {}) as { generator?: number };
   // A manifest is not the skin, it is what this importer made of it, so an
   // importer that has learned something rebuilds it from the art rather
-  // than leaving a person with what an older one managed (D107). The same
-  // path catches a manifest that no longer parses at all.
+  // than leaving a person with what an older one managed (D107).
   // Only a manifest the .wsz importer wrote carries `generator` (D107). A
   // made skin or a hand-written one has none and is worn as it is: rebuilding
   // it would re-import art it never came from (#131).
@@ -126,7 +145,7 @@ export async function readSkin(id: string): Promise<Wearable> {
   // A made skin is made again from Eyewall's current layout every time it is
   // worn, so it has whatever Eyewall has now (D124), and the folder is
   // brought up to date when that changed anything.
-  const again = remade(written as Record<string, any>);
+  const again = remade(written);
   if (again) {
     const json = JSON.stringify(again, null, 1);
     if (json !== on.manifest) {
@@ -241,8 +260,7 @@ export async function measureSheets(dir: string, files: string[]): Promise<Recor
 export async function skinNotes(id: string): Promise<string[]> {
   if (isShipped(id)) return [];
   try {
-    const on = await invoke<SkinOnDisk>("read_skin", { id });
-    const notes = (JSON.parse(on.manifest) as { notes?: unknown }).notes;
+    const { notes } = (await onDisk(id)).written;
     return Array.isArray(notes) ? notes.filter((n): n is string => typeof n === "string") : [];
   } catch {
     return [];
@@ -285,8 +303,7 @@ async function readyOnce(id: string): Promise<{ at: PicturePlace | null; redrawn
   const none = { at: null, redrawn: false };
   if (isShipped(id)) return none;
   try {
-    const on = await invoke<SkinOnDisk>("read_skin", { id });
-    const written = JSON.parse(on.manifest) as Record<string, any>;
+    const { on, written } = await onDisk(id);
     if (typeof written.maker !== "number") return none;
     let p = pictureOf(written);
     let redrawn = false;
@@ -306,8 +323,7 @@ async function readyOnce(id: string): Promise<{ at: PicturePlace | null; redrawn
 /** Move a made skin's picture (D127). Only the manifest changes; the windows
  * wear it when they next read it, which `set_skin` asks them to. */
 export async function placePicture(id: string, at: PicturePlace): Promise<void> {
-  const on = await invoke<SkinOnDisk>("read_skin", { id });
-  const written = JSON.parse(on.manifest) as Record<string, any>;
+  const { written } = await onDisk(id);
   const again = remade(written, { ...pictureOf(written), at });
   if (!again) throw new Error(`${id} is not a skin made from a picture`);
   // The same validator every skin goes through, before it is written.
