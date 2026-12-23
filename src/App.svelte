@@ -6,13 +6,15 @@
   import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
   import { applyTheme, isWearable, type Wearable } from "./lib/theme";
   import { checkSkin, readyPicture } from "./lib/skins";
-  import { reasonOf, type Refused, sayRefused } from "./lib/wearing";
+  import { reasonOf, type Refused, sayRefused, turns } from "./lib/wearing";
   import { alertsStale, issued, readout, type RadarStatus } from "./lib/radar";
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { handedBack } from "./lib/player";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
   import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Report } from "./lib/integrity";
+  import { againAsk, againLine, onItsWay } from "./lib/again";
+  import { deleteAsk, deleteTip, listedBelow, removedLine } from "./lib/deleting";
   import { between, placeFor, type Place } from "./lib/rows";
   import { firstPresses } from "./lib/press";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
@@ -36,6 +38,8 @@
     want_video: boolean;
     playlist_id: number | null;
     playlist_name: string | null;
+    /** The track it is for, when it was asked for from its row (D220). */
+    replaces: number | null;
   };
 
   type MediaRow = {
@@ -159,8 +163,9 @@
   // take half a minute to say so (D218).
   let missingAsked: number | null = null;
   // What an integrity check marked, and whether the list is showing only
-  // those rows (#164, D142).
-  type Failed = { id: number; title: string; state: string; note: string | null; path: string; url: string | null };
+  // those rows (#164, D142). `gone`: its file is not there, so there is
+  // nothing to accept and nothing to delete (D220).
+  type Failed = { id: number; title: string; state: string; note: string | null; path: string; url: string | null; gone: boolean };
   let failures = $state<Failed[]>([]);
   let checkOnly = $state(false);
   let checking = $state(false);
@@ -357,8 +362,14 @@
    * themselves as they finish. The line above the list counts what was last
    * read here, and so does the line a check ends on.
    */
+  const marksTurn = turns();
   async function refreshFailures() {
-    failures = await invoke<Failed[]>("integrity_failures").catch(() => failures);
+    // Whether each file is there is asked of the disk, off the windows'
+    // thread (D218), so two askings can be answered in either order.
+    const latest = marksTurn();
+    const marks = await invoke<Failed[]>("integrity_failures").catch(() => failures);
+    if (!latest()) return;
+    failures = marks;
     if (checkOnly && !failures.length) checkOnly = false;
   }
 
@@ -375,27 +386,36 @@
   }
 
   /**
-   * Fetch a damaged download again (the owner's call): the file is set aside
-   * first, behind D83's dialog with its path, and then the link is queued.
+   * Fetch a damaged download again (the owner's call): the file goes, behind
+   * D83's dialog with its path, and a new one is queued for the same row
+   * (D220). One command, so it does all of it or none, and Rust deletes only
+   * the path the dialog printed. A track with no file left has nothing to be
+   * asked about.
    */
-  async function redownload(f: Failed, kindOf: string) {
+  async function redownload(f: Failed) {
     if (!f.url) return;
-    const yes = await ask(
-      `Delete this file and download it again?\n\n${f.path}\n\nThere is no undo for the file on disk.`,
-      { title: "Download it again", kind: "warning", okLabel: "Delete and download", cancelLabel: "Keep" },
-    );
-    if (!yes) return;
+    if (!f.gone) {
+      const yes = await ask(againAsk(f.path), {
+        title: "Download it again",
+        kind: "warning",
+        okLabel: "Delete and download",
+        cancelLabel: "Keep",
+      });
+      if (!yes) return;
+    }
     try {
-      await invoke("remove_tracks", { ids: [f.id] });
-      await invoke("delete_media_file", { path: f.path });
-      await invoke("enqueue_url", { url: f.url, wantVideo: kindOf === "video" });
-      pendingDelete = null;
-      notice = `Deleted it and queued it again. It lands in the library when it finishes.`;
+      await invoke("download_again", { id: f.id, path: f.gone ? null : f.path });
+      clearNotice();
+      if (missing?.id === f.id) missing = null;
+      notice = againLine(f.gone);
       await refreshFailures();
       await refreshLibrary();
       refreshJobs();
     } catch (e) {
       error = String(e);
+      // What was refused may be what this row said of its file, so it is read
+      // again before it is pressed again.
+      await refreshFailures();
     }
   }
 
@@ -1173,6 +1193,8 @@
     }
   }
 
+  const downloadAgain = onPress(redownload);
+
   const jobAction = onPress(async (cmd: "pause_job" | "resume_job" | "cancel_job" | "retry_job", id: number) => {
     try {
       await invoke(cmd, { id });
@@ -1497,6 +1519,9 @@
     if (!ids.length) return;
     removing = [...removing, ...ids];
     clearNotice();
+    // A track Download again… left without a file has none to say the place
+    // of or to delete (D220). Its mark knows, and the mark goes with the row.
+    const fileless = new Set(failures.filter((f) => f.gone).map((f) => f.id));
     try {
       const gone = await invoke<Removed[]>("remove_tracks", { ids });
       for (const id of ids) {
@@ -1506,12 +1531,10 @@
         if (missing?.id === id) missing = null;
       }
       selected = selected.filter((id) => !ids.includes(id));
-      notice =
-        gone.length === 1
-          ? `Removed “${gone[0].title}” from the library. Its file is still at ${gone[0].path}`
-          : `Removed ${gone.length} tracks from the library. Their files are still on disk.`;
+      const kept = gone.filter((r) => !fileless.has(r.id));
+      notice = removedLine(gone, kept.length);
       // Made with the line that says the files are still there (D211).
-      pendingDelete = gone.length ? { files: gone, notice } : null;
+      pendingDelete = kept.length ? { files: kept, notice } : null;
       // A mark went with each row that had one.
       await refreshFailures();
       await refreshLibrary();
@@ -1584,13 +1607,9 @@
     if (!offer || !offerShowing(notice, [offer.notice])) return;
     const rs = offer.files;
     if (!rs.length) return;
-    // Every path, in the dialog, up to a screenful; past that the count
-    // carries it, and the notice above still lists what was removed.
-    const shown = rs.slice(0, 12).map((r) => r.path);
-    const more = rs.length - shown.length;
-    const list = shown.join("\n") + (more > 0 ? `\n…and ${more} more` : "");
-    const head = rs.length === 1 ? "Delete this file from disk?" : `Delete these ${rs.length} files from disk?`;
-    const yes = await ask(`${head}\n\n${list}\n\nThere is no undo.`, {
+    // Every path, in the dialog, up to a screenful; past that the list under
+    // the notice has them all, and has had since the button was offered.
+    const yes = await ask(deleteAsk(rs.map((r) => r.path)), {
       title: rs.length === 1 ? "Delete the file" : `Delete ${rs.length} files`,
       kind: "warning",
       okLabel: "Delete",
@@ -1950,7 +1969,7 @@
         </button>
       {/if}
       {#if pendingDelete && offerShowing(notice, [pendingDelete.notice])}
-        <button class="mini danger" onclick={deleteFiles} title="Asks first, and shows every path">
+        <button class="mini danger" onclick={deleteFiles} title={deleteTip(pendingDelete.files.length)}>
           {pendingDelete.files.length === 1 ? "Delete the file…" : `Delete the ${pendingDelete.files.length} files…`}
         </button>
       {/if}
@@ -1958,6 +1977,17 @@
         <button class="mini" onclick={pruneMissing}>Remove {pendingPrune.count === 1 ? "it" : `those ${pendingPrune.count}`} from the library</button>
       {/if}
     </p>
+    <!-- More files than the delete's dialog can print, so every path is here,
+         for as long as the button is (D84, D220). -->
+    {#if pendingDelete && listedBelow(pendingDelete.files.length) && offerShowing(notice, [pendingDelete.notice])}
+      <section class="listpick" aria-label="The files on disk">
+        <ul>
+          {#each pendingDelete.files as f (f.id)}
+            <li><span class="at">{f.path}</span></li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
   {/if}
 
   {#if error}<p class="error">{error}</p>{/if}
@@ -2321,11 +2351,23 @@
           <span class="title"
             >{t.title}{#if byline(t)}<span class="by">{byline(t)}</span>{/if}</span
           >
-          {#if t.integrity}
-            <span class="tag bad" title={failureOf(t.id)?.note ?? ""}>{t.integrity}</span>
-            <button class="mini" onclick={() => acceptFile(t.id)} title="Take it as it is now and fingerprint it again">Accept</button>
-            {#if failureOf(t.id)?.url}
-              <button class="mini danger" onclick={() => redownload(failureOf(t.id)!, t.kind)} title="Delete this file and download it again">Download again…</button>
+          {#if t.integrity && onItsWay(jobs, t.id)}
+            <!-- Its old file has gone and the new one is not here yet (D220):
+                 nothing to accept, and asked for already. -->
+            <span class="tag bad" title="Its new file is in Downloads, and lands in this row">downloading again</span>
+          {:else if t.integrity}
+            {@const mark = failureOf(t.id)}
+            <span class="tag bad" title={mark?.note ?? ""}>{t.integrity}</span>
+            {#if !mark?.gone}
+              <button class="mini" onclick={() => acceptFile(t.id)} title="Take it as it is now and fingerprint it again">Accept</button>
+            {/if}
+            {#if mark?.url}
+              <button
+                class="mini"
+                class:danger={!mark.gone}
+                onclick={(e) => downloadAgain(e, mark)}
+                title={mark.gone ? "Its file is not there. Download it again, for this row" : "Delete this file and download it again"}
+              >{mark.gone ? "Download again" : "Download again…"}</button>
             {/if}
           {/if}
           <span class="meta">{duration(t.duration_s)} · {mb(t.filesize)}</span>
@@ -2604,6 +2646,8 @@
   .listpick .tag { flex: 0 0 auto; font-size: 9px; letter-spacing: 0.06em; text-transform: uppercase;
                    color: var(--warn); }
   .listpick .dur { flex: 0 0 auto; font-size: 11px; color: color-mix(in srgb, var(--text) 55%, transparent); }
+  /* A path about to be deleted wraps; cut short, it would not be shown. */
+  .listpick .at { min-width: 0; overflow-wrap: anywhere; }
   /* Search, type and sort above the list (D121). */
   .findbar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
   .findbar .find { flex: 1 1 auto; min-width: 0; font: inherit; font-size: 12px; padding: 4px 8px;

@@ -244,7 +244,14 @@ fn root_at(conn: &Connection, root_id: i64) -> Result<Option<(String, Option<Str
         .optional()?)
 }
 
+/// A track whose new file is on its way (D220): Download again… took the old
+/// one, and this row is what the new one lands on. Paused is still on its
+/// way. Failed is not, and then the row is like any other.
+const COMING: &str = "EXISTS (SELECT 1 FROM jobs j WHERE j.replaces = m.id
+                               AND j.status IN ('queued', 'running', 'paused'))";
+
 /// The rows under `root_id` whose files are not on disk, as id and relpath.
+/// One whose file is on its way (`COMING`) is not among them.
 ///
 /// A missing *root* is not a missing file (D28: the drive is unplugged, the
 /// library is fine), so a root that is not there reports nothing rather than
@@ -256,8 +263,9 @@ pub fn missing(db: &Db, root_id: i64) -> Result<Vec<(i64, String)>, DbError> {
         let Some((root, volume)) = root_at(&conn, root_id)? else {
             return Ok(Vec::new());
         };
-        let mut st =
-            conn.prepare("SELECT id, relpath FROM media WHERE root_id = ?1 ORDER BY id")?;
+        let mut st = conn.prepare(&format!(
+            "SELECT id, relpath FROM media m WHERE root_id = ?1 AND NOT {COMING} ORDER BY id"
+        ))?;
         let rows = st.query_map([root_id], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?;
@@ -328,7 +336,7 @@ pub fn forget_gone(db: &Db, root_id: i64) -> Result<usize, DbError> {
 /// Re-checks the disk here rather than trusting a count from an earlier scan:
 /// the user may have plugged the drive back in between the offer and the
 /// click, and the answer has to be about now. A row that is another file's by
-/// the time it is taken out, or whose file is back, is left.
+/// the time it is taken out, or whose file is back or on its way, is left.
 pub fn prune(db: &Db, root_id: i64) -> Result<usize, DbError> {
     let gone = missing(db, root_id)?;
     let same = |conn: &Connection, id: i64, rel: &str| -> Result<Option<Row>, DbError> {
@@ -352,6 +360,10 @@ pub fn prune(db: &Db, root_id: i64) -> Result<usize, DbError> {
         if matches!(files.get(&row.path()), Some(OnDisk::File(_))) {
             continue;
         }
+        let coming = format!("SELECT {COMING} FROM media m WHERE id = ?1");
+        if tx.query_row(&coming, [id], |r| r.get(0))? {
+            continue;
+        }
         remove_in(&tx, *id, &files)?;
         dropped += 1;
     }
@@ -371,12 +383,20 @@ pub fn prune(db: &Db, root_id: i64) -> Result<usize, DbError> {
 ///
 /// The first root that vouches is enough, so the ones after it are not asked.
 pub fn delete_file(db: &Db, path: &str) -> Result<(), DbError> {
-    let roots: Vec<String> = {
-        let conn = db.0.lock().unwrap();
-        let mut st = conn.prepare("SELECT path FROM library_roots")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        rows.filter_map(|r| r.ok()).collect()
-    };
+    let roots = root_paths(&db.0.lock().unwrap())?;
+    delete_in(roots, path)
+}
+
+/// Every root's folder: what vouches for a file that is to be deleted.
+pub fn root_paths(conn: &Connection) -> Result<Vec<String>, DbError> {
+    let mut st = conn.prepare("SELECT path FROM library_roots")?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// `delete_file`, for a caller that has the roots already: Download again…
+/// deletes with the database held (D220).
+pub fn delete_in(roots: Vec<String>, path: &str) -> Result<(), DbError> {
     let roots = its_own_first(roots, Path::new(path));
     let real = std::fs::canonicalize(path)
         .map_err(|e| DbError::Io(format!("{path} is not there: {e}")))?;

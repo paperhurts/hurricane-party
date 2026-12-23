@@ -1,3 +1,4 @@
+mod again;
 pub mod bond;
 mod companion;
 mod control;
@@ -169,10 +170,11 @@ async fn set_storage_ceiling(
 
 /// The rows a check has marked, for the library's line.
 #[tauri::command]
-fn integrity_failures(app: AppHandle) -> Result<Vec<integrity::Failed>, db::DbError> {
-    let state = app.state::<Db>();
-    let conn = state.0.lock().unwrap();
-    integrity::failures(&conn)
+async fn integrity_failures(app: AppHandle) -> Result<Vec<integrity::Failed>, db::DbError> {
+    off_the_windows(move || {
+        integrity::failures(&app.state::<Db>(), &app.state::<drives::Presence>())
+    })
+    .await?
 }
 
 /// Take a file as it is now and hash it again: what a person presses when
@@ -191,6 +193,14 @@ async fn integrity_accept(app: AppHandle, id: i64) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let _ = app.emit("integrity:changed", ());
     Ok(())
+}
+
+/// Delete a damaged download and fetch it again for the same track (D220).
+/// `path` is the file the dialog named and the person agreed to delete;
+/// `None` when the track had no file to ask about.
+#[tauri::command]
+async fn download_again(app: AppHandle, id: i64, path: Option<String>) -> Result<(), db::DbError> {
+    off_the_windows(move || again::download_again(&app, id, path.as_deref())).await?
 }
 
 /// Check everything now, for the day before a storm. Returns as soon as the
@@ -2389,6 +2399,7 @@ pub fn run() {
             set_prep_draft,
             integrity_failures,
             integrity_accept,
+            download_again,
             integrity_check_now,
             dismiss_jobs,
             audio_from_video,

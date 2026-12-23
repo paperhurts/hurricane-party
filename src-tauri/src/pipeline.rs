@@ -1927,7 +1927,7 @@ fn find_video_by_id(root: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// The containers the video path produces, and only those.
-fn is_video_container(p: &Path) -> bool {
+pub(crate) fn is_video_container(p: &Path) -> bool {
     matches!(
         p.extension()
             .and_then(|s| s.to_str())

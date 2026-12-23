@@ -189,7 +189,12 @@ CREATE TABLE IF NOT EXISTS jobs (
   estimate_bytes INTEGER,
   -- Not tried again before this time: a download that failed for want of a
   -- connection waits a minute and tries again (D141).
-  not_before    INTEGER
+  not_before    INTEGER,
+  -- The track this download is for, when it was asked for from a row that is
+  -- already here (Download again…, D220): it lands on that row, whatever the
+  -- new file is called. A row that goes takes the pointer with it, since
+  -- SQLite may hand its id to another track.
+  replaces      INTEGER REFERENCES media(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS play_history (
@@ -308,6 +313,18 @@ pub fn migrate(conn: &Connection) -> Result<(), DbError> {
         if has_column(conn, "jobs", "id")? && !has_column(conn, "jobs", column)? {
             conn.execute_batch(ddl)?;
         }
+    }
+    // D220.
+    if has_column(conn, "jobs", "id")? && !has_column(conn, "jobs", "replaces")? {
+        conn.execute_batch(
+            "ALTER TABLE jobs ADD COLUMN replaces INTEGER REFERENCES media(id) ON DELETE SET NULL;",
+        )?;
+    }
+    // Every track that goes is looked for here by its foreign key, and without
+    // an index that reads every job there has been. It is made here and not in
+    // `SCHEMA`, which an old database runs before it has the column.
+    if has_column(conn, "jobs", "replaces")? {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_jobs_replaces ON jobs(replaces);")?;
     }
     // #121, D178: a track's own EQ is a preset row the person's list leaves
     // out; one whose track has gone (a row removed, a duplicate merged) is
@@ -500,17 +517,24 @@ pub fn fold_root(tx: &rusqlite::Transaction, from: i64, into: i64) -> Result<(),
         rows.filter_map(|r| r.ok()).collect()
     };
     for (dup, keep) in dups {
-        tx.execute(
-            "UPDATE playlist_items SET media_id = ?1 WHERE media_id = ?2",
-            rusqlite::params![keep, dup],
-        )?;
-        tx.execute(
-            "UPDATE play_history SET media_id = ?1 WHERE media_id = ?2",
-            rusqlite::params![keep, dup],
-        )?;
-        tx.execute("DELETE FROM media WHERE id = ?1", [dup])?;
+        fold_media(tx, dup, keep)?;
     }
     tx.execute("DELETE FROM library_roots WHERE id = ?1", [from])?;
+    Ok(())
+}
+
+/// One file with two rows becomes `keep`: what names `dup` names it instead,
+/// its playlist entries, its history and a download that is to land on it
+/// (D220), and `dup` goes.
+pub fn fold_media(tx: &rusqlite::Transaction, dup: i64, keep: i64) -> Result<(), DbError> {
+    for sql in [
+        "UPDATE playlist_items SET media_id = ?1 WHERE media_id = ?2",
+        "UPDATE play_history SET media_id = ?1 WHERE media_id = ?2",
+        "UPDATE jobs SET replaces = ?1 WHERE replaces = ?2",
+    ] {
+        tx.execute(sql, rusqlite::params![keep, dup])?;
+    }
+    tx.execute("DELETE FROM media WHERE id = ?1", [dup])?;
     Ok(())
 }
 
@@ -838,6 +862,87 @@ mod tests {
         assert!(has_column(&conn, "jobs", "not_before").unwrap());
         // Twice is a no-op.
         migrate(&conn).unwrap();
+    }
+
+    /// D220: a library from before a download could be for a row that is
+    /// already here opens, twice, with its queue as it was and every job in
+    /// it for no row. Through `open`, so the foreign keys are as the app has
+    /// them: a job queued for a track then lets go of it when it goes.
+    #[test]
+    fn a_library_from_before_download_again_opens_and_its_jobs_are_for_no_row() {
+        let dir = std::env::temp_dir().join(format!("hp-db-220-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hurricane-party.db");
+        // Yesterday's schema is today's with the jobs table ending where the
+        // new column begins.
+        let (before, rest) = SCHEMA
+            .split_once(",\n  -- The track this download is for")
+            .unwrap();
+        let after = rest.split_once("\n);").unwrap().1;
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(&format!("{before}\n);{after}")).unwrap();
+        old.execute_batch(
+            "INSERT INTO jobs (id, url, status, created_at, updated_at)
+             VALUES (1, 'https://youtu.be/x', 'queued', 5, 5);",
+        )
+        .unwrap();
+        assert!(!has_column(&old, "jobs", "replaces").unwrap());
+        drop(old);
+
+        drop(open(&path).unwrap());
+        let conn = open(&path).unwrap();
+        let replaces = |id: i64| -> Option<i64> {
+            conn.query_row("SELECT replaces FROM jobs WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(replaces(1), None);
+
+        root(&conn, 1, "D:/Music");
+        let song = track(&conn, 1, "song.mp3");
+        conn.execute("UPDATE jobs SET replaces = ?1", [song])
+            .unwrap();
+        conn.execute("DELETE FROM media WHERE id = ?1", [song])
+            .unwrap();
+        assert_eq!(replaces(1), None, "the id may be another track's next");
+        // SQLite looks for such a job at every removal: by the index, not by
+        // reading every job there has been.
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM jobs WHERE replaces = 1",
+                [],
+                |r| r.get("detail"),
+            )
+            .unwrap();
+        assert!(plan.contains("idx_jobs_replaces"), "{plan}");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D220: a root folded into another keeps a track's download for it, as
+    /// it keeps its place in a list.
+    #[test]
+    fn a_folded_row_hands_its_download_to_the_one_that_stays() {
+        let mut conn = fresh();
+        root(&conn, 2, r"\\?\C:\lib");
+        root(&conn, 3, r"C:\lib");
+        let dup = track(&conn, 2, "both.mp3");
+        let keep = track(&conn, 3, "both.mp3");
+        conn.execute(
+            "INSERT INTO jobs (id, url, status, created_at, updated_at, replaces)
+             VALUES (1, 'https://youtu.be/x', 'queued', 0, 0, ?1)",
+            [dup],
+        )
+        .unwrap();
+
+        assert_eq!(normalize_roots(&mut conn).unwrap(), 1);
+        let replaces: Option<i64> = conn
+            .query_row("SELECT replaces FROM jobs WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(replaces, Some(keep));
     }
 
     /// D191: a layout saved before the scale was kept gains the column, and

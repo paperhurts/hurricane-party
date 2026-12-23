@@ -718,36 +718,59 @@ pub struct Failed {
     pub state: String,
     pub note: Option<String>,
     pub path: String,
-    /// The link it came from, when a finished download names it: the offer to
+    /// The link it came from, when a download's `[id]` names it: the offer to
     /// fetch it again (the owner's call).
     pub url: Option<String>,
+    /// The file is not there, under a root that is (D28): Download again…
+    /// took it and nothing has landed since (D220), or it left by hand. There
+    /// is then nothing to accept and nothing to delete.
+    pub gone: bool,
 }
 
-pub fn failures(conn: &Connection) -> Result<Vec<Failed>, DbError> {
+/// The marked rows, and whether each still has its file, asked with the
+/// database let go (D218). On a root that was last heard to be out, nothing
+/// is asked and nothing is said to have gone.
+pub fn failures(db: &Db, presence: &crate::drives::Presence) -> Result<Vec<Failed>, DbError> {
+    let marked = marked(&db.0.lock().unwrap())?;
+    Ok(marked
+        .into_iter()
+        .map(|(f, root, volume)| Failed {
+            gone: !presence.out(&root)
+                && matches!(Path::new(&f.path).try_exists(), Ok(false))
+                && crate::drives::here(&root, volume.as_deref()),
+            ..f
+        })
+        .collect())
+}
+
+/// What the database says of the marked rows, each with its root and the
+/// drive that remembers.
+fn marked(conn: &Connection) -> Result<Vec<(Failed, String, Option<String>)>, DbError> {
     let mut st = conn.prepare(
-        "SELECT m.id, m.title, m.integrity, m.integrity_note, r.path AS root, m.relpath,
-                (SELECT j.url FROM jobs j
-                  WHERE j.video_id IS NOT NULL AND m.relpath LIKE '%[' || j.video_id || ']%'
-                  ORDER BY j.id DESC LIMIT 1) AS url
+        "SELECT m.id, m.title, m.integrity, m.integrity_note, r.path AS root, r.volume, m.relpath
          FROM media m JOIN library_roots r ON r.id = m.root_id
          WHERE m.integrity IS NOT NULL ORDER BY m.id",
     )?;
     let rows = st.query_map([], |r| {
         let root: String = r.get("root")?;
         let relpath: String = r.get("relpath")?;
-        Ok(Failed {
+        let path = Path::new(&root).join(relpath);
+        let failed = Failed {
             id: r.get("id")?,
             title: r.get("title")?,
             state: r.get("integrity")?,
             note: r.get("integrity_note")?,
-            path: Path::new(&root)
-                .join(relpath)
-                .to_string_lossy()
-                .into_owned(),
-            url: r.get("url")?,
-        })
+            gone: false,
+            path: path.to_string_lossy().into_owned(),
+            url: None,
+        };
+        Ok((failed, root, r.get("volume")?))
     })?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    let mut failed: Vec<_> = rows.filter_map(|r| r.ok()).collect();
+    for (f, ..) in &mut failed {
+        f.url = crate::again::link_of(conn, Path::new(&f.path))?.map(|(url, _)| url);
+    }
+    Ok(failed)
 }
 
 /// Take a file as it is now: hash it again and clear the mark. What a person
@@ -1188,16 +1211,16 @@ mod tests {
             row(&conn, 1, 1, "song.mp3", Some("nottherightone"), Some(1));
 
             record(&conn, 1, &Outcome::Changed).unwrap();
-            let failed = failures(&conn).unwrap();
+            let failed = marked(&conn).unwrap();
             assert_eq!(failed.len(), 1);
-            assert_eq!(failed[0].state, "changed");
-            assert!(failed[0].note.as_deref().unwrap().contains("retag"));
-            assert!(failed[0].path.ends_with("song.mp3"));
+            assert_eq!(failed[0].0.state, "changed");
+            assert!(failed[0].0.note.as_deref().unwrap().contains("retag"));
+            assert!(failed[0].0.path.ends_with("song.mp3"));
         }
 
         take(&db, 1).unwrap();
         let conn = db.0.lock().unwrap();
-        assert!(failures(&conn).unwrap().is_empty());
+        assert!(marked(&conn).unwrap().is_empty());
         let (sha, integrity): (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT sha256, integrity FROM media WHERE id = 1",
@@ -1286,10 +1309,10 @@ mod tests {
     fn check(db: &Db) -> Vec<(i64, String)> {
         pass_through(db, |path| std::fs::File::open(path));
         let conn = db.0.lock().unwrap();
-        failures(&conn)
+        marked(&conn)
             .unwrap()
             .into_iter()
-            .map(|f| (f.id, f.note.unwrap_or_default()))
+            .map(|(f, ..)| (f.id, f.note.unwrap_or_default()))
             .collect()
     }
 
@@ -1566,7 +1589,7 @@ mod tests {
         record(&conn, 1, &not_read).unwrap();
         record(&conn, 2, &not_read).unwrap();
         assert_eq!(written(&conn), before);
-        assert!(failures(&conn).unwrap().is_empty());
+        assert!(marked(&conn).unwrap().is_empty());
         let next: Vec<i64> = Pass::begin(&conn).unwrap().rest.collect();
         assert_eq!(next, [2, 1], "both are taken again, in the order they had");
 
@@ -1764,7 +1787,7 @@ mod tests {
         {
             let conn = db.0.lock().unwrap();
             assert_eq!(written(&conn)[0], before[0], "the held row is untouched");
-            assert!(failures(&conn).unwrap().is_empty(), "and nothing is marked");
+            assert!(marked(&conn).unwrap().is_empty(), "and nothing is marked");
         }
 
         // Let go, the next pass reads it and has nothing to name.
@@ -1807,7 +1830,7 @@ mod tests {
             written(&conn)[0].1.as_deref(),
             Some(hash_file(&f).unwrap().as_str())
         );
-        assert!(failures(&conn).unwrap().is_empty());
+        assert!(marked(&conn).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
