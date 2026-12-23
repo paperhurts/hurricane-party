@@ -20,8 +20,16 @@
     companionTemplateManifest,
     companionTemplateReadme,
   } from "./lib/companiontemplate";
-  import { blindTogglesIn, eyewallFile, measureSheets, placePicture, readyPicture, skinNotes } from "./lib/skins";
-  import { putOn, reasonOf, sayRefused } from "./lib/wearing";
+  import {
+    blindTogglesIn,
+    checkSkin,
+    eyewallFile,
+    measureSheets,
+    placePicture,
+    readyPicture,
+    skinNotes,
+  } from "./lib/skins";
+  import { putOn, putOnTheme, reasonOf, sayRefused } from "./lib/wearing";
   import { sayBlind, wszManifest } from "./lib/wsz";
   import type { RadarSite, RadarStatus } from "./lib/radar";
   import {
@@ -84,7 +92,7 @@
     if (!isWearable(name)) return;
     theme = name;
     applyTheme(name);
-    const worn = await invoke<string>("set_theme", { name });
+    const worn = await putOnTheme(name, skin);
     if (worn !== skin) {
       skin = worn;
       picturePlace = (await readyPicture(worn)).at;
@@ -101,9 +109,20 @@
     await invoke("set_glow", { on });
   }
 
-  // Whether the line showing is the skin's, so a skin with nothing to say
-  // clears the last skin's line without taking an offer with it.
-  let skinSaid = false;
+  // The last line that was about a skin. It is true of the skin that was on
+  // when it was said, so while it is the line showing, the next skin put on
+  // clears it. A line about anything else is left alone.
+  let skinLine: string | null = null;
+  function saySkin(line: string) {
+    notice = skinLine = line;
+  }
+
+  /** Say that a skin was refused. One on trial is still on, and so is the
+   * offer beside this line, which has to say whose it is. */
+  function sayNo(line: string) {
+    saySkin(pendingKeep ? `${line}. Keep ${pendingKeep.name}?` : line);
+  }
+
   /** Wear a skin, once it is known that it can be worn (D225). One that
    * cannot throws the reason, with nothing changed. False when another was
    * picked meanwhile, and that one is on instead. */
@@ -111,6 +130,9 @@
     const worn = await putOn(id);
     if (!worn) return false;
     skin = id;
+    // Another one on keeps the one on trial (D129). One that was refused does
+    // not: the one on trial is on still.
+    pendingKeep = null;
     picturePlace = worn.at;
     // Purricane's skin brings Purricane's theme (D132).
     if (isWearable(worn.theme) && worn.theme !== theme) {
@@ -119,28 +141,40 @@
     }
     // What this app could not use of it, every time it is worn (D110).
     const notes = await skinNotes(id);
-    if (notes.length) {
-      notice = `${name} is on. ${notes.join(" ")}`;
-      skinSaid = true;
-    } else if (skinSaid) {
-      notice = null;
-      skinSaid = false;
-    }
+    if (notes.length) saySkin(`${name} is on. ${notes.join(" ")}`);
+    else if (notice === skinLine) notice = null;
     return true;
   }
 
-  /** A skin picked from the list. One that cannot be worn leaves the list,
+  /** A skin picked from the list. One that does not go on leaves the list,
    * like the windows, on the one that is on. */
   async function pickSkin(list: HTMLSelectElement) {
-    // Picking another skin keeps the one on trial.
-    pendingKeep = null;
     const id = list.value;
     try {
-      await setSkin(id);
+      if (await setSkin(id)) return;
     } catch (e) {
-      list.value = skin;
-      notice = sayRefused({ id, reason: reasonOf(e), kept: skin });
+      sayNo(sayRefused({ id, reason: reasonOf(e), kept: skin }));
     }
+    // Unless it is the list that has asked for another one since.
+    if (list.value === id) list.value = skin;
+  }
+
+  /**
+   * Put on a skin just made or imported, on trial. False when another was
+   * picked while this one was being looked at: that one is on, and this one is
+   * in the list, where only a skin that can be worn may stay. So it is looked
+   * at again, since what was found the first time went with the pick, and one
+   * that cannot be worn throws the reason here as it would have there.
+   */
+  async function tryOn(id: string, name: string): Promise<boolean> {
+    const was = skin;
+    if (await setSkin(id, name)) {
+      pendingKeep = { id, name, was };
+      return true;
+    }
+    await checkSkin(id);
+    saySkin(`${name} is in the list.`);
+    return false;
   }
 
   /** Move the picture behind the three windows (D127). A manifest change, so
@@ -189,16 +223,12 @@
       parseSkin(manifest);
       await invoke("write_skin_manifest", { id, json: JSON.stringify(manifest, null, 1) });
       skins = await invoke<string[]>("list_skins");
-      const was = skin;
-      if (!(await setSkin(id, name))) {
-        notice = `${name} is in the list.`;
-        return;
+      if (await tryOn(id, name)) {
+        saySkin(`${name} is on: Eyewall's chrome in that picture's colours, with the picture behind it.`);
       }
-      notice = `${name} is on: Eyewall's chrome in that picture's colours, with the picture behind it.`;
-      pendingKeep = { id, name, was };
     } catch (e) {
       if (id) await throwAway(id);
-      notice = `Couldn't make a skin from that picture: ${e instanceof Error ? e.message : String(e)}`;
+      sayNo(`Couldn't make a skin from that picture: ${reasonOf(e)}`);
     } finally {
       making = false;
     }
@@ -220,19 +250,13 @@
     if (typeof picked !== "string") return;
     notice = null;
     let unpacked: Unpacked | null = null;
-    const was = skin;
     try {
       unpacked = await invoke<Unpacked>("import_skin", { path: picked });
       if (unpacked.manifest !== null) {
         // A painted skin, or a skin folder someone zipped (#146): its manifest
         // is its own, and there is nothing to map.
         skins = await invoke<string[]>("list_skins");
-        if (!(await setSkin(unpacked.id, unpacked.name))) {
-          notice = `${unpacked.name} is in the list.`;
-          return;
-        }
-        notice ??= `${unpacked.name} is on.`;
-        pendingKeep = { id: unpacked.id, name: unpacked.name, was };
+        if (await tryOn(unpacked.id, unpacked.name)) saySkin(notice ?? `${unpacked.name} is on.`);
         return;
       }
       // Look at the sheets before mapping them (D106): a classic skin often
@@ -256,16 +280,12 @@
       // The notice is `setSkin`'s: what it says here is what it will say
       // every later time this skin is picked, rather than a better line a
       // person sees once and never again.
-      if (!(await setSkin(unpacked.id, unpacked.name))) {
-        notice = `${unpacked.name} is in the list.`;
-        return;
-      }
-      notice ??= `${unpacked.name} is on.`;
-      if (blind.length) notice = `${notice} ${sayBlind(blind)}`;
-      pendingKeep = { id: unpacked.id, name: unpacked.name, was };
+      if (!(await tryOn(unpacked.id, unpacked.name))) return;
+      const said = notice ?? `${unpacked.name} is on.`;
+      saySkin(blind.length ? `${said} ${sayBlind(blind)}` : said);
     } catch (e) {
       if (unpacked) await throwAway(unpacked.id);
-      notice = `That skin was refused: ${reasonOf(e)}`;
+      sayNo(`That skin was refused: ${reasonOf(e)}`);
     }
   }
 
@@ -287,15 +307,23 @@
     if (!p) return;
     pendingKeep = null;
     let said = `${p.name} is gone; ${p.was} is back on.`;
+    let back: boolean;
     try {
-      await setSkin(p.was);
+      back = await setSkin(p.was);
     } catch (e) {
-      // The windows must be out of the skin before its folder goes.
-      await setSkin("eyewall");
+      back = await setSkin("eyewall");
       said = `${p.name} is gone. ${sayRefused({ id: p.was, reason: reasonOf(e), kept: "eyewall" })}`;
     }
+    // The windows must be out of the skin before its folder goes. They are in
+    // it still when another was picked meanwhile and is being looked at, and
+    // stay in it if that one is refused: nothing is deleted, and the offer is
+    // back for as long as this one is on.
+    if (!back && skin === p.id) {
+      pendingKeep = p;
+      return;
+    }
     await throwAway(p.id);
-    notice = said;
+    saySkin(back ? said : `${p.name} is gone.`);
   }
 
   /**
