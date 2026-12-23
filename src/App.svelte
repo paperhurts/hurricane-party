@@ -148,6 +148,9 @@
   // same message where the row is, with the way out beside it.
   // `drive` names the root when the file is on a drive that is out (D143).
   let missing = $state<{ id: number; title: string; drive?: string | null } | null>(null);
+  // The track that verdict is being asked about. A drive that is going can
+  // take half a minute to say so (D218).
+  let missingAsked: number | null = null;
   // What an integrity check marked, and whether the list is showing only
   // those rows (#164, D142).
   type Failed = { id: number; title: string; state: string; note: string | null; path: string; url: string | null };
@@ -615,7 +618,10 @@
         // A file on a drive that is out is not gone, and not a row to offer
         // to remove (D143). The roots are listed again too: the drive went
         // since they were last looked at, or this row would not have played.
-        const drive = await invoke<string | null>("track_drive_out", { id: e.payload.id }).catch(() => null);
+        const id = (missingAsked = e.payload.id);
+        const drive = await invoke<string | null>("track_drive_out", { id }).catch(() => null);
+        // By now another track may have been started, or this one removed.
+        if (missingAsked !== id || !tracks.some((t) => t.id === id)) return;
         missing = { ...e.payload, drive };
         if (drive) refreshLibrary();
       }),
@@ -1231,6 +1237,7 @@
     // audio play that worked.
     error = null;
     missing = null;
+    missingAsked = null;
     // A row greyed because its drive is out does not play (D143). Its button
     // is off too; this is for anything else that asks.
     if (!here(t)) {
@@ -1380,8 +1387,13 @@
    * where, and offers the separate step. Playlist memberships go with the
    * row in Rust. Every window holding the track lets go of it.
    */
-  async function removeTracks(ids: number[]) {
+  let removing: number[] = [];
+  async function removeTracks(asked: number[]) {
+    // A press on Remove while the drive is still being asked about the last
+    // one: those rows are going already.
+    const ids = asked.filter((id) => !removing.includes(id));
     if (!ids.length) return;
+    removing = [...removing, ...ids];
     clearNotice();
     try {
       const gone = await invoke<Removed[]>("remove_tracks", { ids });
@@ -1400,6 +1412,8 @@
       await refreshLibrary();
     } catch (e) {
       error = String(e);
+    } finally {
+      removing = removing.filter((id) => !ids.includes(id));
     }
   }
 
