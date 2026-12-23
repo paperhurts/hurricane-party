@@ -86,31 +86,43 @@ fn kind_of(p: &Path) -> Option<&'static str> {
 ///
 /// A video download fetches the picture and the sound apart and merges them.
 /// Until the merge each is a file of its own, named as the finished file
-/// will be with `f` and the stream's format id put before the extension. The
-/// merge, and after it the tags, are written through the same name with
-/// `temp` there, and an audio download's tags are too. A Cancel leaves all of
-/// it where it is (D83), since that is what `--continue` carries on from
-/// (D26), and then no job answers for it. Claimed by its last extension, each
-/// came into the library as a track: a picture with no sound, half a merge.
-/// Asked here, where a scan and the folder watch both ask what the library
-/// claims, the answer does not depend on a job, which a click on a root
-/// never looked for.
+/// will be with `f` and the stream's format id put before the extension, and
+/// with the stream's own extension: the sound of a merge to `.mp4` was a
+/// `.webm`. The merge, and after it the tags, are written through the
+/// finished file's name with `temp` there, and an audio download's tags are
+/// too. A Cancel leaves all of it where it is (D83), since that is what
+/// `--continue` carries on from (D26), and then no job answers for it.
+/// Claimed by its last extension, each came into the library as a track: a
+/// picture with no sound, half a merge. Asked here, where a scan and the
+/// folder watch both ask what the library claims, the answer does not depend
+/// on a job, which a click on a root never looked for.
 ///
 /// The shape is tight, because a file a person owns should not go unclaimed
 /// for looking like one. The `[id]` that closes a download's name (D49,
 /// `pipeline::video_id_of`) stands directly before the tag, and the tag is
 /// `temp`, or `f` and a format id that begins with a digit, as every one of
-/// YouTube's does (`137`, `251-10`, `140-drc`), in yt-dlp's own lower case.
-/// So `Film [BluRay].fr.mkv`, `Clip [v2].final.mp4` and `notes.f137.mp4` are
-/// claimed as they always were. What it costs is a person's own file named
-/// exactly as yt-dlp names one, `Film [BluRay].temp.mkv` or
-/// `Race [2021].f1.mp4`: left out until it is renamed.
+/// YouTube's does (`137`, `251-10`, `140-drc`), and holds only letters,
+/// digits, `-` and `_`, in yt-dlp's own lower case. So `Film [BluRay].fr.mkv`,
+/// `Clip [v2].final.mp4` and `notes.f137.mp4` are claimed as they always
+/// were.
+///
+/// What it costs is a whole file under such a name, left out until it is
+/// renamed. A person's own, named exactly as yt-dlp names one:
+/// `Film [BluRay].temp.mkv`, `Race [2021].f1.mp4`, and `Clip[v2].temp.mp4`
+/// too, since `video_id_of` does not ask for the space the template writes
+/// before the bracket. And what a person's own yt-dlp left, whose name for a
+/// file is the app's: the streams of a run that could not merge them (no
+/// ffmpeg) and the streams `-k` keeps, `Song [abc123].f137.mp4`,
+/// `Song [abc123].f140.m4a`. Those are whole, a picture with no sound and a
+/// sound alone, but the name cannot tell them from a download cut short, and
+/// a scan passes them without a word: they are in none of its counts.
 ///
 /// Left as it was, and still claimed by its extension: a stream whose format
 /// id begins with a letter, as one from another site can (the same binary
-/// lists `aud-English` for a plain HLS playlist); one whose id `video_id_of`
-/// does not take for an id; and the app's own conversion scratch,
-/// `Song [abc123].part.mp3`, which a stop takes with it (D206).
+/// lists `aud-English` for a plain HLS playlist), or holds anything but
+/// letters, digits, `-` and `_` (`1.5`, `800@2x`); one whose id
+/// `video_id_of` does not take for an id; and the app's own conversion
+/// scratch, `Song [abc123].part.mp3`, which a stop takes with it (D206).
 ///
 /// Seen on the bundled binary (2026.08.19, 2026-12-22) with the video
 /// download's own arguments and `-k`, on a local manifest by
@@ -118,14 +130,20 @@ fn kind_of(p: &Path) -> Option<&'static str> {
 /// `Song [Song].f251-10.webm`, had ffmpeg merge them into
 /// `Song [Song].temp.mp4`, and wrote the tags through that name again. With
 /// the audio download's arguments the tags went through
-/// `Song [Song].temp.webm`. A dry run on one public YouTube video listed 24
-/// formats, and every id began with a digit. No download from YouTube was
-/// made for this; the stream names seen there are the hand test's.
+/// `Song [Song].temp.webm`. From a manifest whose streams are named `1.5`
+/// and `800@2x` it wrote `Odd [Odd].f1.5.mp4` and `Odd [Odd].f800@2x.webm`.
+/// With no arguments of the app's and no ffmpeg where it was told to look,
+/// it warned that the formats would not be merged and ended, without an
+/// error, with the two streams as what it had made. A dry run on one public
+/// YouTube video listed 24 formats, and every id began with a digit. No
+/// download from YouTube was made for this; the stream names seen there are
+/// the hand test's.
 fn is_ytdlp_work_file(p: &Path) -> bool {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    // `<name>.<tag>.<ext>`, where `<name>.<ext>` is the finished file's.
+    // `<name>.<tag>.<ext>`, where `<name>` is the finished file's name
+    // without its extension. A stream's `<ext>` is its own.
     let Some((rest, ext)) = name.rsplit_once('.') else {
         return false;
     };
@@ -138,7 +156,7 @@ fn is_ytdlp_work_file(p: &Path) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     });
-    // Whether the finished file's name is a download's is asked the one way
+    // Whether the name without its tag is a download's is asked the one way
     // it is asked anywhere.
     (tag == "temp" || stream)
         && crate::pipeline::video_id_of(Path::new(&format!("{whole}.{ext}"))).is_some()
