@@ -1276,7 +1276,7 @@ pub fn pause(app: &AppHandle, id: i64) -> Result<(), DbError> {
 /// nothing again by itself.
 fn pause_row(conn: &Connection, id: i64) -> Result<Vec<i64>, DbError> {
     let parked = conn.execute(
-        "UPDATE jobs SET status = 'paused', updated_at = ?2
+        "UPDATE jobs SET status = 'paused', error = NULL, not_before = NULL, updated_at = ?2
          WHERE id = ?1 AND status IN ('queued', 'running')",
         params![id, db::now()],
     )?;
@@ -1561,7 +1561,8 @@ fn stop_rows(conn: &Connection, of: Many, action: ListAction) -> Result<Vec<i64>
     let mut ids = match action {
         ListAction::Pause => returning(
             format!(
-                "UPDATE jobs SET status = 'paused', updated_at = ?2 WHERE {these} RETURNING id"
+                "UPDATE jobs SET status = 'paused', error = NULL, not_before = NULL,
+                                 updated_at = ?2 WHERE {these} RETURNING id"
             ),
             params![key, db::now()],
         )?,
@@ -2061,6 +2062,36 @@ mod tests {
             a_minute_later(&conn, &runner.network);
             assert_eq!(turn(&conn, &runner, &here, none), Some(id));
         }
+    }
+
+    /// D222: a paused download tries nothing again by itself, and does not
+    /// say that it does, whatever it was waiting for when it was paused.
+    #[test]
+    fn a_paused_download_does_not_say_it_tries_again() {
+        let here = std::env::temp_dir();
+        let conn = storm(3, &here);
+        conn.execute(
+            "INSERT INTO playlists (id, name, created_at, position) VALUES (7, 'list', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE jobs SET playlist_id = 7 WHERE id IN (2, 3)", [])
+            .unwrap();
+        hold_offline(&conn, 1001, 1).unwrap();
+        pause_row(&conn, 1).unwrap();
+        stop_rows(&conn, Many::List(7), ListAction::Pause).unwrap();
+        for id in [1, 2, 3] {
+            assert_eq!(status(&conn, id).as_deref(), Some("paused"));
+            assert_eq!(words(&conn, id), "", "job {id}");
+        }
+        let held: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE status = 'paused' AND not_before IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 0);
     }
 
     /// D222: a person's own Retry, and a link they queue, are tried at once
