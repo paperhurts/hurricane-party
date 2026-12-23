@@ -515,6 +515,13 @@ mod tests {
             "Film [BluRay].temp.mkv",
             "Race [2021].f1.mp4",
             "Clip[v2].temp.mp4",
+            // And the streams a person's own yt-dlp left, with no ffmpeg to
+            // merge them or with `-k`: whole files, named like any stream.
+            // The last two are what the bundled binary wrote from a local
+            // manifest, where the id was the title.
+            "Song [abc123].f140.m4a",
+            "Song [Song].f137.mp4",
+            "Song [Song].f251-10.webm",
         ] {
             assert!(is_ytdlp_work_file(Path::new(name)), "{name}");
             let below = Path::new("root").join("youtube").join(name);
