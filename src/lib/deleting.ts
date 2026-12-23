@@ -3,6 +3,27 @@
 // so it prints what fits, and past that the library lists them all under the
 // line that offers the delete (D220).
 
+/**
+ * The line after a removal: what went, and whose files are still there.
+ * `kept` is how many of them have a file, as far as the library knows. One
+ * whose Download again was cancelled has none (D220), and the line does not
+ * say that its file is still somewhere.
+ */
+export function removedLine(removed: { title: string; path: string }[], kept: number): string {
+  const n = removed.length;
+  if (n === 1) {
+    const [r] = removed;
+    return `Removed “${r.title}” from the library. ${kept ? `Its file is still at ${r.path}` : "It had no file."}`;
+  }
+  const files =
+    kept === n
+      ? "Their files are still on disk."
+      : kept === 0
+        ? "None of them had a file."
+        : `Only ${kept} of their files ${kept === 1 ? "is" : "are"} still on disk.`;
+  return `Removed ${n} tracks from the library. ${files}`;
+}
+
 /** How many paths the dialog prints: a screenful, on a small screen. */
 export const DIALOG_PATHS = 12;
 

@@ -12,7 +12,7 @@
   import { onDrive, outRoots, sayOut } from "./lib/drives";
   import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Report } from "./lib/integrity";
   import { againAsk, againLine, onItsWay } from "./lib/again";
-  import { deleteAsk, deleteTip, listedBelow } from "./lib/deleting";
+  import { deleteAsk, deleteTip, listedBelow, removedLine } from "./lib/deleting";
   import { between, placeFor, type Place } from "./lib/rows";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
@@ -400,6 +400,9 @@
       refreshJobs();
     } catch (e) {
       error = String(e);
+      // What was refused may be what this row said of its file, so it is read
+      // again before it is pressed again.
+      await refreshFailures();
     }
   }
 
@@ -1435,6 +1438,9 @@
   async function removeTracks(ids: number[]) {
     if (!ids.length) return;
     clearNotice();
+    // A track Download again… left without a file has none to say the place
+    // of or to delete (D220). Its mark knows, and the mark goes with the row.
+    const fileless = new Set(failures.filter((f) => f.gone).map((f) => f.id));
     try {
       const gone = await invoke<Removed[]>("remove_tracks", { ids });
       for (const id of ids) {
@@ -1444,12 +1450,10 @@
         if (missing?.id === id) missing = null;
       }
       selected = selected.filter((id) => !ids.includes(id));
-      notice =
-        gone.length === 1
-          ? `Removed “${gone[0].title}” from the library. Its file is still at ${gone[0].path}`
-          : `Removed ${gone.length} tracks from the library. Their files are still on disk.`;
+      const kept = gone.filter((r) => !fileless.has(r.id));
+      notice = removedLine(gone, kept.length);
       // Made with the line that says the files are still there (D211).
-      pendingDelete = gone.length ? { files: gone, notice } : null;
+      pendingDelete = kept.length ? { files: kept, notice } : null;
       // A mark went with each row that had one.
       await refreshFailures();
       await refreshLibrary();

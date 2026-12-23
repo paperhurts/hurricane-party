@@ -195,11 +195,12 @@
     );
 
     // Its file was deleted to be downloaded again (D220). The track is still
-    // in the library, so the words are its own; the file is as gone.
+    // in the library, so the words are its own; the file is as gone. They
+    // hold too where the delete was done and the download was not queued.
     const refetchSub = listen<number>(
       "hp://refetch",
       (e) => {
-        if (track?.id === e.payload) letGo("This video is being downloaded again. Open it from the library when it lands.");
+        if (track?.id === e.payload) letGo("This video's file was deleted, to download it again. Open it from the library once it has landed.");
       },
       { target: { kind: "WebviewWindow", label: "video" } },
     );
