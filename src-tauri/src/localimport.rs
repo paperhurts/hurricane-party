@@ -66,16 +66,82 @@ pub struct ScanReport {
 /// and the column cannot drift apart.
 fn kind_of(p: &Path) -> Option<&'static str> {
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
-    if AUDIO_EXTS.contains(&ext.as_str()) {
-        Some("audio")
+    let kind = if AUDIO_EXTS.contains(&ext.as_str()) {
+        "audio"
     } else if VIDEO_EXTS.contains(&ext.as_str()) {
-        Some("video")
+        "video"
     } else {
         // Everything else, including the .part files a killed download leaves
         // behind (D26 keeps those on purpose) and the cover art next to a
         // track.
-        None
-    }
+        return None;
+    };
+    // Nor what yt-dlp is still making, whatever its last extension is (D216).
+    (!is_ytdlp_work_file(p)).then_some(kind)
+}
+
+/// Whether this is a file yt-dlp is still making (D216): one stream of a
+/// download, `Song [abc123].f137.mp4`, or the scratch it merges and tags
+/// through, `Song [abc123].temp.mp4`.
+///
+/// A video download fetches the picture and the sound apart and merges them.
+/// Until the merge each is a file of its own, named as the finished file
+/// will be with `f` and the stream's format id put before the extension. The
+/// merge, and after it the tags, are written through the same name with
+/// `temp` there, and an audio download's tags are too. A Cancel leaves all of
+/// it where it is (D83), since that is what `--continue` carries on from
+/// (D26), and then no job answers for it. Claimed by its last extension, each
+/// came into the library as a track: a picture with no sound, half a merge.
+/// Asked here, where a scan and the folder watch both ask what the library
+/// claims, the answer does not depend on a job, which a click on a root
+/// never looked for.
+///
+/// The shape is tight, because a file a person owns should not go unclaimed
+/// for looking like one. The `[id]` that closes a download's name (D49,
+/// `pipeline::video_id_of`) stands directly before the tag, and the tag is
+/// `temp`, or `f` and a format id that begins with a digit, as every one of
+/// YouTube's does (`137`, `251-10`, `140-drc`), in yt-dlp's own lower case.
+/// So `Film [BluRay].fr.mkv`, `Clip [v2].final.mp4` and `notes.f137.mp4` are
+/// claimed as they always were. What it costs is a person's own file named
+/// exactly as yt-dlp names one, `Film [BluRay].temp.mkv` or
+/// `Race [2021].f1.mp4`: left out until it is renamed.
+///
+/// Left as it was, and still claimed by its extension: a stream whose format
+/// id begins with a letter, as one from another site can (the same binary
+/// lists `aud-English` for a plain HLS playlist); one whose id `video_id_of`
+/// does not take for an id; and the app's own conversion scratch,
+/// `Song [abc123].part.mp3`, which a stop takes with it (D206).
+///
+/// Seen on the bundled binary (2026.08.19, 2026-12-22) with the video
+/// download's own arguments and `-k`, on a local manifest by
+/// `--enable-file-urls`: it wrote `Song [Song].f137.mp4` and
+/// `Song [Song].f251-10.webm`, had ffmpeg merge them into
+/// `Song [Song].temp.mp4`, and wrote the tags through that name again. With
+/// the audio download's arguments the tags went through
+/// `Song [Song].temp.webm`. A dry run on one public YouTube video listed 24
+/// formats, and every id began with a digit. No download from YouTube was
+/// made for this; the stream names seen there are the hand test's.
+fn is_ytdlp_work_file(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    // `<name>.<tag>.<ext>`, where `<name>.<ext>` is the finished file's.
+    let Some((rest, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((whole, tag)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let stream = tag.strip_prefix('f').is_some_and(|format| {
+        format.starts_with(|c: char| c.is_ascii_digit())
+            && format
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    });
+    // Whether the finished file's name is a download's is asked the one way
+    // it is asked anywhere.
+    (tag == "temp" || stream)
+        && crate::pipeline::video_id_of(Path::new(&format!("{whole}.{ext}"))).is_some()
 }
 
 /// What we could learn about a file without opening a subprocess.
@@ -394,6 +460,128 @@ mod tests {
         assert_eq!(kind_of(Path::new("a/b/track.mp3.part")), None);
         assert_eq!(kind_of(Path::new("a/b/notes.txt")), None);
         assert_eq!(kind_of(Path::new("a/b/no-extension")), None);
+    }
+
+    /// D216: what yt-dlp is still making is not a track. The shapes are the
+    /// bundled binary's own (see `is_ytdlp_work_file`), under made-up
+    /// titles; the format ids are ones seen on YouTube, in the hand test or
+    /// on a dry run.
+    #[test]
+    fn what_yt_dlp_is_still_making_is_not_claimed() {
+        for name in [
+            // A video download's streams, the picture and the sound.
+            "Song [abc123].f137.mp4",
+            "Song [abc123].f251.webm",
+            "Song [abc123].f251-10.webm",
+            "Song [abc123].f140-drc.m4a",
+            "Song [abc123].f395.mp4",
+            // The merge and the tags, and an audio download's tags.
+            "Song [abc123].temp.mp4",
+            "Song [abc123].temp.webm",
+            "Song [abc123].temp.m4a",
+            // An id as YouTube writes one, and a title with brackets of its
+            // own (`pipeline::video_id_of`'s cases).
+            "Song - Live [dQw4w9WgXcQ].f399.mp4",
+            "A [b] [x_Y-9].temp.mkv",
+            // The extension is compared as it always was.
+            "Song [abc123].f137.MP4",
+            // What the rule costs: a person's own file, named exactly as
+            // yt-dlp names one, is left out until it is renamed.
+            "Film [BluRay].temp.mkv",
+            "Race [2021].f1.mp4",
+        ] {
+            assert!(is_ytdlp_work_file(Path::new(name)), "{name}");
+            let below = Path::new("root").join("youtube").join(name);
+            assert_eq!(kind_of(&below), None, "{name}");
+        }
+    }
+
+    /// D216 fails open: a file a person owns is claimed exactly as before,
+    /// however much its name looks like one of yt-dlp's.
+    #[test]
+    fn a_persons_file_that_looks_like_yt_dlps_is_claimed_as_before() {
+        for (name, kind) in [
+            // A language, a cut, a guest: a word after a bracket is not a
+            // format id, which begins with a digit.
+            ("Film [BluRay].fr.mkv", "video"),
+            ("Film [1080p].french.mkv", "video"),
+            ("Clip [v2].final.mp4", "video"),
+            ("Song [Live].feat.mp3", "audio"),
+            // No tag at all: a year, and a finished download.
+            ("Race [2021].mp4", "video"),
+            ("Song [abc123].mp3", "audio"),
+            ("Song [abc123].mp4", "video"),
+            // No id, and an id that does not stand directly before the tag.
+            ("notes.f137.mp4", "video"),
+            ("notes.temp.mp4", "video"),
+            ("Song [abc123] f137.mp4", "video"),
+            ("Song [abc123] live.f137.mp4", "video"),
+            ("Song [abc123] (1).temp.mp4", "video"),
+            ("Song (abc123).f137.mp4", "video"),
+            // Not an id as a download's name carries one.
+            ("Song [abc 123].f137.mp4", "video"),
+            ("Song [].temp.mp4", "video"),
+            // Not yt-dlp's spelling of the tag.
+            ("Song [abc123].F137.mp4", "video"),
+            ("Song [abc123].TEMP.mp4", "video"),
+            ("Song [abc123].f.mp4", "video"),
+            ("Song [abc123].f137 copy.mp4", "video"),
+            ("Song [abc123].temp2.mp4", "video"),
+            ("Song [abc123].tmp.mp4", "video"),
+            // The tag alone is a name like any other.
+            ("f137.mp4", "video"),
+            ("temp.mp3", "audio"),
+            // Left as it was: a format id that begins with a letter, and the
+            // app's own conversion scratch (D206).
+            ("Song [abc123].faud-English.mp4", "video"),
+            ("Song [abc123].part.mp3", "audio"),
+        ] {
+            assert!(!is_ytdlp_work_file(Path::new(name)), "{name}");
+            let below = Path::new("root").join("youtube").join(name);
+            assert_eq!(kind_of(&below), Some(kind), "{name}");
+        }
+    }
+
+    /// D216 for a click on a root, which asks about no job: the walk a scan
+    /// and the watch share, the watch's question about one path, and the
+    /// read that makes a row all leave a download's halves and scratch
+    /// alone, and take the whole files beside them. Nothing is deleted.
+    #[test]
+    fn a_walk_leaves_what_yt_dlp_is_still_making_where_it_is() {
+        let root = std::env::temp_dir().join("hp-walk-halves-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("youtube");
+        std::fs::create_dir_all(&dir).unwrap();
+        let making = [
+            "Song [abc123].f137.mp4",
+            "Song [abc123].f251.webm.part",
+            "Clip [def456].f399.mp4",
+            "Clip [def456].f251-10.webm",
+            "Clip [def456].temp.mp4",
+        ];
+        let whole = ["Film [BluRay].fr.mkv", "Whole [ghi789].mp4"];
+        for name in making.iter().chain(&whole) {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let mut walked: Vec<String> = media_files(&root)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        walked.sort();
+        assert_eq!(walked, whole);
+
+        for name in making {
+            let path = dir.join(name);
+            assert!(!claims(&path), "{name}");
+            assert!(Found::read(&root, &path, Some(1)).is_none(), "{name}");
+            assert!(path.is_file(), "{name} is still on disk");
+        }
+        for name in whole {
+            let path = dir.join(name);
+            assert!(claims(&path), "{name}");
+            assert!(Found::read(&root, &path, Some(1)).is_some(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
