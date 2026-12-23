@@ -19,12 +19,26 @@ fn table() -> Vec<(u32, u32)> {
     .collect()
 }
 
-/// The parent pid in a `/proc/<pid>/stat` line. The command name is in
+/// One number of a `/proc/<pid>/stat` line. The command name is in
 /// parentheses and may hold spaces and parentheses of its own, so the
-/// fields are counted from the last `)`: state, then the parent.
-fn parent_in_stat(stat: &str) -> Option<u32> {
+/// fields are counted from the last `)`: the state is the first.
+fn in_stat(stat: &str, nth: usize) -> Option<u64> {
     let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(1)?.parse().ok()
+    rest.split_whitespace().nth(nth)?.parse().ok()
+}
+
+/// The parent's pid.
+fn parent_in_stat(stat: &str) -> Option<u32> {
+    u32::try_from(in_stat(stat, 1)?).ok()
+}
+
+/// When a process was started, in ticks since the machine was: field 22 of
+/// `stat`, and the twentieth from the state. No clock set back moves it.
+fn started(pid: u32) -> Option<u64> {
+    in_stat(
+        &std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?,
+        19,
+    )
 }
 
 /// `pid` and everything it started, parents before children.
@@ -45,13 +59,28 @@ fn descendants(pid: u32, table: &[(u32, u32)]) -> Vec<u32> {
     tree
 }
 
-/// A program the app started, by its pid (D221). Nothing is held: the tree is
-/// looked for when it is to be ended, and a program that is let go runs on.
-pub struct Tree(pub u32);
+/// A program the app started (D221). Nothing is held: the tree is looked for
+/// when it is to be ended, and a program that is let go runs on. A pid is free
+/// again as soon as its program has ended and been waited for, so when it was
+/// started is kept with it, and a pid that has gone to another is let be.
+pub struct Tree {
+    pid: u32,
+    started: Option<u64>,
+}
+
+impl Tree {
+    /// For a program just started.
+    pub fn new(pid: u32) -> Tree {
+        let started = started(pid);
+        Tree { pid, started }
+    }
+}
 
 impl ProcessTree for Tree {
     fn end(&self) {
-        kill_tree(self.0)
+        if self.started.is_some() && started(self.pid) == self.started {
+            kill_tree(self.pid)
+        }
     }
 }
 
@@ -68,8 +97,8 @@ fn kill_tree(pid: u32) {
     for _ in 0..2 {
         for p in descendants(pid, &table()) {
             if !stopped.contains(&p) {
-                // SAFETY: a signal to a pid; the worst a stale pid gets is
-                // ESRCH.
+                // SAFETY: a signal to a pid that was in the table a moment
+                // ago, and stays there once it is stopped.
                 unsafe { libc::kill(p as libc::pid_t, libc::SIGSTOP) };
                 stopped.push(p);
             }
@@ -136,6 +165,32 @@ mod tests {
         );
         assert_eq!(parent_in_stat("1 (systemd) S 0 1 1 0"), Some(0));
         assert_eq!(parent_in_stat("garbage"), None);
+    }
+
+    /// D221: a pid is this program's for as long as it was started when this
+    /// program was. `sleep` stands in for whatever has the pid later.
+    #[test]
+    fn a_pid_that_has_gone_to_another_program_is_let_be() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let ours = Tree::new(child.id());
+        assert!(ours.started.is_some());
+        let stale = Tree {
+            started: ours.started.map(|t| t - 1),
+            ..ours
+        };
+        stale.end();
+        Tree {
+            started: None,
+            ..stale
+        }
+        .end();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(child.try_wait().unwrap().is_none(), "a stranger was ended");
+        Tree::new(child.id()).end();
+        assert!(!child.wait().unwrap().success());
     }
 
     #[test]

@@ -21,6 +21,7 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
     PROCESS_TERMINATE,
@@ -50,8 +51,20 @@ impl Process {
         let [mut made, mut left, mut kernel, mut user] = [FILETIME::default(); 4];
         // SAFETY: four times to fill, all of which outlive the call.
         unsafe { GetProcessTimes(self.0, &mut made, &mut left, &mut kernel, &mut user) }.ok()?;
-        Some(u64::from(made.dwHighDateTime) << 32 | u64::from(made.dwLowDateTime))
+        Some(ticks(made))
     }
+}
+
+fn ticks(t: FILETIME) -> u64 {
+    u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)
+}
+
+/// Whether a process started at `theirs`, whose parent had our child's
+/// number, was started by our child, itself started at `ours`: not before it,
+/// and not after `now`. The second is for a clock that has been set back: a
+/// program from before that says it was started later than it was.
+fn is_its_child(ours: Option<u64>, theirs: Option<u64>, now: u64) -> bool {
+    matches!((ours, theirs), (Some(ours), Some(theirs)) if (ours..=now).contains(&theirs))
 }
 
 impl Drop for Process {
@@ -119,7 +132,11 @@ impl Job {
             let Ok(theirs) = Process::open(child) else {
                 continue;
             };
-            if theirs.started() >= ours.started() && children_of(pid).contains(&child) {
+            // SAFETY: reads the clock.
+            let now = ticks(unsafe { GetSystemTimePreciseAsFileTime() });
+            if is_its_child(ours.started(), theirs.started(), now)
+                && children_of(pid).contains(&child)
+            {
                 // Refused for one the kernel has put in already.
                 let _ = job.take(&theirs);
             }
@@ -212,29 +229,62 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
     use windows::Win32::System::JobObjects::{
-        JobObjectBasicAccountingInformation, QueryInformationJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectBasicProcessIdList, QueryInformationJobObject,
     };
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    /// How many processes are in the job now.
-    fn alive(tree: &JobTree) -> u32 {
+    /// The programs in the job now, by file name. By name and not by number:
+    /// every console program started with no window has a `conhost.exe` of its
+    /// own in the job long before it starts anything itself.
+    fn alive(tree: &JobTree) -> Vec<String> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Pids {
+            assigned: u32,
+            listed: u32,
+            pids: [usize; 32],
+        }
         let job = tree.job.as_ref().expect("not in a job");
-        let mut said = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: the structure this class of information fills, with its
-        // size.
+        let mut said = Pids::default();
+        // SAFETY: the structure this class of information fills, with room
+        // for 32, and its size.
         unsafe {
             QueryInformationJobObject(
                 Some(job.0),
-                JobObjectBasicAccountingInformation,
+                JobObjectBasicProcessIdList,
                 (&raw mut said).cast(),
                 size_of_val(&said) as u32,
                 None,
             )
         }
         .unwrap();
-        said.ActiveProcesses
+        let listed = &said.pids[..said.listed as usize];
+        listed.iter().map(|pid| name_of(*pid as u32)).collect()
+    }
+
+    /// The file name of a program, or of one that has just gone, nothing.
+    fn name_of(pid: u32) -> String {
+        let Ok(process) = Process::open(pid) else {
+            return String::new();
+        };
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let into = windows::core::PWSTR(path.as_mut_ptr());
+        // SAFETY: the call is told how much room there is, and says how much
+        // it used.
+        let read =
+            unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, into, &mut len) };
+        if read.is_err() {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        path.rsplit('\\').next().unwrap_or_default().to_lowercase()
+    }
+
+    fn has(names: &[String], program: &str) -> bool {
+        names.iter().any(|n| n == program)
     }
 
     fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -274,13 +324,19 @@ mod tests {
         let mut ours = shell();
         let tree = JobTree::new(ours.id());
         go(&mut ours);
-        until("the shell never started its program", || alive(&tree) >= 2);
+        for tree in [&tree, &others] {
+            until("the shell never started its program", || {
+                has(&alive(tree), "ping.exe")
+            });
+        }
 
         tree.end();
         assert!(!ours.wait().unwrap().success());
-        until("what the shell started outlived it", || alive(&tree) == 0);
+        until("what the shell started outlived it", || {
+            alive(&tree).is_empty()
+        });
         assert!(other.try_wait().unwrap().is_none(), "another tree went too");
-        assert!(alive(&others) > 0, "another tree went too");
+        assert!(has(&alive(&others), "ping.exe"), "another tree went too");
 
         others.end();
         other.wait().unwrap();
@@ -293,13 +349,34 @@ mod tests {
         let mut ours = shell();
         go(&mut ours);
         until("the shell never started its program", || {
-            !children_of(ours.id()).is_empty()
+            children_of(ours.id())
+                .iter()
+                .any(|child| name_of(*child) == "ping.exe")
         });
         let tree = JobTree::new(ours.id());
-        assert!(alive(&tree) >= 2, "its program was left out of the job");
+        assert!(
+            has(&alive(&tree), "ping.exe"),
+            "its program was left out of the job"
+        );
         tree.end();
         ours.wait().unwrap();
-        until("what the shell started outlived it", || alive(&tree) == 0);
+        until("what the shell started outlived it", || {
+            alive(&tree).is_empty()
+        });
+    }
+
+    /// D221: a program that only has its number for a parent is left alone:
+    /// one started before ours was, one that says it was started after now,
+    /// which is a clock set back since, and one that says nothing.
+    #[test]
+    fn only_a_program_started_since_is_its_child() {
+        assert!(is_its_child(Some(100), Some(100), 100));
+        assert!(is_its_child(Some(100), Some(150), 200));
+        assert!(!is_its_child(Some(100), Some(99), 200));
+        assert!(!is_its_child(Some(100), Some(201), 200));
+        assert!(!is_its_child(Some(100), None, 200));
+        assert!(!is_its_child(None, Some(150), 200));
+        assert!(!is_its_child(None, None, 200));
     }
 
     /// D221: a tree nobody holds any more is ended. When the app goes, its
@@ -309,7 +386,9 @@ mod tests {
         let mut ours = shell();
         let tree = JobTree::new(ours.id());
         go(&mut ours);
-        until("the shell never started its program", || alive(&tree) >= 2);
+        until("the shell never started its program", || {
+            has(&alive(&tree), "ping.exe")
+        });
         drop(tree);
         until("it outlived the last hold on it", || {
             ours.try_wait().unwrap().is_some()
@@ -322,10 +401,10 @@ mod tests {
         assert!(exe.is_absolute() && exe.is_file(), "{}", exe.display());
     }
 
-    /// The real binary, as D117 asked for it: yt-dlp's bootloader is in the
-    /// job before it has started the process that downloads, and both are
-    /// ended. It is pointed at a port on this machine that takes the call and
-    /// never answers. `cargo test --lib -- --ignored the_real_yt_dlp`.
+    /// The real binary, as D117 asked for it: yt-dlp is two processes of one
+    /// name, the bootloader and the downloader it starts, and both are ended.
+    /// It is pointed at a port on this machine that takes the call and never
+    /// answers. `cargo test --lib -- --ignored --nocapture the_real_yt_dlp`.
     #[test]
     #[ignore = "runs the bundled yt-dlp, which CI does not fetch for its tests"]
     fn the_real_yt_dlp_is_two_processes_and_both_are_ended() {
@@ -343,11 +422,20 @@ mod tests {
             .spawn()
             .unwrap();
         let tree = JobTree::new(ytdlp.id());
-        until("the downloader never joined the job", || alive(&tree) >= 2);
+        until("the downloader never joined the job", || {
+            alive(&tree)
+                .iter()
+                .filter(|n| n.starts_with("yt-dlp"))
+                .count()
+                == 2
+        });
+        let names = alive(&tree);
         let pressed = Instant::now();
         tree.end();
         ytdlp.wait().unwrap();
-        until("the downloader outlived the kill", || alive(&tree) == 0);
-        println!("both ended in {:?}", pressed.elapsed());
+        until("the downloader outlived the kill", || {
+            alive(&tree).is_empty()
+        });
+        println!("{names:?} ended in {:?}", pressed.elapsed());
     }
 }
