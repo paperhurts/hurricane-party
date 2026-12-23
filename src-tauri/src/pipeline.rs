@@ -36,6 +36,10 @@ pub enum PipelineError {
     MissingOutput(String),
     #[error("{0}")]
     BadUrl(String),
+    /// The link is a channel, an album or a playlist, and a job is one video
+    /// (D222).
+    #[error("This link is a whole list{}, not one video, so nothing was downloaded. Paste the link of the one you want from it. A YouTube playlist can be picked from: paste its own link, the one with list= in it.", .0.as_deref().map(|t| format!(", \"{t}\"")).unwrap_or_default())]
+    WholeList(Option<String>),
     #[error("{0}")]
     Io(String),
     /// The job was paused or cancelled, and its run found that out between
@@ -1183,10 +1187,14 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
     );
 
     let mut args = ytdlp_base(app);
-    // `--` ends option parsing: everything after it is a positional argument.
+    // Two entries are enough to know a list by (D222), and a channel can have
+    // thousands. `--` ends option parsing: everything after it is a
+    // positional argument.
     args.extend([
         "-J".to_string(),
         "--flat-playlist".into(),
+        "--playlist-items".into(),
+        "1:2".into(),
         "--".into(),
         url.to_string(),
     ]);
@@ -1225,15 +1233,28 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
     let v: serde_json::Value =
         serde_json::from_str(json.trim()).map_err(|e| PipelineError::Metadata(e.to_string()))?;
 
-    // A playlist URL yields entries[]; v0.1 takes the first and moves on.
-    // Selecting from the list is v0.2's job (architecture.md phase 1).
-    let node = v
-        .get("entries")
-        .and_then(|e| e.as_array())
-        .and_then(|a| a.first())
-        .unwrap_or(&v);
+    probed_from(one_video(&v)?)
+}
 
-    probed_from(node)
+/// The one video a probe's answer is about, or the refusal of a link that is
+/// a list of them (D222).
+///
+/// Told by the answer, never by how the link is spelled: a channel, an album
+/// or a set has no `list=` in it, `--no-playlist` does not reduce it, and
+/// yt-dlp downloaded all of it under one row, of which the first was recorded.
+/// A page that holds one video and no more is often answered as a list of
+/// one, and that one is what the link is.
+fn one_video(v: &serde_json::Value) -> Result<&serde_json::Value> {
+    let Some(entries) = v.get("entries").and_then(|e| e.as_array()) else {
+        return Ok(v);
+    };
+    match entries.as_slice() {
+        // A channel with one tab is a list with one list in it.
+        [only] if only.get("entries").is_none() => Ok(only),
+        _ => Err(PipelineError::WholeList(
+            v.get("title").and_then(|t| t.as_str()).map(str::to_string),
+        )),
+    }
 }
 
 /// What a download is called and who it is by (#156, D134), from one video's
@@ -1623,7 +1644,11 @@ async fn download_media(
         "--convert-thumbnails".into(),
         "jpg".into(),
         "--continue".into(), // D26: resume, don't restart
-        "--newline".into(),  // without this every progress line concatenates
+        // A link answered as a list of one is that one (`one_video`), and
+        // stays it if the list has grown since.
+        "--playlist-items".into(),
+        "1".into(),
+        "--newline".into(), // without this every progress line concatenates
         "--progress-template".into(),
         "download:HPPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|\
          %(progress.speed)s|%(progress.eta)s|%(progress.status)s"
@@ -3005,6 +3030,38 @@ mod tests {
         // No query at all is a plain URL, which is a job like any other.
         assert!(names_a_video("https://example.com/song.mp3"));
         assert!(!names_a_video("https://www.youtube.com/watch?v=&list=PL1"));
+    }
+
+    /// D222: a link is one job only when yt-dlp's answer is one video. The
+    /// shapes are the bundled binary's (2026.08.19), asked with the probe's
+    /// own arguments of a feed and of pages served on this machine; a
+    /// channel's tabs are as one was answered when the fault was found.
+    #[test]
+    fn a_link_that_is_a_list_is_not_one_job() {
+        let feed = |entries: serde_json::Value| serde_json::json!({"_type": "playlist", "id": "feed", "title": "A feed", "entries": entries});
+        let item = |id: &str| serde_json::json!({"_type": "url_transparent", "id": id, "url": "http://127.0.0.1/one.mp4", "title": "One"});
+
+        let video = serde_json::json!({"_type": "video", "id": "abc", "title": "One"});
+        assert_eq!(one_video(&video).unwrap()["id"], "abc");
+        let one = feed(serde_json::json!([item("def")]));
+        assert_eq!(one_video(&one).unwrap()["id"], "def");
+
+        for list in [
+            feed(serde_json::json!([item("a"), item("b")])),
+            feed(serde_json::json!([])),
+            // A bare channel: its tabs, each a list.
+            feed(serde_json::json!([feed(serde_json::json!([item("a")]))])),
+        ] {
+            let said = one_video(&list).unwrap_err();
+            assert!(!said.is_offline());
+            let said = said.to_string();
+            assert!(
+                said.contains("a whole list, \"A feed\", not one video"),
+                "{said}"
+            );
+        }
+        let nameless = PipelineError::WholeList(None).to_string();
+        assert!(nameless.starts_with("This link is a whole list, not one video"));
     }
 
     #[test]
