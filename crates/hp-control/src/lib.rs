@@ -26,6 +26,11 @@ pub use viz::{Depth, Frame, Include, VizParams};
 /// guessing at what a future client meant.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// The longest line a client may send, in bytes, its newline left out
+/// (D219). Many times the longest request there is a use for; without it, a
+/// client that never ended its line had the player keep all of it.
+pub const MAX_LINE: usize = 64 * 1024;
+
 /// The control pipe, by its Windows name. Not `cfg`-gated: a name is a
 /// string on every platform, and the app selects its transport behind
 /// `platform/pipe.rs`, so this crate carries no platform conditionals at all

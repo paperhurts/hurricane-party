@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 /// The fastest a client hears a drag.
-const EVERY: Duration = Duration::from_millis(50);
+pub(crate) const EVERY: Duration = Duration::from_millis(50);
 
 /// The decorated windows a companion may also stand on (#181, the owner's
 /// call). Listed while they exist; never bonded.

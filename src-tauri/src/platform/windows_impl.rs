@@ -216,6 +216,10 @@ impl WindowPlatform for Win32Platform {
         }
     }
 
+    fn own_pages(&self) -> &'static str {
+        "http://tauri.localhost"
+    }
+
     fn is_minimized(&self, w: NativeWindow) -> bool {
         // SAFETY: a state query on a window handle; no message is sent.
         unsafe { IsIconic(hwnd(w)) }.as_bool()

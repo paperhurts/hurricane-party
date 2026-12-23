@@ -206,6 +206,13 @@ pub trait WindowPlatform: Send + Sync {
         false
     }
 
+    /// D219: the address the webview is given for the app's own pages.
+    /// WebView2 has no schemes of an app's own, so there Tauri answers for a
+    /// host that exists nowhere; elsewhere it has a scheme.
+    fn own_pages(&self) -> &'static str {
+        "tauri://localhost"
+    }
+
     /// D117, D221: hold a program the app has just started, so that it
     /// **and every process it starts** can be ended together.
     ///

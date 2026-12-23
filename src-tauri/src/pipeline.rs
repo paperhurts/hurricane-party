@@ -463,15 +463,40 @@ pub struct CookieSource {
     pub spec: String,
 }
 
+/// Where one machine's browsers keep their profiles, and where a cookie
+/// database is copied to be looked at. Handed to what reads them and not
+/// looked up there, so a test reads a tree of its own and never the profiles
+/// of whoever runs it (D219).
+struct Browsers {
+    /// `%LOCALAPPDATA%`, which every Chromium browser keeps its own under.
+    local: Option<PathBuf>,
+    firefox: Vec<PathBuf>,
+    tmp: PathBuf,
+}
+
+impl Browsers {
+    fn of_this_machine() -> Self {
+        Self {
+            local: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            firefox: firefox_roots(),
+            tmp: std::env::temp_dir(),
+        }
+    }
+}
+
 /// Every profile of every browser installed, in the order `BROWSERS` lists
 /// them (D115). Directory listings and one small JSON file: no cookie
 /// database is opened, and no cookie is read.
 pub fn cookie_sources() -> Vec<CookieSource> {
+    sources_of(&Browsers::of_this_machine())
+}
+
+fn sources_of(on: &Browsers) -> Vec<CookieSource> {
     let mut out = Vec::new();
     for browser in BROWSERS {
         match browser {
-            "firefox" => out.extend(firefox_profiles()),
-            _ => out.extend(chromium_profiles(browser)),
+            "firefox" => out.extend(firefox_profiles(on)),
+            _ => out.extend(chromium_profiles(on, browser)),
         }
     }
     out
@@ -498,8 +523,8 @@ fn source(browser: &str, profile: Option<String>, name: Option<String>) -> Cooki
 /// Chromium keeps one folder per profile under `User Data`, and the display
 /// names in `Local State`. A profile with no `Cookies` file has never stored
 /// one, so it is not a source.
-fn chromium_profiles(browser: &str) -> Vec<CookieSource> {
-    let Some(root) = chromium_root(browser) else {
+fn chromium_profiles(on: &Browsers, browser: &str) -> Vec<CookieSource> {
+    let Some(root) = chromium_root(on, browser) else {
         return Vec::new();
     };
     let names: std::collections::HashMap<String, String> =
@@ -539,8 +564,8 @@ fn chromium_profiles(browser: &str) -> Vec<CookieSource> {
     found
 }
 
-fn chromium_root(browser: &str) -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+fn chromium_root(on: &Browsers, browser: &str) -> Option<PathBuf> {
+    let local = on.local.as_ref()?;
     let rel = match browser {
         "chrome" => r"Google\Chrome\User Data",
         "chromium" => r"Chromium\User Data",
@@ -556,12 +581,12 @@ fn chromium_root(browser: &str) -> Option<PathBuf> {
 
 /// Firefox lists its profiles in `profiles.ini`, by name and path. yt-dlp
 /// takes either; the name is what a person recognises.
-fn firefox_profiles() -> Vec<CookieSource> {
-    firefox_roots()
-        .into_iter()
+fn firefox_profiles(on: &Browsers) -> Vec<CookieSource> {
+    on.firefox
+        .iter()
         .filter_map(|root| {
             let ini = std::fs::read_to_string(root.join("profiles.ini")).ok()?;
-            Some(profiles_in(&ini, &root))
+            Some(profiles_in(&ini, root))
         })
         .flatten()
         .filter(|(_, dir)| dir.join("cookies.sqlite").is_file())
@@ -633,7 +658,7 @@ fn profiles_in(ini: &str, root: &Path) -> Vec<(String, PathBuf)> {
 
 /// The cookie database behind one source, and the query that lists the names
 /// in it for youtube.com. Firefox and Chromium keep different schemas.
-fn store_db(s: &CookieSource) -> Option<(PathBuf, &'static str)> {
+fn store_db(on: &Browsers, s: &CookieSource) -> Option<(PathBuf, &'static str)> {
     if s.browser == "firefox" {
         let dir = PathBuf::from(s.profile.as_deref()?);
         let db = dir.join("cookies.sqlite");
@@ -642,7 +667,7 @@ fn store_db(s: &CookieSource) -> Option<(PathBuf, &'static str)> {
             "SELECT name FROM moz_cookies WHERE host LIKE '%youtube.com'",
         ));
     }
-    let root = chromium_root(&s.browser)?;
+    let root = chromium_root(on, &s.browser)?;
     let prof = root.join(s.profile.as_deref()?);
     // Chromium moved the file under `Network/` and older profiles still have
     // it beside the rest.
@@ -666,15 +691,23 @@ fn store_db(s: &CookieSource) -> Option<(PathBuf, &'static str)> {
 /// deletes the copy. No cookie value is read, nothing is kept, and a store
 /// that will not copy is skipped rather than guessed at.
 pub fn stores_with_session() -> Vec<String> {
+    signed_in_on(&Browsers::of_this_machine())
+}
+
+fn signed_in_on(on: &Browsers) -> Vec<String> {
     const SESSION: [&str; 3] = ["SID", "__Secure-1PSID", "LOGIN_INFO"];
-    let tmp = std::env::temp_dir();
     let mut out = Vec::new();
-    for (i, s) in cookie_sources().into_iter().enumerate() {
-        let Some((db, query)) = store_db(&s) else {
+    for (i, s) in sources_of(on).into_iter().enumerate() {
+        let Some((db, query)) = store_db(on, &s) else {
             continue;
         };
-        let copy = tmp.join(format!("hp-cookie-peek-{}-{i}.db", std::process::id()));
+        let copy = on
+            .tmp
+            .join(format!("hp-cookie-peek-{}-{i}.db", std::process::id()));
         if std::fs::copy(&db, &copy).is_err() {
+            // A copy that stopped part way is part of a cookie database, and
+            // goes the same way as a whole one.
+            let _ = std::fs::remove_file(&copy);
             continue;
         }
         let found = rusqlite::Connection::open(&copy)
@@ -3221,26 +3254,88 @@ mod tests {
         assert_eq!(probe.items[0].title, "One");
     }
 
+    /// A machine of the test's own (D219): a tree of made-up browser profiles
+    /// under one temp folder. Firefox and the second Chrome profile hold a
+    /// sign-in; the others hold cookies and no sign-in, or a file that is no
+    /// database, or no cookies at all.
+    fn made_up_browsers(what: &str) -> (PathBuf, Browsers) {
+        let dir = std::env::temp_dir().join(format!("hp-browsers-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let local = dir.join("local");
+        let firefox = dir.join("firefox");
+        let tmp = dir.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = |path: PathBuf, table: &str, host: &str, cookies: &[(&str, &str)]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("CREATE TABLE {table} ({host} TEXT, name TEXT)"))
+                .unwrap();
+            for (from, name) in cookies {
+                conn.execute(
+                    &format!("INSERT INTO {table} VALUES (?1, ?2)"),
+                    [from, name],
+                )
+                .unwrap();
+            }
+        };
+
+        let chrome = local.join(r"Google\Chrome\User Data");
+        store(
+            chrome.join("Default").join("Network").join("Cookies"),
+            "cookies",
+            "host_key",
+            &[(".youtube.com", "PREF"), (".example.com", "SID")],
+        );
+        // The older place, beside the rest of the profile.
+        store(
+            chrome.join("Profile 1").join("Cookies"),
+            "cookies",
+            "host_key",
+            &[(".youtube.com", "__Secure-1PSID")],
+        );
+        std::fs::create_dir_all(chrome.join("Profile 2")).unwrap();
+        std::fs::write(
+            chrome.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"First"},"Profile 1":{"name":"Second"}}}}"#,
+        )
+        .unwrap();
+        let edge = local.join(r"Microsoft\Edge\User Data").join("Default");
+        std::fs::create_dir_all(&edge).unwrap();
+        std::fs::write(edge.join("Cookies"), b"not a database").unwrap();
+
+        store(
+            firefox
+                .join("Profiles")
+                .join("ab12.main")
+                .join("cookies.sqlite"),
+            "moz_cookies",
+            "host",
+            &[(".youtube.com", "LOGIN_INFO")],
+        );
+        std::fs::create_dir_all(firefox.join("Profiles").join("cd34.bare")).unwrap();
+        std::fs::write(
+            firefox.join("profiles.ini"),
+            "[Profile0]\nName=main\nIsRelative=1\nPath=Profiles/ab12.main\n\n[Profile1]\nName=bare\nIsRelative=1\nPath=Profiles/cd34.bare\n",
+        )
+        .unwrap();
+        let on = Browsers {
+            local: Some(local),
+            // The second is a place this install never used.
+            firefox: vec![firefox, dir.join("nowhere")],
+            tmp,
+        };
+        (dir, on)
+    }
+
     #[test]
-    fn looking_for_a_sign_in_elsewhere_names_only_known_stores() {
-        // Whatever this machine holds, every answer is the label of a store
-        // `cookie_sources` offers — never a path, never a cookie (D115).
-        let labels: Vec<String> = cookie_sources().into_iter().map(|s| s.label).collect();
-        let found = stores_with_session();
-        for l in &found {
-            assert!(labels.contains(l), "{l}");
-        }
+    fn looking_for_a_sign_in_elsewhere_names_the_stores_that_hold_one() {
+        let (dir, on) = made_up_browsers("signed-in");
+        // Every answer is the label of a store the picker offers: never a
+        // path, never a cookie (D115).
+        assert_eq!(signed_in_on(&on), ["firefox — main", "chrome — Second"]);
         // And it leaves nothing behind in the temporary directory.
-        let left = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("hp-cookie-peek-{}-", std::process::id()))
-            })
-            .count();
-        assert_eq!(left, 0);
+        assert_eq!(std::fs::read_dir(&on.tmp).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -3306,16 +3401,30 @@ mod tests {
     }
 
     #[test]
-    fn every_source_this_machine_offers_names_a_browser_on_the_list() {
-        // Whatever is installed here, nothing invented reaches argv: a spec is
+    fn every_source_offered_names_a_browser_on_the_list() {
+        let (dir, on) = made_up_browsers("offered");
+        let offered = sources_of(&on);
+        // A profile with no cookie store is not one of them.
+        let labels: Vec<&str> = offered.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "firefox — main",
+                "chrome — First",
+                "chrome — Second",
+                "edge — Default"
+            ]
+        );
+        // Whatever is installed, nothing invented reaches argv: a spec is
         // always "<browser>" or "<browser>:<profile>" with the browser on the
         // allowlist (D115).
-        for s in cookie_sources() {
+        for s in &offered {
             assert!(BROWSERS.contains(&s.browser.as_str()), "{}", s.browser);
             let head = s.spec.split(':').next().unwrap();
             assert_eq!(head, s.browser);
-            assert!(!s.label.is_empty());
         }
+        assert_eq!(offered[2].spec, "chrome:Profile 1");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
