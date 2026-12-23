@@ -109,9 +109,10 @@ mod imp {
     /// could listen to what is played, and hold open the instance a client is
     /// about to be given.
     ///
-    /// `FA` holds the right to make further instances of the name, so that is
-    /// this user's alone as well: nobody else can put a server of their own
-    /// behind it.
+    /// Windows keeps one set of rights to a name, the first instance's, and
+    /// does not look at what a later one asks for. `FA` holds the right to
+    /// make those, so that is this user's alone as well: nobody else can put a
+    /// server of their own behind it.
     pub(super) fn only_me() -> io::Result<String> {
         Ok(format!("D:P(A;;FA;;;{})", me()?))
     }
@@ -473,12 +474,17 @@ mod windows_tests {
         });
     }
 
+    /// Asked of the first instance, whose rights are the name's: one made
+    /// later with Windows' default rights, by whatever program of this user's,
+    /// has the same.
     #[test]
-    fn every_instance_names_this_user_and_nobody_else() {
+    fn a_pipe_lets_in_this_user_and_nobody_else() {
         run(async {
             let n = name("who");
             let first = imp::instance(&n, ListenOptions::default(), true).unwrap();
-            let next = imp::instance(&n, ListenOptions::default(), false).unwrap();
+            let next = tokio::net::windows::named_pipe::ServerOptions::new()
+                .create(&n)
+                .unwrap();
             // One entry, and it is an account of this machine's or its
             // domain's (`5-21`) or of Entra's (`12-1`), never a group's.
             let asked = imp::only_me().unwrap();
