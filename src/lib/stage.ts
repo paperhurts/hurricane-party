@@ -2,7 +2,7 @@
 // The machine can take that context away at any time: a driver update or
 // reset, a laptop waking, a graphics process that restarts. Every program and
 // texture goes with it, and it comes back only to a page that asked for it, so
-// a window left open through one would sit black until it was closed. Here the
+// a window left open through one would sit blank until it was closed. Here the
 // styles are built again when it returns, wearing what they wore.
 
 import type { Visual } from "./gl";
