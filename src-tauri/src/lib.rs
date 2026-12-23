@@ -1160,12 +1160,15 @@ async fn set_ffmpeg(app: AppHandle, path: String) -> Result<String, String> {
         pipeline::named_like_ffmpeg(&named)?;
         let ask = |flag: &'static str| {
             let cmd = app.shell().command(&pb).args(["-hide_banner", flag]);
+            let app = app.clone();
             async move {
                 use tauri_plugin_shell::process::CommandEvent;
+                let closing = || "the app is closing".to_string();
+                let starting = jobs::starting(&app).ok_or_else(closing)?;
                 let (mut rx, child) = cmd.spawn().map_err(|e| format!("it would not run: {e}"))?;
                 // With whatever it starts (D221): a package manager's ffmpeg
                 // is often a small program that starts the real one.
-                let child = jobs::Child::new(child);
+                let held = jobs::Reading::of(&app, child, starting).ok_or_else(closing)?;
                 let mut out = Vec::new();
                 // An ffmpeg answers these in well under a second. One that
                 // has not answered in ten is not one to keep, and is stopped.
@@ -1185,7 +1188,7 @@ async fn set_ffmpeg(app: AppHandle, path: String) -> Result<String, String> {
                     .await
                     .is_err()
                 {
-                    jobs::kill(child);
+                    held.end();
                     return Err("it did not answer within ten seconds".to_string());
                 }
                 Ok(String::from_utf8_lossy(&out).into_owned())
@@ -2127,11 +2130,9 @@ pub fn run() {
             }
 
             let handle = app.handle().clone();
-            let path = handle
-                .path()
-                .app_data_dir()
-                .expect("no app data dir")
-                .join("hurricane-party.db");
+            let data = handle.path().app_data_dir().expect("no app data dir");
+            pipeline::forget_cookie_read(&data);
+            let path = data.join("hurricane-party.db");
             let mut conn = db::open(&path).expect("couldn't open the database");
 
             // D10: anything that was mid-flight when the process died goes back

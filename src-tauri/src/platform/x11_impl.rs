@@ -315,7 +315,7 @@ impl WindowPlatform for X11Platform {
     }
 
     fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {
-        Box::new(procs::Tree(pid))
+        Box::new(procs::Tree::new(pid))
     }
 
     fn spawn_quiet(
