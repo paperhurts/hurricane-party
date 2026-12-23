@@ -310,6 +310,8 @@
 
   /** Let go of the track: the library removed it (#78), here or from its own window. */
   function unload() {
+    // Said here: emptying the element takes its `pause` event with it (#88).
+    graph?.idle();
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
