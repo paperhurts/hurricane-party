@@ -14,12 +14,19 @@
 //!     library root rather than trusting its caller.
 //!   - **`prune`**: every row under one root whose file is no longer there. A
 //!     rescan counts them; this is the "yes, drop them" that follows.
+//!
+//! Each of them has something to ask the disk, and a disk can take its time.
+//! So each reads its rows, lets the database go, asks, and takes it again to
+//! write, looking each row up once more as it does: what the asking was about
+//! may have changed while it waited (D218).
 
-use crate::db::DbError;
+use crate::db::{Db, DbError};
+use crate::drives;
 use crate::playlist;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Removed {
@@ -37,14 +44,23 @@ struct Row {
     title: String,
     root_id: i64,
     root: String,
+    /// The drive its root remembers, for asking whether the root is there.
+    volume: Option<String>,
     relpath: String,
     filesize: Option<i64>,
+}
+
+impl Row {
+    /// The absolute path, rebuilt the way `playlist::MediaRow` does.
+    fn path(&self) -> PathBuf {
+        Path::new(&self.root).join(&self.relpath)
+    }
 }
 
 fn lookup(conn: &Connection, id: i64) -> Result<Option<Row>, DbError> {
     Ok(conn
         .query_row(
-            "SELECT m.title, m.root_id, r.path, m.relpath, m.filesize FROM media m
+            "SELECT m.title, m.root_id, r.path, r.volume, m.relpath, m.filesize FROM media m
              JOIN library_roots r ON r.id = m.root_id WHERE m.id = ?1",
             [id],
             |r| {
@@ -52,23 +68,72 @@ fn lookup(conn: &Connection, id: i64) -> Result<Option<Row>, DbError> {
                     title: r.get(0)?,
                     root_id: r.get(1)?,
                     root: r.get(2)?,
-                    relpath: r.get(3)?,
-                    filesize: r.get(4)?,
+                    volume: r.get(3)?,
+                    relpath: r.get(4)?,
+                    filesize: r.get(5)?,
                 })
             },
         )
         .optional()?)
 }
 
-fn remove_in(tx: &Transaction, id: i64) -> Result<Removed, DbError> {
+/// What the disk says of a track's file.
+enum OnDisk {
+    /// A file, of this many bytes.
+    File(i64),
+    /// Not there, under a root that is, or something else is at the path.
+    Gone,
+    /// Its drive is out (D28, D143), or it cannot be read: away, not gone.
+    Away,
+}
+
+/// Ask the disk about each row's file, by its path. It may wait on a drive,
+/// so the database is let go of first (D218).
+///
+/// A root is asked before its files, so a server that has gone is waited for
+/// once and not once for each of them. It is asked again after a file that is
+/// not there, so a drive pulled part way through has files that are away.
+fn on_disk(rows: &[Row]) -> HashMap<PathBuf, OnDisk> {
+    let mut there: HashMap<&str, bool> = HashMap::new();
+    let mut files = HashMap::new();
+    for row in rows {
+        let ask = || drives::here(&row.root, row.volume.as_deref());
+        let at = row.path();
+        let found = if !*there.entry(&row.root).or_insert_with(ask) {
+            OnDisk::Away
+        } else {
+            match std::fs::metadata(&at) {
+                Ok(m) if m.is_file() => OnDisk::File(m.len() as i64),
+                Ok(_) => OnDisk::Gone,
+                Err(e) => {
+                    let still = ask();
+                    there.insert(&row.root, still);
+                    if e.kind() == std::io::ErrorKind::NotFound && still {
+                        OnDisk::Gone
+                    } else {
+                        OnDisk::Away
+                    }
+                }
+            }
+        };
+        files.insert(at, found);
+    }
+    files
+}
+
+/// Take a row out. `files` is what the disk said of its file, asked before
+/// the transaction: a row whose file was not asked about, because its root
+/// has moved since (D143), counts as away.
+fn remove_in(
+    tx: &Transaction,
+    id: i64,
+    files: &HashMap<PathBuf, OnDisk>,
+) -> Result<Removed, DbError> {
     let Some(row) = lookup(tx, id)? else {
         return Err(DbError::Io(format!("track {id} is not in the library")));
     };
-    // The absolute path, rebuilt the way `playlist::MediaRow` does.
-    let path = Path::new(&row.root)
-        .join(&row.relpath)
-        .to_string_lossy()
-        .to_string();
+    let at = row.path();
+    let path = at.to_string_lossy().to_string();
     // Which lists lose a member, asked before the cascade takes the evidence.
     let lists: Vec<i64> = {
         let mut st =
@@ -84,7 +149,7 @@ fn remove_in(tx: &Transaction, id: i64) -> Result<Removed, DbError> {
     }
     // In the transaction that takes the row, so a checked selection is
     // remembered all or nothing with it (D84).
-    remember(tx, &row)?;
+    remember(tx, &row, files.get(&at).unwrap_or(&OnDisk::Away))?;
     let title = row.title;
     // Every row that leaves is on the record. A library is the user's, and
     // "where did that row go?" deserves an answer from the log, not a guess.
@@ -99,21 +164,17 @@ fn remove_in(tx: &Transaction, id: i64) -> Result<Removed, DbError> {
 /// The size is the file's on disk, never the row's while the file can be
 /// read: a row's size can be stale, and the watch would then take the file
 /// for one that had changed.
-fn remember(tx: &Connection, row: &Row) -> Result<(), DbError> {
-    let at = Path::new(&row.root).join(&row.relpath);
-    let size = match std::fs::metadata(&at) {
-        Ok(m) if m.is_file() => Some(m.len() as i64),
-        // Something else is at the path: no file to keep out.
-        Ok(_) => None,
-        // Gone from a root that is there: nothing to keep out, and the same
-        // file put back is a file that appears (D137). The root is asked by
-        // its folder, as `missing` and `forget_gone` ask it, and the three
-        // change together: the empty folder a drive leaves where it was
-        // mounted by hand (#275) lands here, as a root whose file has gone,
-        // and not in the arm below (D213, What it costs).
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && Path::new(&row.root).is_dir() => None,
-        // Its drive is out (D28, D143), or it cannot be read: away, not gone.
-        Err(_) => row.filesize,
+fn remember(tx: &Connection, row: &Row, file: &OnDisk) -> Result<(), DbError> {
+    let size = match file {
+        OnDisk::File(size) => Some(*size),
+        // Nothing to keep out, and the same file put back is a file that
+        // appears (D137). Whether the root is there is `drives::here`'s to
+        // say, for this as for `missing` and `forget_gone`: the empty folder
+        // a drive leaves where it was mounted by hand (#275) is, today, a
+        // root whose file has gone, and not one that is away (D213, What it
+        // costs).
+        OnDisk::Gone => None,
+        OnDisk::Away => row.filesize,
     };
     match size {
         Some(size) => tx.execute(
@@ -147,50 +208,74 @@ pub fn removed_size(
 }
 
 /// Remove one row. The file stays.
-pub fn remove(conn: &mut Connection, id: i64) -> Result<Removed, DbError> {
-    let tx = conn.transaction()?;
-    let removed = remove_in(&tx, id)?;
-    tx.commit()?;
-    Ok(removed)
+pub fn remove(db: &Db, id: i64) -> Result<Removed, DbError> {
+    // One id in, one row out, or an error.
+    Ok(remove_many(db, &[id])?.remove(0))
 }
 
 /// Remove a checked selection, all or nothing (D84). The files stay.
-pub fn remove_many(conn: &mut Connection, ids: &[i64]) -> Result<Vec<Removed>, DbError> {
+pub fn remove_many(db: &Db, ids: &[i64]) -> Result<Vec<Removed>, DbError> {
+    let rows: Vec<Row> = {
+        let conn = db.0.lock().unwrap();
+        let rows = ids.iter().map(|id| lookup(&conn, *id));
+        rows.filter_map(Result::transpose)
+            .collect::<Result<_, _>>()?
+    };
+    let files = on_disk(&rows);
+
+    let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction()?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        out.push(remove_in(&tx, *id)?);
+        out.push(remove_in(&tx, *id, &files)?);
     }
     tx.commit()?;
     Ok(out)
 }
 
-/// Ids of the rows under `root_id` whose files are not on disk.
+/// A root's folder, and the drive it remembers.
+fn root_at(conn: &Connection, root_id: i64) -> Result<Option<(String, Option<String>)>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT path, volume FROM library_roots WHERE id = ?1",
+            [root_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// The rows under `root_id` whose files are not on disk, as id and relpath.
 ///
 /// A missing *root* is not a missing file (D28: the drive is unplugged, the
-/// library is fine), so a root that is not a directory reports nothing rather
-/// than everything. `remember` and `forget_gone` ask a root the same way
-/// (D213), so a change to how it is asked here is a change to them.
-pub fn missing(conn: &Connection, root_id: i64) -> Result<Vec<i64>, DbError> {
-    let root: Option<String> = conn
-        .query_row(
-            "SELECT path FROM library_roots WHERE id = ?1",
-            [root_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(root) = root.filter(|p| Path::new(p).is_dir()) else {
-        return Ok(Vec::new());
+/// library is fine), so a root that is not there reports nothing rather than
+/// everything. It is asked before its files and again after them, so a drive
+/// pulled while they were asked about reports nothing either.
+pub fn missing(db: &Db, root_id: i64) -> Result<Vec<(i64, String)>, DbError> {
+    let (root, volume, rows) = {
+        let conn = db.0.lock().unwrap();
+        let Some((root, volume)) = root_at(&conn, root_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut st =
+            conn.prepare("SELECT id, relpath FROM media WHERE root_id = ?1 ORDER BY id")?;
+        let rows = st.query_map([root_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let rows: Vec<(i64, String)> = rows.filter_map(|r| r.ok()).collect();
+        (root, volume, rows)
     };
-    let mut st = conn.prepare("SELECT id, relpath FROM media WHERE root_id = ?1 ORDER BY id")?;
-    let rows = st.query_map([root_id], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-    })?;
-    Ok(rows
-        .filter_map(|r| r.ok())
+    let there = || drives::here(&root, volume.as_deref());
+    if !there() {
+        return Ok(Vec::new());
+    }
+    let gone: Vec<(i64, String)> = rows
+        .into_iter()
         .filter(|(_, rel)| !Path::new(&root).join(rel).is_file())
-        .map(|(id, _)| id)
-        .collect())
+        .collect();
+    if !gone.is_empty() && !there() {
+        return Ok(Vec::new());
+    }
+    Ok(gone)
 }
 
 /// Forget the removals under `root_id` whose files have gone (D213), so the
@@ -201,51 +286,77 @@ pub fn missing(conn: &Connection, root_id: i64) -> Result<Vec<i64>, DbError> {
 /// files, so a drive pulled part way through forgets nothing (D28).
 ///
 /// It is asked about now, not about what happened: a file that left and is
-/// back by the time this runs keeps its record, whatever else has gone.
-pub fn forget_gone(conn: &Connection, root_id: i64) -> Result<usize, DbError> {
-    let root: Option<String> = conn
-        .query_row(
-            "SELECT path FROM library_roots WHERE id = ?1",
-            [root_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(root) = root else {
-        return Ok(0);
+/// back by the time this runs keeps its record, whatever else has gone. A
+/// removal made while the disk was being asked, of another file at that
+/// path, is not the one that was asked about, and stays.
+pub fn forget_gone(db: &Db, root_id: i64) -> Result<usize, DbError> {
+    let (root, volume, kept) = {
+        let conn = db.0.lock().unwrap();
+        let Some((root, volume)) = root_at(&conn, root_id)? else {
+            return Ok(0);
+        };
+        let mut st = conn.prepare("SELECT relpath, filesize FROM removed WHERE root_id = ?1")?;
+        let rows = st.query_map([root_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let kept: Vec<(String, i64)> = rows.filter_map(|r| r.ok()).collect();
+        (root, volume, kept)
     };
-    let gone: Vec<String> = {
-        let mut st = conn.prepare("SELECT relpath FROM removed WHERE root_id = ?1")?;
-        let rows = st.query_map([root_id], |r| r.get::<_, String>(0))?;
-        rows.filter_map(|r| r.ok())
-            // `Ok(false)` alone: a file that cannot be asked about is not gone.
-            .filter(|rel| matches!(Path::new(&root).join(rel).try_exists(), Ok(false)))
-            .collect()
-    };
-    if gone.is_empty() || !Path::new(&root).is_dir() {
+    let gone: Vec<(String, i64)> = kept
+        .into_iter()
+        // `Ok(false)` alone: a file that cannot be asked about is not gone.
+        .filter(|(rel, _)| matches!(Path::new(&root).join(rel).try_exists(), Ok(false)))
+        .collect();
+    if gone.is_empty() || !drives::here(&root, volume.as_deref()) {
         return Ok(0);
     }
-    for rel in &gone {
-        conn.execute(
-            "DELETE FROM removed WHERE root_id = ?1 AND relpath = ?2",
-            rusqlite::params![root_id, rel],
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction()?;
+    let mut forgotten = 0;
+    for (rel, size) in &gone {
+        forgotten += tx.execute(
+            "DELETE FROM removed WHERE root_id = ?1 AND relpath = ?2 AND filesize = ?3",
+            rusqlite::params![root_id, rel, size],
         )?;
     }
-    Ok(gone.len())
+    tx.commit()?;
+    Ok(forgotten)
 }
 
 /// Drop every row under `root_id` whose file is gone. Returns how many.
 ///
 /// Re-checks the disk here rather than trusting a count from an earlier scan:
 /// the user may have plugged the drive back in between the offer and the
-/// click, and the answer has to be about now.
-pub fn prune(conn: &mut Connection, root_id: i64) -> Result<usize, DbError> {
-    let ids = missing(conn, root_id)?;
+/// click, and the answer has to be about now. A row that is another file's by
+/// the time it is taken out, or whose file is back, is left.
+pub fn prune(db: &Db, root_id: i64) -> Result<usize, DbError> {
+    let gone = missing(db, root_id)?;
+    let same = |conn: &Connection, id: i64, rel: &str| -> Result<Option<Row>, DbError> {
+        Ok(lookup(conn, id)?.filter(|row| row.root_id == root_id && row.relpath == rel))
+    };
+    let rows: Vec<Row> = {
+        let conn = db.0.lock().unwrap();
+        let rows = gone.iter().map(|(id, rel)| same(&conn, *id, rel));
+        rows.filter_map(Result::transpose)
+            .collect::<Result<_, _>>()?
+    };
+    let files = on_disk(&rows);
+
+    let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction()?;
-    for id in &ids {
-        remove_in(&tx, *id)?;
+    let mut dropped = 0;
+    for (id, rel) in &gone {
+        let Some(row) = same(&tx, *id, rel)? else {
+            continue;
+        };
+        if matches!(files.get(&row.path()), Some(OnDisk::File(_))) {
+            continue;
+        }
+        remove_in(&tx, *id, &files)?;
+        dropped += 1;
     }
     tx.commit()?;
-    Ok(ids.len())
+    Ok(dropped)
 }
 
 /// Delete a file from disk. Only inside a library root, only a file.
@@ -257,12 +368,18 @@ pub fn prune(conn: &mut Connection, root_id: i64) -> Result<usize, DbError> {
 /// canonicalizing resolves the `..` and any junction on the way, so what is
 /// compared is where the file really is. A root that is not mounted cannot
 /// be canonicalized and simply does not vouch for anything.
-pub fn delete_file(conn: &Connection, path: &str) -> Result<(), DbError> {
-    let roots: Vec<String> = {
+///
+/// The root the path is written under is asked first, so deleting from one
+/// drive does not wait for another that is out (D218). The order decides
+/// nothing: any root the file is really inside will do.
+pub fn delete_file(db: &Db, path: &str) -> Result<(), DbError> {
+    let mut roots: Vec<String> = {
+        let conn = db.0.lock().unwrap();
         let mut st = conn.prepare("SELECT path FROM library_roots")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         rows.filter_map(|r| r.ok()).collect()
     };
+    roots.sort_by_key(|r| !Path::new(path).starts_with(r));
     let real = std::fs::canonicalize(path)
         .map_err(|e| DbError::Io(format!("{path} is not there: {e}")))?;
     let inside = roots
@@ -327,7 +444,29 @@ pub fn held(conn: &Connection, video_id: &str) -> Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::lend;
     use rusqlite::params;
+
+    // These let the database go to ask the disk, so they take it whole; a
+    // test holds its connection and lends it.
+    fn remove(conn: &mut Connection, id: i64) -> Result<Removed, DbError> {
+        lend(conn, |db| super::remove(db, id))
+    }
+    fn remove_many(conn: &mut Connection, ids: &[i64]) -> Result<Vec<Removed>, DbError> {
+        lend(conn, |db| super::remove_many(db, ids))
+    }
+    fn missing(conn: &mut Connection, root_id: i64) -> Result<Vec<(i64, String)>, DbError> {
+        lend(conn, |db| super::missing(db, root_id))
+    }
+    fn forget_gone(conn: &mut Connection, root_id: i64) -> Result<usize, DbError> {
+        lend(conn, |db| super::forget_gone(db, root_id))
+    }
+    fn prune(conn: &mut Connection, root_id: i64) -> Result<usize, DbError> {
+        lend(conn, |db| super::prune(db, root_id))
+    }
+    fn delete_file(conn: &mut Connection, path: &str) -> Result<(), DbError> {
+        lend(conn, |db| super::delete_file(db, path))
+    }
 
     /// A library with one root at `root` and `n` tracks, all in one playlist.
     fn fixture(root: &str, n: i64) -> (Connection, i64) {
@@ -473,7 +612,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(missing(&conn, 1).unwrap().len(), 1);
+        assert_eq!(missing(&mut conn, 1).unwrap().len(), 1);
         assert_eq!(prune(&mut conn, 1).unwrap(), 1);
         assert_eq!(titles(&conn), ["on the drive", "track 0"]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -521,7 +660,7 @@ mod tests {
         std::fs::write(dir.join("2.mp3"), b"x").unwrap();
         let (mut conn, pid) = fixture(&dir.to_string_lossy(), 3);
 
-        let ids = missing(&conn, 1).unwrap();
+        let ids = missing(&mut conn, 1).unwrap();
         assert_eq!(ids.len(), 1);
         assert_eq!(prune(&mut conn, 1).unwrap(), 1);
         assert_eq!(titles(&conn), ["track 0", "track 2"]);
@@ -536,8 +675,8 @@ mod tests {
         // D28: the storm drive comes and goes. Offering to drop every row the
         // moment it is unplugged would be the opposite of what multi-root is
         // for.
-        let (conn, _) = fixture("/definitely/not/mounted", 3);
-        assert!(missing(&conn, 1).unwrap().is_empty());
+        let (mut conn, _) = fixture("/definitely/not/mounted", 3);
+        assert!(missing(&mut conn, 1).unwrap().is_empty());
     }
 
     #[test]
@@ -546,10 +685,10 @@ mod tests {
         let outside = scratch("delete-outside");
         std::fs::write(inside.join("keep.mp3"), b"x").unwrap();
         std::fs::write(outside.join("mine.mp3"), b"x").unwrap();
-        let (conn, _) = fixture(&inside.to_string_lossy(), 0);
+        let (mut conn, _) = fixture(&inside.to_string_lossy(), 0);
 
         let elsewhere = outside.join("mine.mp3");
-        assert!(delete_file(&conn, &elsewhere.to_string_lossy()).is_err());
+        assert!(delete_file(&mut conn, &elsewhere.to_string_lossy()).is_err());
         assert!(
             elsewhere.is_file(),
             "a path outside every root must survive"
@@ -562,21 +701,21 @@ mod tests {
             .join("..")
             .join(outside.file_name().unwrap())
             .join("mine.mp3");
-        assert!(delete_file(&conn, &dressed.to_string_lossy()).is_err());
+        assert!(delete_file(&mut conn, &dressed.to_string_lossy()).is_err());
         assert!(
             elsewhere.is_file(),
             "a traversal out of the root must survive"
         );
 
         // A folder is not a file, even inside the root.
-        assert!(delete_file(&conn, &inside.to_string_lossy()).is_err());
+        assert!(delete_file(&mut conn, &inside.to_string_lossy()).is_err());
         assert!(inside.is_dir());
 
         let ours = inside.join("keep.mp3");
-        delete_file(&conn, &ours.to_string_lossy()).unwrap();
+        delete_file(&mut conn, &ours.to_string_lossy()).unwrap();
         assert!(!ours.exists());
         // Gone is gone: a second delete says so instead of pretending.
-        assert!(delete_file(&conn, &ours.to_string_lossy()).is_err());
+        assert!(delete_file(&mut conn, &ours.to_string_lossy()).is_err());
 
         let _ = std::fs::remove_dir_all(&inside);
         let _ = std::fs::remove_dir_all(&outside);
@@ -709,14 +848,14 @@ mod tests {
         remove_many(&mut conn, &ids).unwrap();
 
         // Both files are where they were: nothing to forget.
-        assert_eq!(forget_gone(&conn, 1).unwrap(), 0);
+        assert_eq!(forget_gone(&mut conn, 1).unwrap(), 0);
         assert_eq!(removals(&conn).len(), 2);
 
         std::fs::remove_file(dir.join("0.mp3")).unwrap();
-        assert_eq!(forget_gone(&conn, 1).unwrap(), 1);
+        assert_eq!(forget_gone(&mut conn, 1).unwrap(), 1);
         assert_eq!(removals(&conn), [(1, "1.mp3".to_string(), 2)]);
         // A root the library does not have forgets nothing.
-        assert_eq!(forget_gone(&conn, 99).unwrap(), 0);
+        assert_eq!(forget_gone(&mut conn, 99).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -732,7 +871,7 @@ mod tests {
         remove(&mut conn, id).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(forget_gone(&conn, 1).unwrap(), 0);
+        assert_eq!(forget_gone(&mut conn, 1).unwrap(), 0);
         assert_eq!(removals(&conn), [(1, "0.mp3".to_string(), 1)]);
     }
 
@@ -757,8 +896,161 @@ mod tests {
         remove(&mut conn, id).unwrap();
         assert_eq!(removals(&conn), [(1, unaskable.to_string(), 6)]);
 
-        assert_eq!(forget_gone(&conn, 1).unwrap(), 0);
+        assert_eq!(forget_gone(&mut conn, 1).unwrap(), 0);
         assert_eq!(removals(&conn), [(1, unaskable.to_string(), 6)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Something for a test to share between its own hands and what it does
+    /// while a root is asked about.
+    fn shared(conn: Connection) -> std::rc::Rc<Db> {
+        std::rc::Rc::new(Db(std::sync::Mutex::new(conn)))
+    }
+
+    /// D218: a root can take half a minute to say whether it is there, and
+    /// every window waits for whoever holds the database. Nothing here holds
+    /// it while a root is asked.
+    #[test]
+    fn the_database_is_let_go_while_a_root_is_asked_about() {
+        let dir = scratch("lock-free");
+        for i in 0..2 {
+            std::fs::write(dir.join(format!("{i}.mp3")), b"x").unwrap();
+        }
+        let (conn, _) = fixture(&dir.to_string_lossy(), 5); // 2, 3 and 4 have no file
+        conn.execute(
+            "INSERT INTO removed (root_id, relpath, filesize) VALUES (1, 'left.mp3', 4)",
+            [],
+        )
+        .unwrap();
+        let ids: Vec<i64> = (0..5)
+            .map(|i| id_of(&conn, &format!("track {i}")))
+            .collect();
+        let db = shared(conn);
+        let free = || {
+            let db = db.clone();
+            move |n| assert!(db.0.try_lock().is_ok(), "held at asking {n}")
+        };
+
+        let (gone, asked) = drives::during::asks(free(), || super::missing(&db, 1));
+        assert_eq!((gone.unwrap().len(), asked), (3, 2));
+        let (forgotten, asked) = drives::during::asks(free(), || super::forget_gone(&db, 1));
+        assert_eq!((forgotten.unwrap(), asked), (1, 1));
+        let (taken, asked) =
+            drives::during::asks(free(), || super::remove_many(&db, &[ids[0], ids[2]]));
+        assert_eq!(taken.unwrap().len(), 2);
+        assert!(asked > 0);
+        let (dropped, asked) = drives::during::asks(free(), || super::prune(&db, 1));
+        assert_eq!(dropped.unwrap(), 2);
+        assert!(asked > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218: what was asked about may not be what is there when the answer
+    /// is used. While a prune asks, one file comes back and another row's id
+    /// goes to a different track, as SQLite gives a removed row's id to the
+    /// next one. Neither is pruned; the third, still gone, is.
+    #[test]
+    fn a_prune_takes_only_what_is_still_gone_when_it_is_taken() {
+        let dir = scratch("prune-while-asked");
+        let (conn, _) = fixture(&dir.to_string_lossy(), 3);
+        let reused = id_of(&conn, "track 1");
+        let db = shared(conn);
+        let (db2, back) = (db.clone(), dir.join("0.mp3"));
+        // The third asking is after the missing are listed and looked up.
+        let meanwhile = move |n| {
+            if n != 3 {
+                return;
+            }
+            std::fs::write(&back, b"x").unwrap();
+            let conn = db2.0.lock().unwrap();
+            conn.execute("DELETE FROM media WHERE id = ?1", [reused])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO media (id, root_id, relpath, kind, title, added_at)
+                 VALUES (?1, 1, 'another.mp3', 'audio', 'another', 0)",
+                [reused],
+            )
+            .unwrap();
+        };
+        let (dropped, _) = drives::during::asks(meanwhile, || super::prune(&db, 1));
+        assert_eq!(dropped.unwrap(), 1);
+        assert_eq!(titles(&db.0.lock().unwrap()), ["another", "track 0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218, D28: a drive pulled while its files are asked about has none
+    /// missing, however many it had already failed to give up.
+    #[test]
+    fn a_drive_pulled_while_its_files_are_asked_about_has_none_missing() {
+        let dir = scratch("pulled-while-missing");
+        let (conn, _) = fixture(&dir.to_string_lossy(), 3);
+        let db = shared(conn);
+        let pulled = dir.clone();
+        let pull = move |n| {
+            if n == 2 {
+                std::fs::remove_dir_all(&pulled).unwrap();
+            }
+        };
+        let (gone, asked) = drives::during::asks(pull, || super::missing(&db, 1));
+        assert_eq!(asked, 2);
+        assert!(gone.unwrap().is_empty());
+    }
+
+    /// D213, D218: and a checked selection removed as its drive goes is
+    /// remembered. The first file answered, so it is by the size it has; the
+    /// second is away and not gone, so it is by the size its row had.
+    #[test]
+    fn a_drive_pulled_part_way_through_a_removal_leaves_files_that_are_away() {
+        let dir = scratch("pulled-while-removing");
+        std::fs::write(dir.join("0.mp3"), b"12345").unwrap();
+        let (conn, _) = fixture(&dir.to_string_lossy(), 2);
+        conn.execute("UPDATE media SET filesize = 9", []).unwrap();
+        let ids = [id_of(&conn, "track 0"), id_of(&conn, "track 1")];
+        let db = shared(conn);
+        let pulled = dir.clone();
+        let pull = move |n| {
+            if n == 2 {
+                std::fs::remove_dir_all(&pulled).unwrap();
+            }
+        };
+        let (taken, _) = drives::during::asks(pull, || super::remove_many(&db, &ids));
+        assert_eq!(taken.unwrap().len(), 2);
+        assert_eq!(
+            removals(&db.0.lock().unwrap()),
+            [(1, "0.mp3".to_string(), 5), (1, "1.mp3".to_string(), 9)]
+        );
+    }
+
+    /// D213, D218: the removal that is forgotten is the one that was asked
+    /// about. Another file at that path, removed and kept while the disk
+    /// was being asked, leaves a record of its own, and that one stays.
+    #[test]
+    fn a_removal_made_while_the_disk_is_asked_is_not_forgotten() {
+        let dir = scratch("forget-while-asked");
+        let (conn, _) = fixture(&dir.to_string_lossy(), 0);
+        for (rel, size) in [("0.mp3", 4), ("1.mp3", 4)] {
+            conn.execute(
+                "INSERT INTO removed (root_id, relpath, filesize) VALUES (1, ?1, ?2)",
+                params![rel, size],
+            )
+            .unwrap();
+        }
+        let db = shared(conn);
+        let db2 = db.clone();
+        let meanwhile = move |_| {
+            let conn = db2.0.lock().unwrap();
+            conn.execute(
+                "UPDATE removed SET filesize = 7 WHERE relpath = '1.mp3'",
+                [],
+            )
+            .unwrap();
+        };
+        let (forgotten, _) = drives::during::asks(meanwhile, || super::forget_gone(&db, 1));
+        assert_eq!(forgotten.unwrap(), 1);
+        assert_eq!(
+            removals(&db.0.lock().unwrap()),
+            [(1, "1.mp3".to_string(), 7)]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -41,16 +41,20 @@
 //!   drive: its watch ends, its rows stay, and it is watched again when it is
 //!   back. When Windows asks for the drive, the watch lets go of it, and the
 //!   root is not watched again until it has been seen gone, so the watch
-//!   never takes hold of a drive halfway through its eject.
+//!   never takes hold of a drive halfway through its eject. The roots are
+//!   asked all at once and a round waits a second for them (D218), so a
+//!   server that has gone does not keep the others from being seen to.
+//! - **Nothing in a bin** (D218). A root at the top of a drive has the
+//!   drive's recycle bin under it, and what lands there was thrown away.
 //! - **Not at launch.** A root is watched from when the app starts. What
 //!   changed while the app was closed is a click on the root away, which is
 //!   what D95 chose over rescanning every root at launch.
 
 use crate::db::{Db, DbError};
 use crate::drives;
-use crate::localimport::{self, Found};
+use crate::localimport::{self, Found, Had, Put, Reads};
 use crate::platform::{self, TreeEvent, TreeWatch, Volume};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -158,37 +162,31 @@ struct Roots {
     refused: BTreeSet<i64>,
     /// Which watch an event came from, so one already let go of is ignored.
     generation: u64,
-    /// Whether each root was there when last looked, so the library window
-    /// hears when a drive goes or comes back (D143) rather than showing
-    /// yesterday's answer until something else refreshes it.
-    present: HashMap<i64, bool>,
+    /// The roots that have not answered whether they are there.
+    asking: drives::Asking,
 }
 
 impl Roots {
     fn reconcile(&mut self, app: &AppHandle, tx: &Sender<Msg>) {
-        follow_drives(app);
+        let answered = ask_the_roots(app, &self.asking);
+        // Listed after the asking, which may have moved a root or folded one
+        // into another.
         let roots = {
             let db = app.state::<Db>();
             let conn = db.0.lock().unwrap();
-            localimport::list_roots(&conn)
+            drives::known(&conn)
         };
         let Ok(roots) = roots else { return };
         let listed: BTreeSet<i64> = roots.iter().map(|r| r.id).collect();
         self.active.retain(|id, _| listed.contains(id));
-        self.present.retain(|id, _| listed.contains(id));
-
-        // A root seen for the first time is not news: whoever made it has
-        // already said so.
-        let flipped = roots
-            .iter()
-            .filter(|r| self.present.insert(r.id, r.present) == Some(!r.present))
-            .count();
-        if flipped > 0 {
-            let _ = app.emit("library-changed", ());
-        }
 
         for r in roots {
-            if !r.present {
+            // One that has not answered is left as it is, watched or not:
+            // starting a watch on it would wait where the asking did not.
+            let Some(&there) = answered.get(&r.path) else {
+                continue;
+            };
+            if !there {
                 // Unplugged, or an eject that finished. The rows stay (D28).
                 self.active.remove(&r.id);
                 self.released.remove(&r.id);
@@ -239,35 +237,39 @@ impl Roots {
     }
 }
 
-/// Remember the drive every root that is there is on, and move a root that is
-/// not there to where its drive is now (D28, D143). Windows is asked with the
-/// database let go of, since a drive can be slow to answer and the library
-/// window reads the database while it waits.
-fn follow_drives(app: &AppHandle) {
-    let known = {
-        let db = app.state::<Db>();
-        let conn = db.0.lock().unwrap();
-        drives::known(&conn)
-    };
-    let Ok(known) = known else { return };
+/// Ask every root whether it is there, and see to what the answers mean: one
+/// that came back plays and is shown again, one that went is hidden
+/// (`drives::check`, D143), the drive of every one that is there is
+/// remembered, and one that is not there is moved to where its drive is now
+/// (D28, D143). Windows is asked with the database let go of, since a drive
+/// can be slow to answer and the library window reads the database while it
+/// waits.
+///
+/// Returns what was answered, by the root's path. One that has not answered
+/// in a second is not in it. Its answer is acted on when it comes, and it is
+/// asked again in the round after that.
+fn ask_the_roots(app: &AppHandle, asking: &drives::Asking) -> HashMap<String, bool> {
     let p = platform::platform();
-    let marks: Vec<(&drives::Known, Volume)> = known
+    let answers = drives::check_all(app, asking, drives::places(app), |k, there| {
+        (there && k.is_root())
+            .then(|| platform::platform().volume_of(Path::new(&k.path)))
+            .flatten()
+    });
+    let marks: Vec<(&drives::Known, &Volume)> = answers
         .iter()
-        .filter(|k| k.present)
-        .filter_map(|k| p.volume_of(Path::new(&k.path)).map(|v| (k, v)))
+        .filter_map(|(k, _, volume)| volume.as_ref().map(|v| (k, v)))
         .collect();
-    let moves: Vec<(&drives::Known, String)> = known
+    let moves: Vec<(&drives::Known, String)> = answers
         .iter()
-        .filter(|k| !k.present)
-        .filter_map(|k| {
+        .filter(|(_, there, _)| !there)
+        .filter_map(|(k, _, _)| {
             let id = k.volume.as_deref()?;
             drives::whereabouts(k, &p.mounts_of(id)).map(|to| (k, to))
         })
         .collect();
-    if marks.is_empty() && moves.is_empty() {
-        return;
-    }
-    let moved: Vec<drives::Moved> = {
+    let moved: Vec<drives::Moved> = if marks.is_empty() && moves.is_empty() {
+        Vec::new()
+    } else {
         let db = app.state::<Db>();
         let mut conn = db.0.lock().unwrap();
         for (k, v) in &marks {
@@ -286,24 +288,28 @@ fn follow_drives(app: &AppHandle) {
             })
             .collect()
     };
-    if moved.is_empty() {
-        return;
+    let mut answered: HashMap<String, bool> = answers
+        .into_iter()
+        .map(|(k, there, _)| (k.path, there))
+        .collect();
+    if !moved.is_empty() {
+        for m in &moved {
+            // Playback reads through the asset scope, which knows paths, not
+            // roots: the new letter has to be let in before a row can play.
+            answered.insert(m.to.clone(), drives::check(app, &m.to, None));
+        }
+        let _ = app.emit("library-changed", ());
+        let _ = app.emit("library-moved", &moved);
     }
-    for m in &moved {
-        // Playback reads through the asset scope, which knows paths, not
-        // roots: the new letter has to be let in before a row can play.
-        localimport::allow_root(app, Path::new(&m.to));
-    }
-    let _ = app.emit("library-changed", ());
-    let _ = app.emit("library-moved", &moved);
+    answered
 }
 
 fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
     let mut roots = Roots::default();
     let mut pending: HashMap<i64, Pending> = HashMap::new();
-    // The missing count last told for each root, so a notice comes when more
-    // have gone, not every time the root is looked at.
-    let mut told: HashMap<i64, usize> = HashMap::new();
+    // The files each root's last notice counted as gone, so another comes
+    // when one more has gone, not every time the root is looked at.
+    let mut told: HashMap<i64, BTreeSet<PathBuf>> = HashMap::new();
     let mut reconciled: Option<Instant> = None;
     // A watch that ended or let go of its drive is a drive that is probably
     // leaving, so the roots are looked at again shortly rather than at the
@@ -368,6 +374,7 @@ fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
             });
             match seen {
                 Ok(seen) => {
+                    let news = more_gone(told.entry(id).or_default(), &seen);
                     if !seen.held.is_empty() {
                         // Kept at their old quiet time, so they are tried
                         // again on the next tick rather than after another
@@ -384,21 +391,22 @@ fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
                     if seen.added + seen.updated > 0 {
                         let _ = app.emit("library-changed", ());
                     }
-                    if let Some(missing) = seen.missing {
-                        let before = told.insert(id, missing).unwrap_or(0);
-                        if missing > before {
-                            let _ = app.emit(
-                                "library-watched",
-                                Gone {
-                                    root_id: id,
-                                    root: label,
-                                    missing,
-                                },
-                            );
-                        }
+                    if news {
+                        let _ = app.emit(
+                            "library-watched",
+                            Gone {
+                                root_id: id,
+                                root: label,
+                                missing: seen.missing.map_or(0, |m| m.len()),
+                            },
+                        );
                     }
                 }
-                Err(e) => eprintln!("couldn't look at {}: {e}", path.display()),
+                Err(e) => {
+                    eprintln!("couldn't look at {}: {e}", path.display());
+                    // What it took in before it stopped is in the library.
+                    let _ = app.emit("library-changed", ());
+                }
             }
         }
     }
@@ -409,12 +417,34 @@ fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
 struct Seen {
     added: usize,
     updated: usize,
-    /// The rows under the root whose files are gone, counted when something
-    /// may have left. `None` when every changed path is still there, so a
-    /// long copy does not check every row in the library once a second.
-    missing: Option<usize>,
+    /// Every file the library has a row for under the root and the disk does
+    /// not, relative to the root, asked when something may have left. `None`
+    /// when every changed path is still there, so a long copy does not check
+    /// every row in the library once a second.
+    missing: Option<BTreeSet<PathBuf>>,
     /// Files another program still has open, relative to the root.
     held: Vec<PathBuf>,
+    /// Every media file the look came to, relative to the root.
+    there: Vec<PathBuf>,
+}
+
+/// Whether a look found a file gone that nobody has been told of, and what
+/// has been told once it is.
+///
+/// Told by which files, not by how many (D218). A count went stale without
+/// the watch hearing: three gone and dropped from the library were still
+/// three told, and the next three to leave were not said. A file that is
+/// back is forgotten here, so its leaving again is news again.
+fn more_gone(told: &mut BTreeSet<PathBuf>, seen: &Seen) -> bool {
+    for back in &seen.there {
+        told.remove(back);
+    }
+    let Some(missing) = &seen.missing else {
+        return false;
+    };
+    let news = !missing.is_subset(told);
+    told.clone_from(missing);
+    news
 }
 
 /// Look at what changed under a root, and bring the library up to date with
@@ -433,7 +463,10 @@ fn look(
     let starts: Vec<PathBuf> = if whole {
         vec![root.to_path_buf()]
     } else {
-        paths.iter().map(|p| root.join(p)).collect()
+        // What happens in a bin is nothing coming in, and nothing leaving:
+        // the file that went into it was heard leaving where it was (D218).
+        let mine = paths.iter().filter(|p| !localimport::in_bin(p));
+        mine.map(|p| root.join(p)).collect()
     };
     let mut files = BTreeSet::new();
     for start in starts {
@@ -446,6 +479,37 @@ fn look(
         }
     }
 
+    let files: Vec<(PathBuf, PathBuf)> = files
+        .into_iter()
+        .filter_map(|f| Some((f.strip_prefix(root).ok()?.to_path_buf(), f)))
+        .collect();
+    seen.there = files.iter().map(|(rel, _)| rel.clone()).collect();
+    for batch in files.chunks(localimport::BATCH) {
+        take_in(db, root_id, root, batch, in_use, &Found::read, &mut seen)?;
+    }
+
+    if gone {
+        let missing = crate::library::missing(db, root_id)?;
+        seen.missing = Some(missing.into_iter().map(|(_, rel)| rel.into()).collect());
+        // Something left, or may have: a removal whose file is gone from
+        // this root is forgotten, so that file put back later is a file
+        // that appears (D213).
+        crate::library::forget_gone(db, root_id)?;
+    }
+    Ok(seen)
+}
+
+/// Bring one batch of a look's files into the library, each by its path under
+/// the root and its path on disk.
+fn take_in(
+    db: &Db,
+    root_id: i64,
+    root: &Path,
+    files: &[(PathBuf, PathBuf)],
+    in_use: &dyn Fn(&Path) -> bool,
+    read: &Reads,
+    seen: &mut Seen,
+) -> Result<(), DbError> {
     // What the library has already, and which downloads are under way, in
     // one hold of the lock: `record_media` runs before a job is marked done,
     // so a download's file is either still its job's or already a row. A
@@ -453,43 +517,19 @@ fn look(
     // one a person put in the folder would be (D204, D206), unless it is a
     // file a person removed and kept (D213). A stream or a scratch it left
     // is not among `files` at all: the library does not claim one (D216).
-    let (known, removed, unfinished) = {
+    let (had, unfinished) = {
         let conn = db.0.lock().unwrap();
-        let mut st =
-            conn.prepare("SELECT filesize FROM media WHERE root_id = ?1 AND relpath = ?2")?;
-        let mut known: HashMap<PathBuf, Option<i64>> = HashMap::new();
-        let mut removed: HashMap<PathBuf, i64> = HashMap::new();
-        for f in &files {
-            let Ok(rel) = f.strip_prefix(root) else {
-                continue;
-            };
-            let size = st
-                .query_row(rusqlite::params![root_id, rel.to_string_lossy()], |r| {
-                    r.get::<_, Option<i64>>(0)
-                })
-                .optional()?;
-            match size {
-                Some(size) => {
-                    known.insert(rel.to_path_buf(), size);
-                }
-                // The record is asked for only where there is no row, so
-                // whatever writes a row (a scan, a download, a changed size)
-                // brings a track back without knowing the record is there.
-                None => {
-                    let was = crate::library::removed_size(&conn, root_id, &rel.to_string_lossy())?;
-                    if let Some(was) = was {
-                        removed.insert(rel.to_path_buf(), was);
-                    }
-                }
-            }
-        }
-        (known, removed, unfinished_ids(&conn)?)
+        let had: Vec<Had> = files
+            .iter()
+            .map(|(rel, _)| localimport::had(&conn, root_id, &rel.to_string_lossy()))
+            .collect::<Result<_, _>>()?;
+        (had, unfinished_ids(&conn)?)
     };
 
     // Tags are read with the lock let go: a folder of new files is a read of
     // every one, and playback must not wait on it.
-    let mut read = Vec::new();
-    for f in &files {
+    let mut found = Vec::new();
+    for ((rel, f), had) in files.iter().zip(had) {
         let name = f
             .file_name()
             .map(|n| n.to_string_lossy())
@@ -497,52 +537,41 @@ fn look(
         if carries_id(&name, &unfinished) {
             continue;
         }
-        let Ok(rel) = f.strip_prefix(root) else {
-            continue;
-        };
         let size = std::fs::metadata(f).ok().map(|m| m.len() as i64);
-        if size.is_some() && known.get(rel) == Some(&size) {
-            continue;
-        }
-        // A file with no row and a removal on record at its size is neither
-        // read nor held, whichever path brought the look here: its own, its
-        // folder's or the whole root's (D213). Nor is one whose size cannot
-        // be read, as when it has left since the look began: read now it
-        // would be a row again, for a file that is gone. The look that hears
-        // it leave forgets the removal.
-        if removed
-            .get(rel)
-            .is_some_and(|was| size.is_none_or(|size| size == *was))
-        {
-            continue;
+        match had {
+            Had::Row { filesize, .. } if size.is_some() && filesize == size => continue,
+            // A file with no row and a removal on record at its size is
+            // neither read nor held, whichever path brought the look here:
+            // its own, its folder's or the whole root's (D213). Nor is one
+            // whose size cannot be read, as when it has left since the look
+            // began: read now it would be a row again, for a file that is
+            // gone. The look that hears it leave forgets the removal.
+            Had::Removed { filesize } if size.is_none_or(|size| size == filesize) => continue,
+            _ => {}
         }
         if in_use(f) {
-            seen.held.push(rel.to_path_buf());
+            seen.held.push(rel.clone());
             continue;
         }
-        if let Some(found) = Found::read(root, f, size) {
-            read.push(found);
+        if let Some(f) = read(root, f, size) {
+            found.push((f, had));
         }
+    }
+    if found.is_empty() {
+        return Ok(());
     }
 
     let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction()?;
-    for found in &read {
-        if localimport::upsert(&tx, root_id, found)?.1 {
-            seen.added += 1;
-        } else {
-            seen.updated += 1;
+    for (f, had) in &found {
+        match localimport::put(&tx, root_id, f, had)? {
+            Put::Added(_) => seen.added += 1,
+            Put::Updated(_) => seen.updated += 1,
+            Put::Kept(_) | Put::LeftOut => {}
         }
     }
-    if gone {
-        seen.missing = Some(crate::library::missing(&tx, root_id)?.len());
-        // Something left, or may have: a removal whose file is gone from
-        // this root is forgotten, so that file put back later is a file
-        // that appears (D213).
-        crate::library::forget_gone(&tx, root_id)?;
-    }
     tx.commit()?;
-    Ok(seen)
+    Ok(())
 }
 
 /// The video ids of every download that is not done.
@@ -812,7 +841,7 @@ mod tests {
         std::fs::remove_file(dir.join("gone.mp3")).unwrap();
 
         let seen = look(&db, 1, &dir, &paths(&["gone.mp3"]), &free).unwrap();
-        assert_eq!(seen.missing, Some(1));
+        assert_eq!(seen.missing, Some(paths(&["gone.mp3"])));
         assert_eq!(titles(&db), ["gone"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -827,7 +856,7 @@ mod tests {
         std::fs::write(dir.join("a").join("b").join("deep.flac"), b"x").unwrap();
         let seen = look(&db, 1, &dir, &paths(&[""]), &free).unwrap();
         assert_eq!(seen.added, 1);
-        assert_eq!(seen.missing, Some(0));
+        assert_eq!(seen.missing, Some(BTreeSet::new()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -865,18 +894,13 @@ mod tests {
         let seen = look(&db, 1, &dir, &paths(&["youtube"]), &free).unwrap();
         assert_eq!((seen.added, seen.updated), (4, 0));
         {
-            let mut conn = db.0.lock().unwrap();
-            let ids: Vec<i64> = conn
-                .prepare("SELECT id FROM media ORDER BY id")
-                .unwrap()
-                .query_map([], |r| r.get(0))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect();
-            assert_eq!(
-                crate::library::remove_many(&mut conn, &ids).unwrap().len(),
-                4
-            );
+            let ids: Vec<i64> = {
+                let conn = db.0.lock().unwrap();
+                let mut st = conn.prepare("SELECT id FROM media ORDER BY id").unwrap();
+                let rows = st.query_map([], |r| r.get(0)).unwrap();
+                rows.map(|r| r.unwrap()).collect()
+            };
+            assert_eq!(crate::library::remove_many(&db, &ids).unwrap().len(), 4);
         }
         assert!(titles(&db).is_empty());
         // Remembered where the watch will look for them, at the size on disk.
@@ -952,7 +976,7 @@ mod tests {
         std::fs::remove_file(dir.join(&rel)).unwrap();
 
         let seen = look(&db, 1, &dir, &BTreeSet::from([rel.clone()]), &free).unwrap();
-        assert_eq!(seen.missing, Some(0));
+        assert_eq!(seen.missing, Some(BTreeSet::new()));
         let left = removals(&db);
         assert_eq!(left.len(), 3, "the three still on disk stay on record");
         assert!(left.iter().all(|(r, _)| *r != name), "{left:?}");
@@ -1063,6 +1087,140 @@ mod tests {
         let seen = look(&db, 1, &dir, &BTreeSet::from([away]), &free).unwrap();
         assert_eq!((seen.added, seen.updated), (1, 0));
         assert_eq!(titles(&db), ["Song 3 [id3]"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218, as D137 had it: nothing waits for the database while a look
+    /// asks whether a file is still open and reads it.
+    #[test]
+    fn a_look_lets_the_database_go_while_it_reads() {
+        let dir = scratch("look-lock");
+        let db = library(&dir);
+        std::fs::write(dir.join("One.mp3"), b"x").unwrap();
+        let mut seen = Seen::default();
+        let one = [(PathBuf::from("One.mp3"), dir.join("One.mp3"))];
+        let free = || assert!(db.0.try_lock().is_ok());
+        let in_use = |_: &Path| {
+            free();
+            false
+        };
+        let read = |root: &Path, path: &Path, size| {
+            free();
+            Found::read(root, path, size)
+        };
+        take_in(&db, 1, &dir, &one, &in_use, &read, &mut seen).unwrap();
+        assert_eq!(seen.added, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218: a look reads with the database let go, so a download can land,
+    /// and a person can remove a track, between the reading and the writing.
+    /// The download's row keeps the words the pipeline gave it, and the
+    /// removed track stays out: its file had changed size, so the look was
+    /// reading it again.
+    #[test]
+    fn what_happens_during_a_look_outranks_it() {
+        let dir = scratch("look-races");
+        let db = library(&dir);
+        std::fs::write(dir.join("landed.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("removed.mp3"), b"longer than its row says").unwrap();
+        let id = {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media (root_id, relpath, kind, title, filesize, added_at)
+                 VALUES (1, 'removed.mp3', 'audio', 'Removed', 1, 0)",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        // Asked of each file just before it is read.
+        let meanwhile = |f: &Path| {
+            if f.ends_with("landed.mp3") {
+                let conn = db.0.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO media (root_id, relpath, kind, title, filesize, added_at)
+                     VALUES (1, 'landed.mp3', 'audio', 'Named by the pipeline', 1, 0)",
+                    [],
+                )
+                .unwrap();
+            } else {
+                crate::library::remove(&db, id).unwrap();
+            }
+            false
+        };
+        let seen = look(&db, 1, &dir, &paths(&[""]), &meanwhile).unwrap();
+        assert_eq!((seen.added, seen.updated), (0, 0));
+        assert_eq!(titles(&db), ["Named by the pipeline"]);
+        assert_eq!(removals(&db).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218: a file thrown away from a root that is a whole drive goes into
+    /// the bin at the top of it, and Windows tells of both. It has left; it
+    /// has not come in under the bin's name for it. The bin being emptied is
+    /// not something leaving the library.
+    #[test]
+    fn a_file_thrown_away_leaves_and_does_not_come_in_from_the_bin() {
+        let dir = scratch("bin");
+        let db = library(&dir);
+        std::fs::write(dir.join("Beach.mp3"), b"x").unwrap();
+        look(&db, 1, &dir, &paths(&["Beach.mp3"]), &free).unwrap();
+        let bin = dir.join("$RECYCLE.BIN").join("S-1-5-21");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::rename(dir.join("Beach.mp3"), bin.join("$R1.mp3")).unwrap();
+
+        let binned = Path::new("$RECYCLE.BIN").join("S-1-5-21").join("$R1.mp3");
+        let changed = BTreeSet::from([PathBuf::from("Beach.mp3"), binned.clone()]);
+        let seen = look(&db, 1, &dir, &changed, &free).unwrap();
+        assert_eq!((seen.added, seen.updated), (0, 0));
+        assert_eq!(seen.missing, Some(paths(&["Beach.mp3"])));
+
+        // The bin alone, filled or emptied: nothing to see to.
+        for changed in ["$RECYCLE.BIN", "$RECYCLE.BIN/S-1-5-21"] {
+            let seen = look(&db, 1, &dir, &paths(&[changed]), &free).unwrap();
+            assert_eq!(seen, Seen::default(), "{changed}");
+        }
+        std::fs::remove_file(dir.join(&binned)).unwrap();
+        let seen = look(&db, 1, &dir, &BTreeSet::from([binned]), &free).unwrap();
+        assert_eq!(seen, Seen::default());
+        assert_eq!(titles(&db), ["Beach"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D218, D137: another notice comes when one more file has gone. Told by
+    /// a count, two gone and then dropped from the library were still two
+    /// told, and the next to leave was not said, nor was a file that came
+    /// back and left again.
+    #[test]
+    fn a_file_that_goes_after_a_prune_is_said() {
+        let dir = scratch("told");
+        let db = library(&dir);
+        for n in ["a.mp3", "b.mp3", "c.mp3"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        look(&db, 1, &dir, &paths(&[""]), &free).unwrap();
+        let mut told = BTreeSet::new();
+        let mut heard = |name: &str| {
+            let seen = look(&db, 1, &dir, &paths(&[name]), &free).unwrap();
+            more_gone(&mut told, &seen)
+        };
+
+        std::fs::remove_file(dir.join("a.mp3")).unwrap();
+        std::fs::remove_file(dir.join("b.mp3")).unwrap();
+        assert!(heard("a.mp3"));
+        // Looked at again with nothing more gone, nothing more is said.
+        assert!(!heard("b.mp3"));
+
+        assert_eq!(crate::library::prune(&db, 1).unwrap(), 2);
+        std::fs::remove_file(dir.join("c.mp3")).unwrap();
+        assert!(heard("c.mp3"), "one more has gone since");
+
+        // Back where it was, and away again.
+        std::fs::write(dir.join("c.mp3"), b"x").unwrap();
+        assert!(!heard("c.mp3"));
+        std::fs::remove_file(dir.join("c.mp3")).unwrap();
+        assert!(heard("c.mp3"), "it left again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

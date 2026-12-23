@@ -167,7 +167,7 @@ fn handle(
             let lists = {
                 let db = app.state::<crate::db::Db>();
                 let conn = db.0.lock().unwrap();
-                crate::playlist::list(&conn)
+                crate::playlist::list(&conn, &app.state::<crate::drives::Presence>())
             };
             match lists {
                 Ok(lists) => {
@@ -189,7 +189,8 @@ fn handle(
             let found = {
                 let db = app.state::<crate::db::Db>();
                 let conn = db.0.lock().unwrap();
-                crate::playlist::search(&conn, &q, SEARCH_LIMIT)
+                let presence = app.state::<crate::drives::Presence>();
+                crate::playlist::search(&conn, &presence, &q, SEARCH_LIMIT)
             };
             match found {
                 Ok((total, rows)) => {
@@ -215,7 +216,7 @@ fn handle(
             let found = {
                 let db = app.state::<crate::db::Db>();
                 let conn = db.0.lock().unwrap();
-                crate::playlist::playable(&conn, id)
+                crate::playlist::playable(&conn, &app.state::<crate::drives::Presence>(), id)
             };
             match found {
                 Ok(None) => Response::err(req.id, format!("no playlist {id}")),
@@ -241,7 +242,13 @@ fn handle(
                 let title: Option<String> = conn
                     .query_row("SELECT title FROM media WHERE id = ?1", [id], |r| r.get(0))
                     .ok();
-                title.map(|t| (t, crate::drives::out_for(&conn, id).ok().flatten()))
+                // By what its drive last answered: this is the pipe's thread,
+                // and the answer is due now (D218).
+                let presence = app.state::<crate::drives::Presence>();
+                title.map(|t| {
+                    let out = crate::drives::out_for(&conn, &presence, id);
+                    (t, out.ok().flatten())
+                })
             };
             match found {
                 None => Response::err(req.id, format!("track {id} is not in the library")),

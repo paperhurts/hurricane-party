@@ -23,6 +23,7 @@
 //! `media` row.
 
 use crate::db::{self, Db, DbError};
+use crate::drives::Presence;
 use lofty::file::AudioFile;
 use lofty::probe::Probe;
 use rusqlite::{params, Connection};
@@ -158,7 +159,14 @@ struct Row {
 /// The rows a pass should look at next: never one already marked, never one
 /// on a drive that is not plugged in (D28), those never hashed first, then
 /// the ones checked longest ago.
-fn next_rows(conn: &Connection, limit: usize) -> Result<Vec<Row>, DbError> {
+///
+/// `there` is what each root last answered: this runs with the database held,
+/// which is no time to ask a disk (D218).
+fn next_rows(
+    conn: &Connection,
+    limit: usize,
+    there: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Row>, DbError> {
     let mut st = conn.prepare(
         "SELECT m.id, r.path AS root, m.relpath, m.sha256, m.duration_s, IFNULL(m.filesize, 0) AS size
          FROM media m JOIN library_roots r ON r.id = m.root_id
@@ -178,7 +186,7 @@ fn next_rows(conn: &Connection, limit: usize) -> Result<Vec<Row>, DbError> {
     })?;
     Ok(rows
         .filter_map(|r| r.ok())
-        .filter(|(_, root, ..)| Path::new(root).is_dir())
+        .filter(|(_, root, ..)| there(root))
         .map(|(id, root, relpath, sha256, duration_s, size)| Row {
             id,
             path: Path::new(&root).join(relpath),
@@ -244,7 +252,8 @@ pub async fn sweep(app: &AppHandle, pace: Pace) -> Report {
         let rows = {
             let state = app.state::<Db>();
             let conn = state.0.lock().unwrap();
-            match next_rows(&conn, 32) {
+            let presence = app.state::<Presence>();
+            match next_rows(&conn, 32, &|root| presence.there(root)) {
                 Ok(rows) => rows,
                 Err(e) => {
                     eprintln!("integrity: {e}");
@@ -549,7 +558,11 @@ mod tests {
         conn.execute("UPDATE media SET integrity = 'changed' WHERE id = 5", [])
             .unwrap();
 
-        let ids: Vec<i64> = next_rows(&conn, 10).unwrap().iter().map(|r| r.id).collect();
+        let ids: Vec<i64> = next_rows(&conn, 10, &|root| Path::new(root).is_dir())
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
         assert_eq!(ids, [2, 1, 3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
