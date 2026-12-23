@@ -671,15 +671,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// yt-dlp's fragments and the MP3's scratch file carry the job's id and
-    /// are left to the pipeline. The same id, done, is an ordinary file.
+    /// The source a download fetched, whole, and the MP3's scratch file are
+    /// media files by their names; they carry the job's id and are left to
+    /// the pipeline. The same id, done, is an ordinary file.
     #[test]
     fn a_download_under_way_is_left_to_the_pipeline() {
         let dir = scratch("download");
         let db = library(&dir);
         std::fs::create_dir(dir.join("youtube")).unwrap();
         for f in [
-            "Song [abc123].f137.mp4",
+            "Song [abc123].webm",
             "Song [abc123].part.mp3",
             "Other [zzz].mp3",
         ] {
