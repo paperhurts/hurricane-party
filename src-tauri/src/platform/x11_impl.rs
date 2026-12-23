@@ -50,20 +50,46 @@ fn worth_saying(floated: &mut Vec<c_ulong>, w: c_ulong, on: bool) -> bool {
     }
 }
 
-thread_local! {
-    /// This thread's Xlib and display, opened on first use and kept for the
-    /// life of the thread. None when there is no X server to talk to.
-    static X: Option<(xlib::Xlib, *mut xlib::Display)> = {
-        let x = xlib::Xlib::open().ok();
-        x.and_then(|x| {
-            let d = unsafe { (x.XOpenDisplay)(ptr::null()) };
-            (!d.is_null()).then_some((x, d))
-        })
-    };
+/// Xlib and a display this thread opened. Closed with the thread: the ones
+/// that settle the windows (D182) live a second or two, and each would leave
+/// its connection open for good, out of the few hundred an X server takes.
+struct Connection {
+    x: xlib::Xlib,
+    d: *mut xlib::Display,
 }
 
+/// Held to open a display and to close one. Xlib keeps the process's
+/// displays in one list, which before libX11 1.8 only `XInitThreads` guards.
+static DISPLAYS: Mutex<()> = Mutex::new(());
+
+impl Connection {
+    fn open() -> Option<Connection> {
+        let x = xlib::Xlib::open().ok()?;
+        let _list = DISPLAYS.lock();
+        let d = unsafe { (x.XOpenDisplay)(ptr::null()) };
+        (!d.is_null()).then_some(Connection { x, d })
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _list = DISPLAYS.lock();
+        // Nothing of ours goes with it: the windows are GTK's. An X error it
+        // brings in goes to GDK's handler, which lets another display's be.
+        unsafe { (self.x.XCloseDisplay)(self.d) };
+    }
+}
+
+thread_local! {
+    /// This thread's connection, opened on first use and kept for the life
+    /// of the thread. None when there is no X server to talk to.
+    static X: Option<Connection> = Connection::open();
+}
+
+/// None too as the thread ends, once its connection is closed, for a call
+/// made from another thread-local's destructor.
 fn with_x<R>(f: impl FnOnce(&xlib::Xlib, *mut xlib::Display) -> R) -> Option<R> {
-    X.with(|x| x.as_ref().map(|(x, d)| f(x, *d)))
+    X.try_with(|c| c.as_ref().map(|c| f(&c.x, c.d))).ok()?
 }
 
 fn atom(x: &xlib::Xlib, d: *mut xlib::Display, name: &str) -> c_ulong {
@@ -399,5 +425,26 @@ mod tests {
         assert!(worth_saying(&mut floated, 7, false));
         assert!(!worth_saying(&mut floated, 7, false), "sunk already");
         assert!(floated.is_empty());
+    }
+
+    /// Needs an X server; where there is none, as on CI, there is no
+    /// connection to leave open.
+    #[test]
+    fn a_thread_that_ends_closes_its_connection() {
+        let socket = std::thread::spawn(|| {
+            with_x(|x, d| {
+                let fd = unsafe { (x.XConnectionNumber)(d) };
+                std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap()
+            })
+        })
+        .join()
+        .unwrap();
+        let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .collect();
+        if let Some(socket) = socket {
+            assert!(!open.contains(&socket), "{} is open", socket.display());
+        }
     }
 }
