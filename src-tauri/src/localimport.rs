@@ -483,12 +483,20 @@ mod tests {
             // own (`pipeline::video_id_of`'s cases).
             "Song - Live [dQw4w9WgXcQ].f399.mp4",
             "A [b] [x_Y-9].temp.mkv",
+            // A title with dots of its own: the tag is the last piece before
+            // the extension, wherever else a dot stands.
+            "Mr. Song feat. Guest [abc123].f137.mp4",
+            "Vol. 2 [abc123].temp.mp4",
+            // `_` in a format id, which the rule lets through.
+            "Song [abc123].f137_x.mp4",
             // The extension is compared as it always was.
             "Song [abc123].f137.MP4",
             // What the rule costs: a person's own file, named exactly as
-            // yt-dlp names one, is left out until it is renamed.
+            // yt-dlp names one, is left out until it is renamed. The space
+            // the template writes before the bracket is not asked for.
             "Film [BluRay].temp.mkv",
             "Race [2021].f1.mp4",
+            "Clip[v2].temp.mp4",
         ] {
             assert!(is_ytdlp_work_file(Path::new(name)), "{name}");
             let below = Path::new("root").join("youtube").join(name);
@@ -531,9 +539,12 @@ mod tests {
             // The tag alone is a name like any other.
             ("f137.mp4", "video"),
             ("temp.mp3", "audio"),
-            // Left as it was: a format id that begins with a letter, and the
-            // app's own conversion scratch (D206).
+            // Left as it was: a format id that begins with a letter, or holds
+            // anything but letters, digits, `-` and `_`, and the app's own
+            // conversion scratch (D206).
             ("Song [abc123].faud-English.mp4", "video"),
+            ("Song [abc123].f1.5.mp4", "video"),
+            ("Song [abc123].f800@2x.webm", "video"),
             ("Song [abc123].part.mp3", "audio"),
         ] {
             assert!(!is_ytdlp_work_file(Path::new(name)), "{name}");
