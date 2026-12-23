@@ -352,15 +352,38 @@ pub fn now() -> i64 {
 /// Ensure a row for the default library root and return its id.
 ///
 /// A root met again here is a folder being scanned or downloaded into, so it
-/// is there: it forgets the drive it was marked with, and the drive watch
-/// marks the one it is on now (#275). Otherwise a stick formatted afresh, a
-/// new id at the old mount point, would be judged not there for good.
+/// is there. If the drive it was marked with says it is not, the mark is
+/// wrong: it is forgotten, and the drive watch marks the drive it is on now
+/// (#275). Otherwise a stick formatted afresh, a new id at the old mount
+/// point, would be judged not there for good. A mark that still fits is kept:
+/// a stick pulled out before the watch came round again would have none to be
+/// found by at its next letter (D143).
 pub fn ensure_root(conn: &Connection, label: &str, path: &str) -> Result<i64, DbError> {
+    ensure_root_by(conn, label, path, &crate::drives::here)
+}
+
+/// `ensure_root`, with whether the mark fits decided by `is_here`.
+fn ensure_root_by(
+    conn: &Connection,
+    label: &str,
+    path: &str,
+    is_here: &dyn Fn(&str, Option<&str>) -> bool,
+) -> Result<i64, DbError> {
+    let mark: Option<String> = conn
+        .query_row(
+            "SELECT volume FROM library_roots WHERE path = ?1",
+            [path],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let fits = mark.is_some_and(|m| is_here(path, Some(&m)));
     conn.execute(
         "INSERT INTO library_roots (label, path, last_seen_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at,
-                                         volume = NULL, volume_rel = NULL",
-        rusqlite::params![label, path, now()],
+                                         volume = CASE WHEN ?4 THEN volume END,
+                                         volume_rel = CASE WHEN ?4 THEN volume_rel END",
+        rusqlite::params![label, path, now(), fits],
     )?;
     Ok(conn.query_row(
         "SELECT id FROM library_roots WHERE path = ?1",
@@ -924,8 +947,36 @@ mod tests {
         conn.last_insert_rowid()
     }
 
-    /// #275: a root scanned or downloaded into again forgets the drive it
-    /// was marked with, so the drive watch marks the one it is on now; a
+    /// #275, D143: a root scanned or downloaded into while it is on the drive
+    /// it was marked with keeps the mark, so a stick pulled out in the middle
+    /// of a rescan is still found at its next letter. On another drive the
+    /// mark goes.
+    #[test]
+    fn a_root_met_again_on_its_own_drive_keeps_its_mark() {
+        let conn = fresh();
+        let id = ensure_root(&conn, "stick", "E:/hp").unwrap();
+        conn.execute(
+            "UPDATE library_roots SET volume = 'USB-1', volume_rel = 'hp' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        let marks = || -> (Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT volume, volume_rel FROM library_roots WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let on = |now: &'static str| move |_: &str, v: Option<&str>| v == Some(now);
+        ensure_root_by(&conn, "stick", "E:/hp", &on("USB-1")).unwrap();
+        assert_eq!(marks(), (Some("USB-1".into()), Some("hp".into())));
+        ensure_root_by(&conn, "stick", "E:/hp", &on("USB-2")).unwrap();
+        assert_eq!(marks(), (None, None));
+    }
+
+    /// #275: a root scanned or downloaded into again forgets a mark that says
+    /// it is not there, so the drive watch marks the one it is on now; a
     /// stick formatted afresh at the old mount point is not lost for good.
     #[test]
     fn a_root_met_again_forgets_its_drive() {

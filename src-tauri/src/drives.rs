@@ -100,17 +100,27 @@ pub fn mark(conn: &Connection, root: &Known, volume: &Volume) -> Result<bool, Db
 /// track that will not open because its drive is out, which is not a track to
 /// offer to remove. `None` for a track whose root is there, or no such track.
 pub fn out_for(conn: &Connection, media_id: i64) -> Result<Option<String>, DbError> {
-    let root: Option<(String, String)> = conn
+    out_for_by(conn, media_id, &here)
+}
+
+/// `out_for`, with whether a root is there decided by `is_here`.
+fn out_for_by(
+    conn: &Connection,
+    media_id: i64,
+    is_here: &dyn Fn(&str, Option<&str>) -> bool,
+) -> Result<Option<String>, DbError> {
+    let root: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT r.label, r.path FROM media m JOIN library_roots r ON r.id = m.root_id
+            "SELECT r.label, r.path, r.volume
+             FROM media m JOIN library_roots r ON r.id = m.root_id
              WHERE m.id = ?1",
             [media_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     Ok(root
-        .filter(|(_, path)| !Path::new(path).is_dir())
-        .map(|(label, _)| label))
+        .filter(|(_, path, volume)| !is_here(path, volume.as_deref()))
+        .map(|(label, _, _)| label))
 }
 
 /// A root that moved to where its drive is now.
@@ -200,6 +210,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// #275: a folder its drive has left is there and the drive is not, so
+    /// the track is away and not gone (D143), as the library's own list of
+    /// roots has it.
+    #[test]
+    fn a_track_whose_drive_left_its_folder_behind_is_away() {
+        let dir = scratch("left-behind");
+        let conn = library();
+        root(&conn, 1, &dir.to_string_lossy());
+        conn.execute("UPDATE library_roots SET volume = 'USB-1'", [])
+            .unwrap();
+        let id = track(&conn, 1, "a.mp3");
+        let on = |now: &'static str| move |_: &str, v: Option<&str>| v == Some(now);
+        assert_eq!(
+            out_for_by(&conn, id, &on("USB-2")).unwrap().as_deref(),
+            Some("hp")
+        );
+        assert_eq!(out_for_by(&conn, id, &on("USB-1")).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn root(conn: &Connection, id: i64, path: &str) {

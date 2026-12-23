@@ -95,17 +95,28 @@ pub fn remove_many(conn: &mut Connection, ids: &[i64]) -> Result<Vec<Removed>, D
 /// Ids of the rows under `root_id` whose files are not on disk.
 ///
 /// A missing *root* is not a missing file (D28: the drive is unplugged, the
-/// library is fine), so a root that is not a directory reports nothing rather
-/// than everything.
+/// library is fine), so a root that is not there reports nothing rather than
+/// everything. Not there is what the rest of the app calls it (`drives::here`,
+/// D203): a folder its drive has left behind is a folder with none of the
+/// root's files in it.
 pub fn missing(conn: &Connection, root_id: i64) -> Result<Vec<i64>, DbError> {
-    let root: Option<String> = conn
+    missing_by(conn, root_id, &crate::drives::here)
+}
+
+/// `missing`, with whether the root is there decided by `is_here`.
+fn missing_by(
+    conn: &Connection,
+    root_id: i64,
+    is_here: &dyn Fn(&str, Option<&str>) -> bool,
+) -> Result<Vec<i64>, DbError> {
+    let root: Option<(String, Option<String>)> = conn
         .query_row(
-            "SELECT path FROM library_roots WHERE id = ?1",
+            "SELECT path, volume FROM library_roots WHERE id = ?1",
             [root_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(root) = root.filter(|p| Path::new(p).is_dir()) else {
+    let Some((root, _)) = root.filter(|(path, volume)| is_here(path, volume.as_deref())) else {
         return Ok(Vec::new());
     };
     let mut st = conn.prepare("SELECT id, relpath FROM media WHERE root_id = ?1 ORDER BY id")?;
@@ -235,6 +246,22 @@ mod tests {
             playlist::add(&conn, pid, conn.last_insert_rowid()).unwrap();
         }
         (conn, pid)
+    }
+
+    /// #275: the folder a drive leaves behind on Linux is a folder, with none
+    /// of the root's files in it. Judged by the folder alone, a prune offer
+    /// still up when the drive went took every row of the root.
+    #[test]
+    fn a_root_whose_drive_left_its_folder_behind_has_nothing_missing() {
+        let dir = std::env::temp_dir().join("hp-missing-left-behind");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (conn, _) = fixture(&dir.to_string_lossy(), 3);
+        conn.execute("UPDATE library_roots SET volume = 'USB-1'", [])
+            .unwrap();
+        let on = |now: &'static str| move |_: &str, v: Option<&str>| v == Some(now);
+        assert!(missing_by(&conn, 1, &on("USB-2")).unwrap().is_empty());
+        assert_eq!(missing_by(&conn, 1, &on("USB-1")).unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
