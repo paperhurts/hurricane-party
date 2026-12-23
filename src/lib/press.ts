@@ -74,7 +74,7 @@ export function firstPress(click: Click): boolean {
  * Neither engine gives one when what was pressed is gone by the release, so
  * a note that waited for a click stood for as long as the window heard none,
  * and a double-click made an hour later, whose first press was such a one,
- * was stopped. The press is only heard, never stopped.
+ * was stopped.
  *
  * A double-click that no such action began is left alone: Dismiss down a
  * list of finished rows, a playlist's name renamed. One is not, where the
@@ -84,10 +84,12 @@ export function firstPress(click: Click): boolean {
  * stopped. Only a note that lapsed by time would close that, and the rule
  * has no timer.
  *
- * What acts on the press of the mouse and not on its click is not stopped. A
- * list box opens. And the keyboard's focus goes to what the second press fell
- * on, where one click leaves it on nothing: Space or Enter straight after an
- * accidental double-click presses that button.
+ * A later press of such a multi-click is kept from doing what a press does by
+ * itself, before any click: opening a list box, and taking the keyboard's
+ * focus. The second press of a double-click on the only download's Cancel
+ * falls on what rose into its place, and the focus with it, so that Space
+ * straight after took a track out of the playlist that was open. The press
+ * is not stopped, so whatever else hears presses still does.
  */
 export function firstPresses(win: Hears): <A extends unknown[], R>(act: (...args: A) => R) => (click: Click, ...args: A) => R | undefined {
   // Whether an action behind the rule has run since the count last started
@@ -99,11 +101,13 @@ export function firstPresses(win: Hears): <A extends unknown[], R>(act: (...args
     click.preventDefault();
   };
   // A press of its own starts the count again, whether or not a click comes
-  // of it. A later press of the multi-click does not, and is let through.
+  // of it. A later press of the multi-click does not, and gives nothing the
+  // focus.
   win.addEventListener(
     "mousedown",
     (down) => {
       if (firstPress(down)) taken = false;
+      else if (taken) down.preventDefault();
     },
     true,
   );

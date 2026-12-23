@@ -234,15 +234,26 @@ describe("the window, once a download button has taken a press", () => {
     expect(reached).toEqual([]);
   });
 
-  it("hears the press and never stops it, the later press of a multi-click included", () => {
-    // What acts on the press and not on the click is not the rule's to stop:
-    // a list box opens, and the keyboard's focus moves.
+  it("keeps a later press of the multi-click from giving anything the focus, and does not stop it", () => {
+    // What a press does by itself: a list box opens, and the keyboard's focus
+    // goes to the × that rose into the row's place, for the next Space.
     const { press, button } = downloads();
     const first = press(1);
     expect([first.stopped, first.prevented]).toEqual([false, false]);
     button(1, "cancel_job", 7);
-    const later = press(2);
-    expect([later.stopped, later.prevented]).toEqual([false, false]);
+    for (const n of [2, 3]) {
+      const later = press(n);
+      expect([later.stopped, later.prevented]).toEqual([false, true]);
+    }
+  });
+
+  it("leaves a later press alone where no download button began it", () => {
+    // Two presses in a text field choose a word, and that is the press's.
+    const { press, button } = downloads();
+    button(1, "pause_job", 7);
+    press(1);
+    const word = press(2);
+    expect([word.stopped, word.prevented]).toEqual([false, false]);
   });
 
   it("never stops the press that starts the count again, with a press taken before it", () => {
