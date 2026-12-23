@@ -11,6 +11,7 @@
     playAsks,
     playRefusal,
     playStep,
+    stripSays,
     toggleStep,
     trackSays,
     trackShows,
@@ -154,6 +155,11 @@
   let uiVol = $derived(remote ? remote.volume : vol);
   let elapsed = $derived(mmss(uiPos));
   let title = $derived(remote ? nameOf(remote) : nameOf(track));
+  // What the strip says is wrong, said only of what has the channel (D214).
+  // `error` is this window's track's or its engine's, and waits while a
+  // video is the transport: the strip, the mini-player's line and the
+  // picture beside them read this, never `error` itself.
+  let wrong = $derived(stripSays(error, !!remote));
   // Scroll only when there is something to scroll and something happening.
   // The shade's line is narrower: three buttons and the clock share it.
   let shadeMarquee = $derived(uiPlaying && title.length > 28);
@@ -628,7 +634,7 @@
     elapsedMinutes: String(Math.floor(uiPos / 60)).padStart(2, " "),
     elapsedSeconds: String(Math.floor(uiPos % 60)).padStart(2, "0"),
     // The strip is the one line the window has, so the error takes it (#43).
-    trackTitle: error ?? title,
+    trackTitle: wrong ?? title,
     position: uiDur > 0 ? uiPos / uiDur : 0,
     volume: uiVol,
     volumePercent: Math.round(uiVol * 100),
@@ -700,9 +706,9 @@
     >
     <button class="sb" onpointerdown={eat} onclick={() => step(1)} title="Next">▶▶</button>
     <span class="sep"></span>
-    <span class="stext" class:err={!!error}>
-      {#if error}
-        {error}
+    <span class="stext" class:err={!!wrong}>
+      {#if wrong}
+        {wrong}
       {:else if shadeMarquee}
         <span class="scroll" style:animation-duration="{title.length * 0.35}s">
           {title}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;{title}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;
@@ -742,7 +748,7 @@
         ? "Scope. Click for off"
         : `Off. Click for ${component === "kaleidoscope" ? "kaleidoscope" : "spectrum"}`}
   >
-    {#if error}
+    {#if wrong}
       <img class="oops" src={cooler} alt="" draggable="false" />
     {:else if visMode === "bars" && component === "kaleidoscope"}
       <Kaleidoscope
@@ -769,7 +775,7 @@
   <!-- The whole message on hover: the strip is one line and most errors are
        longer than it. The CSS strip always offered this; it came back with
        the error's move into the skin's slot. -->
-  <span class="errline" title={error}>{error}</span>
+  <span class="errline" title={wrong}>{wrong}</span>
   {#if missing && track}
     <button class="act" onpointerdown={eat} onclick={removeMissing} title="Remove from the library">
       remove
@@ -782,7 +788,7 @@
   title="MAIN"
   {shade}
   {binds}
-  slots={error ? { vis, trackTitle: strip } : { vis }}
+  slots={wrong ? { vis, trackTitle: strip } : { vis }}
   onaction={action}
   onslide={slide}
   onradar={(r) => (radarSaid = r)}

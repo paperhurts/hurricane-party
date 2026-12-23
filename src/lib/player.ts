@@ -302,3 +302,20 @@ export function firstLevel(worn: Level | null, own: boolean, track: number | nul
 export function windowTitle(held: { title: string } | null, bare: string): string {
   return held ? held.title : bare;
 }
+
+/**
+ * What Main's title strip says is wrong, or null when it has nothing to say
+ * (D214).
+ *
+ * An error in Main is its own track's, or its own engine's: the file that
+ * would not open, the element that refused. The strip is the one line the
+ * window has, and while a video is the transport it is the video's, as the
+ * clock and the buttons are (D81). So the message waits with its track. A
+ * track that would not open, left for a video, used to keep the strip and
+ * its remove over that video for as long as it played. When the channel
+ * comes back to the track the message is there again, as true of the track
+ * as when it was said.
+ */
+export function stripSays(error: string | null, video: boolean): string | null {
+  return video ? null : error;
+}
