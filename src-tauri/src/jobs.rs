@@ -281,19 +281,14 @@ impl Default for RunnerHandle {
     }
 }
 
-pub fn enqueue(
-    app: &AppHandle,
-    url: &str,
-    want_video: bool,
-    playlist_id: Option<i64>,
-) -> Result<Queued, DbError> {
+pub fn enqueue(app: &AppHandle, url: &str, want_video: bool) -> Result<Queued, DbError> {
     // The folder it is for is decided now (#154, D136): a person who picks
     // another folder later sends the downloads they queue after that there,
     // and this one still lands, or resumes, where it was going.
     let root = pipeline::library_root(app)
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    enqueue_in(app, url, want_video, playlist_id, root)
+    enqueue_in(app, url, want_video, root)
 }
 
 /// Queue a download for a given folder: the one a finished video is in, when
@@ -303,7 +298,6 @@ pub fn enqueue_in(
     app: &AppHandle,
     url: &str,
     want_video: bool,
-    playlist_id: Option<i64>,
     root: Option<String>,
 ) -> Result<Queued, DbError> {
     enqueue_with(
@@ -311,7 +305,7 @@ pub fn enqueue_in(
         NewJob {
             url,
             want_video,
-            playlist_id,
+            playlist_id: None,
             root,
             batch_id: None,
             estimate_bytes: None,
@@ -345,9 +339,42 @@ pub fn enqueue_with(app: &AppHandle, job: NewJob) -> Result<Queued, DbError> {
         let conn = db.0.lock().unwrap();
         queue(&conn, &job)?
     };
+    tell_queued(app);
+    Ok(queued)
+}
+
+/// Something was queued: wake the runner and redraw, once for a whole press.
+pub fn tell_queued(app: &AppHandle) {
     app.state::<RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
-    Ok(queued)
+}
+
+/// Queue the entries a person kept of a list, into a playlist of its own
+/// (#137), all of it or nothing (D222): a kill half way left a playlist that
+/// looked whole and was not. Returns the playlist and the jobs, in order.
+pub fn queue_list(
+    conn: &mut Connection,
+    name: &str,
+    urls: &[String],
+    want_video: bool,
+    root: Option<&str>,
+) -> Result<(i64, Vec<i64>), DbError> {
+    let tx = conn.transaction()?;
+    let playlist_id = crate::playlist::create(&tx, name)?;
+    let mut ids = Vec::with_capacity(urls.len());
+    for url in urls {
+        let job = NewJob {
+            url: url.trim(),
+            want_video,
+            playlist_id: Some(playlist_id),
+            root: root.map(str::to_string),
+            batch_id: None,
+            estimate_bytes: None,
+        };
+        ids.push(queue(&tx, &job)?.id);
+    }
+    tx.commit()?;
+    Ok((playlist_id, ids))
 }
 
 /// Queue a download, or find it there (D222). A link pasted twice is the
@@ -359,7 +386,7 @@ pub fn enqueue_with(app: &AppHandle, job: NewJob) -> Result<Queued, DbError> {
 /// Only a link by itself. One queued for a list has that list to be filed
 /// in, and one of a prep run is counted in that run, so each has a row of
 /// its own; two rows for one video take turns (`set_identity`).
-fn queue(conn: &Connection, job: &NewJob) -> Result<Queued, DbError> {
+pub fn queue(conn: &Connection, job: &NewJob) -> Result<Queued, DbError> {
     if job.playlist_id.is_none() && job.batch_id.is_none() {
         let there: Option<i64> = conn
             .query_row(
@@ -2269,6 +2296,44 @@ mod tests {
                 .unwrap()
                 .already
         );
+    }
+
+    /// D222: a list is queued whole or not at all, its playlist with it, and
+    /// every job of it knows the playlist (#137).
+    #[test]
+    fn a_list_is_queued_whole_or_not_at_all() {
+        let mut conn = fixture();
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        let urls = [
+            "https://youtu.be/a",
+            " https://youtu.be/b ",
+            "https://youtu.be/a",
+        ]
+        .map(str::to_string);
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER full BEFORE INSERT ON jobs WHEN new.url LIKE '%/b'
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+        assert!(queue_list(&mut conn, "Songs", &urls, true, Some("D:/Music")).is_err());
+        assert_eq!((count(&conn, "playlists"), count(&conn, "jobs")), (1, 0));
+
+        conn.execute_batch("DROP TRIGGER full;").unwrap();
+        let (list, ids) = queue_list(&mut conn, "Songs", &urls, true, Some("D:/Music")).unwrap();
+        assert_eq!(ids.len(), 3, "an entry a list has twice is queued twice");
+        let whole: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE playlist_id = ?1 AND want_video = 1
+                 AND status = 'queued' AND download_root = 'D:/Music'",
+                [list],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(whole, 3);
     }
 
     /// Three downloads of one video that nobody knew were one until they had

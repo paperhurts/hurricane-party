@@ -63,7 +63,7 @@ fn enqueue_url(
                 .to_string(),
         );
     }
-    jobs::enqueue(&app, url.trim(), want_video.unwrap_or(false), None).map_err(|e| e.to_string())
+    jobs::enqueue(&app, url.trim(), want_video.unwrap_or(false)).map_err(|e| e.to_string())
 }
 
 /// Read a pasted list without downloading anything (#137): its title, and
@@ -79,9 +79,9 @@ async fn probe_playlist(
 /// Queue the entries a person kept, into a playlist named after the list
 /// (#137).
 ///
-/// The playlist is made first and every job carries its id, so the association
-/// survives a kill: forty jobs that come back after a power cut still know
-/// which list they were for. Returns the playlist and how many jobs went in.
+/// Every job carries the playlist's id, so the association survives a kill:
+/// forty jobs that come back after a power cut still know which list they
+/// were for. Returns the playlist and how many jobs went in.
 #[tauri::command]
 fn enqueue_playlist(
     app: AppHandle,
@@ -94,24 +94,23 @@ fn enqueue_playlist(
     }
     let name = name.trim();
     let name = if name.is_empty() { "Playlist" } else { name };
-    let playlist_id = {
+    // The folder is decided at the press, as it is for one link (D136).
+    let root = pipeline::library_root(&app)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let (playlist_id, ids) = {
         let state = app.state::<Db>();
-        let conn = state.0.lock().unwrap();
-        playlist::create(&conn, name).map_err(|e| e.to_string())?
+        let mut conn = state.0.lock().unwrap();
+        jobs::queue_list(
+            &mut conn,
+            name,
+            &urls,
+            want_video.unwrap_or(false),
+            root.as_deref(),
+        )
+        .map_err(|e| e.to_string())?
     };
-    let mut ids = Vec::with_capacity(urls.len());
-    for url in urls {
-        ids.push(
-            jobs::enqueue(
-                &app,
-                url.trim(),
-                want_video.unwrap_or(false),
-                Some(playlist_id),
-            )
-            .map_err(|e| e.to_string())?
-            .id,
-        );
-    }
+    jobs::tell_queued(&app);
     let _ = app.emit("library-changed", ());
     Ok(QueuedList {
         playlist_id,
@@ -418,7 +417,7 @@ fn audio_from_video(app: AppHandle, id: i64) -> Result<FromVideo, String> {
             .map(|_| format!("https://www.youtube.com/watch?v={video_id}"))
     })
     .ok_or_else(no_link)?;
-    let job_id = jobs::enqueue_in(&app, &url, false, None, Some(root))
+    let job_id = jobs::enqueue_in(&app, &url, false, Some(root))
         .map_err(|e| e.to_string())?
         .id;
     Ok(FromVideo {
