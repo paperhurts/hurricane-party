@@ -310,8 +310,6 @@
 
   /** Let go of the track: the library removed it (#78), here or from its own window. */
   function unload() {
-    // Said here: emptying the element takes its `pause` event with it (#88).
-    graph?.idle();
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
@@ -684,7 +682,9 @@
   onpause={() => {
     playing = false;
     // Pause, stop, ended, unload: every way of going quiet ends here, so
-    // this is where the graph is told to let go of the device (#88).
+    // this is where the graph is told to let go of the device (#88). Only an
+    // unload may not: emptying the element drops its `pause`, and the graph
+    // listens for that itself.
     graph?.idle();
     push();
     tell();

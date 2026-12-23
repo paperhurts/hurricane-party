@@ -16,12 +16,22 @@ class FakeContext {
   createAnalyser = this.node;
 }
 
+/** An element with a track in it, or none, that says what the test has it say. */
+class FakeElement extends EventTarget {
+  src = true;
+  hasAttribute(name: string) {
+    return name === "src" && this.src;
+  }
+}
+
 let ctx: FakeContext;
+let el: FakeElement;
 let graph: AudioGraph;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal("AudioContext", FakeContext);
-  graph = new AudioGraph({} as HTMLMediaElement);
+  el = new FakeElement();
+  graph = new AudioGraph(el as unknown as HTMLMediaElement);
   ctx = graph.ctx as unknown as FakeContext;
 });
 afterEach(() => {
@@ -60,5 +70,18 @@ describe("letting go of the sound device (#88)", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     await graph.resume();
     expect(ctx.state).toBe("running");
+  });
+
+  it("lets go when the track is taken out of the element, whose `pause` never comes", async () => {
+    el.src = false;
+    el.dispatchEvent(new Event("emptied"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ctx.state).toBe("suspended");
+  });
+
+  it("holds on when the element is emptied for the next track", async () => {
+    el.dispatchEvent(new Event("emptied"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ctx.suspend).not.toHaveBeenCalled();
   });
 });
