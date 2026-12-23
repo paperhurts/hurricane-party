@@ -22,6 +22,11 @@ on:
   push:
     branches: [main]
 
+# It reads the code and says pass or fail. Said here, so the repo's default
+# for a workflow's token does not decide it.
+permissions:
+  contents: read
+
 concurrency:
   group: checks-${{ github.ref }}
   cancel-in-progress: true
@@ -92,7 +97,7 @@ jobs:
         with:
           node-version: 24
       - name: pnpm
-        run: npm install -g pnpm@9
+        run: npm install -g pnpm@9.15.9
       - name: pnpm install
         run: pnpm install --frozen-lockfile
       - name: svelte-check + tsc
