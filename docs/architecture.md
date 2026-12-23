@@ -268,6 +268,11 @@ within seconds when a drive goes or comes back. A root that is there remembers i
 the volume's serial number, so a flash drive back under another letter takes its root with
 it (`drives.rs`).
 
+There is one database connection behind one lock, and the thread that serves the windows
+takes it too. So nothing asks or reads a disk with the lock held: read the paths, let go,
+ask, and take it again to write. Whether a root is there is asked on a thread that may
+wait, and whoever may not wait reads what it last answered (`drives::Presence`, D218).
+
 ### Smart playlists
 
 A smart playlist has a rule and no `playlist_items` (#165, D144). The rule is versioned JSON
