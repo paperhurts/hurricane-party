@@ -245,6 +245,38 @@ describe("the window, once a download button has taken a press", () => {
     expect([later.stopped, later.prevented]).toEqual([false, false]);
   });
 
+  it("never stops the press that starts the count again, with a press taken before it", () => {
+    // The press the window hears the mouse for: one of its own, made while
+    // the note stands. It ends the note and goes on to what it fell on.
+    const { press, button } = downloads();
+    button(1, "cancel_job", 7);
+    const next = press(1);
+    expect([next.stopped, next.prevented]).toEqual([false, false]);
+  });
+
+  it("starts again at a click of its own whose press the window did not hear", () => {
+    // A click can come with no press of the mouse before it. By the Pointer
+    // Events rule a cancelled pointerdown gives none, and the reorder grips
+    // cancel theirs (read, not run on an engine). The click by itself still
+    // starts the count again, and is not stopped.
+    const { reached, through, button, other } = downloads();
+    button(1, "cancel_job", 7);
+    const alone = through("click", 1);
+    expect([alone.stopped, alone.prevented]).toEqual([false, false]);
+    other("click", 2, "play a track");
+    expect(reached).toEqual(["play a track"]);
+  });
+
+  it("starts again at a press of the mouse that carries no count", () => {
+    // Neither engine gives a real press a count of 0. A count an engine did
+    // not give still never leaves the window deaf.
+    const { reached, press, button, other } = downloads();
+    button(1, "cancel_job", 7);
+    press(0);
+    other("click", 2, "play a track");
+    expect(reached).toEqual(["play a track"]);
+  });
+
   it("leaves alone a double-click that no download button began, each press of it heard", () => {
     // Dismiss down a list of finished rows, and a playlist's name renamed by
     // a double-click: nothing behind the rule took the first of these clicks.
