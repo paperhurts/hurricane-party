@@ -44,7 +44,9 @@ cp "$root/src-tauri/icons/icon.png" "$icons/512x512/apps/hurricane-party.png"
 
 # Exec's argument is quoted, as the Desktop Entry spec asks of a path that may
 # hold a space; a `"`, `` ` ``, `$` or `\` in it is escaped with a backslash.
-quoted=$(printf '%s' "$bin" | sed 's/[\\"`$]/\\&/g')
+# The whole value is then read once more before that, where every backslash
+# is written twice, and a `%` would begin a field code, so it is doubled too.
+quoted=$(printf '%s' "$bin" | sed -e 's/[\\"`$]/\\&/g' -e 's/\\/\\\\/g' -e 's/%/%%/g')
 cat > "$entry" <<EOF
 [Desktop Entry]
 Type=Application
