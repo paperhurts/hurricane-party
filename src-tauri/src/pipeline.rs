@@ -1799,8 +1799,25 @@ fn playlist_from(
 /// struct because every call site destructures it on the spot.
 type ProgressLine = (u64, Option<u64>, Option<f64>, Option<u64>, String);
 
+/// How many fragments of a download are in before yt-dlp's estimate of its
+/// total is used: by then, of fragments of one size, it is at most about a
+/// tenth too high.
+const SETTLED_FRAGMENTS: f64 = 10.0;
+
 /// One `--progress-template` line. Pipe-delimited and parsed positionally —
 /// never scrape the human-readable bar (D4), which changes between releases.
+///
+/// The sixth field, after the status, is yt-dlp's estimate of the total,
+/// used only where the exact total is not known (#269): a download in
+/// fragments, which a long YouTube video often is, has only the estimate,
+/// and without it the bar pulsed for the whole run. Never less than what is
+/// already done, since an estimate can be passed near the end.
+///
+/// The seventh is how many fragments are in. yt-dlp counts the fragment under
+/// way twice, so the estimate swings up to (n + 2) / (n + 1) of the real size
+/// after n of them: 2.05 times it was measured during the second. Until
+/// `SETTLED_FRAGMENTS` are in the total stays unknown, or a download that
+/// fits would be marked over budget at its start (D138).
 fn parse_progress(line: &str) -> Option<ProgressLine> {
     let rest = line.strip_prefix("HPPROG|")?;
     let f: Vec<&str> = rest.split('|').collect();
@@ -1809,9 +1826,19 @@ fn parse_progress(line: &str) -> Option<ProgressLine> {
     }
     // yt-dlp emits "NA" for anything it doesn't know yet.
     let num = |s: &str| s.trim().parse::<f64>().ok();
+    let done = num(f[0]).unwrap_or(0.0) as u64;
+    let early = f
+        .get(6)
+        .and_then(|s| num(s))
+        .is_some_and(|n| n < SETTLED_FRAGMENTS);
+    let estimate = f
+        .get(5)
+        .filter(|_| !early)
+        .and_then(|s| num(s))
+        .map(|v| (v as u64).max(done));
     Some((
-        num(f[0]).unwrap_or(0.0) as u64,
-        num(f[1]).map(|v| v as u64),
+        done,
+        num(f[1]).map(|v| v as u64).or(estimate),
         num(f[2]),
         num(f[3]).map(|v| v as u64),
         f[4].trim().to_string(),
@@ -1874,7 +1901,8 @@ async fn download_media(
         "--newline".into(), // without this every progress line concatenates
         "--progress-template".into(),
         "download:HPPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|\
-         %(progress.speed)s|%(progress.eta)s|%(progress.status)s"
+         %(progress.speed)s|%(progress.eta)s|%(progress.status)s|\
+         %(progress.total_bytes_estimate)s|%(progress.fragment_index)s"
             .into(),
         "--merge-output-format".into(),
         "mp4".into(),
@@ -4595,6 +4623,49 @@ mod tests {
         assert_eq!(total, None, "unknown total must not become 0");
         assert_eq!(speed, None);
         assert_eq!(eta, None);
+        // With the estimate unknown too, still unknown.
+        let (_, total, ..) = parse_progress("HPPROG|4096|NA|NA|NA|downloading|NA").unwrap();
+        assert_eq!(total, None);
+    }
+
+    /// #269: a download in fragments knows only an estimate of its total,
+    /// and without it the bar pulsed for the whole run. The exact total wins
+    /// where there is one, and an estimate already passed is the bytes done.
+    #[test]
+    fn the_estimate_stands_in_for_an_unknown_total() {
+        let at = |line: &str| parse_progress(line).unwrap().1;
+        assert_eq!(
+            at("HPPROG|246933796|NA|1.5e6|NA|downloading|1210000000.5"),
+            Some(1_210_000_000)
+        );
+        assert_eq!(
+            at("HPPROG|1024|223779|52318.4|3|downloading|300000"),
+            Some(223_779)
+        );
+        assert_eq!(at("HPPROG|5000|NA|NA|NA|downloading|4000"), Some(5000));
+    }
+
+    /// The first fragments' estimates, as the pinned yt-dlp gave them for a
+    /// stream of 46 fragments and 4,736,472 bytes, run up to twice the size.
+    #[test]
+    fn the_first_fragments_estimate_is_not_believed() {
+        let at = |line: &str| parse_progress(line).unwrap().1;
+        assert_eq!(at("HPPROG|200000|NA|1e6|9|downloading|9709768|1"), None);
+        assert_eq!(at("HPPROG|1000000|NA|1e6|9|downloading|5400000|9"), None);
+        assert_eq!(
+            at("HPPROG|1100000|NA|1e6|9|downloading|4900000|10"),
+            Some(4_900_000)
+        );
+        // The exact total is believed from the first byte, and an estimate
+        // for something that is not in fragments is all there is.
+        assert_eq!(
+            at("HPPROG|1024|223779|1e6|3|downloading|300000|1"),
+            Some(223_779)
+        );
+        assert_eq!(
+            at("HPPROG|1024|NA|1e6|3|downloading|300000|NA"),
+            Some(300_000)
+        );
     }
 
     /// #162: the id a download's name carries, and nothing for a file the
