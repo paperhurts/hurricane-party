@@ -1,3 +1,4 @@
+mod again;
 pub mod bond;
 mod companion;
 mod control;
@@ -11,8 +12,11 @@ mod jobs;
 mod layout;
 mod library;
 mod localimport;
+mod media_keys;
 mod media_server;
+mod one_player;
 mod packs;
+mod pages;
 mod painted;
 mod pipeline;
 pub mod platform;
@@ -21,11 +25,14 @@ mod prep;
 mod radar;
 mod skins;
 mod smart;
+mod sound_name;
 mod storage;
 mod tray;
+mod unpacked;
 mod video;
 mod viz;
 mod watch;
+mod webview;
 pub mod wm;
 
 use db::Db;
@@ -43,9 +50,14 @@ async fn probe_url(
     pipeline::probe(&app, url.trim(), None).await
 }
 
-/// Queue a URL. Returns immediately; the runner picks it up.
+/// Queue a URL, or find it queued already (D222). Returns immediately; the
+/// runner picks it up.
 #[tauri::command]
-fn enqueue_url(app: AppHandle, url: String, want_video: Option<bool>) -> Result<i64, String> {
+fn enqueue_url(
+    app: AppHandle,
+    url: String,
+    want_video: Option<bool>,
+) -> Result<jobs::Queued, String> {
     // Validate before it reaches the queue so a bad URL fails at the button,
     // not three seconds later inside a worker.
     let clean = pipeline::validate_url(&url).map_err(|e| e.to_string())?;
@@ -58,7 +70,7 @@ fn enqueue_url(app: AppHandle, url: String, want_video: Option<bool>) -> Result<
                 .to_string(),
         );
     }
-    jobs::enqueue(&app, url.trim(), want_video.unwrap_or(false), None).map_err(|e| e.to_string())
+    jobs::enqueue(&app, url.trim(), want_video.unwrap_or(false)).map_err(|e| e.to_string())
 }
 
 /// Read a pasted list without downloading anything (#137): its title, and
@@ -74,9 +86,9 @@ async fn probe_playlist(
 /// Queue the entries a person kept, into a playlist named after the list
 /// (#137).
 ///
-/// The playlist is made first and every job carries its id, so the association
-/// survives a kill: forty jobs that come back after a power cut still know
-/// which list they were for. Returns the playlist and how many jobs went in.
+/// Every job carries the playlist's id, so the association survives a kill:
+/// forty jobs that come back after a power cut still know which list they
+/// were for. Returns the playlist and how many jobs went in.
 #[tauri::command]
 fn enqueue_playlist(
     app: AppHandle,
@@ -89,23 +101,23 @@ fn enqueue_playlist(
     }
     let name = name.trim();
     let name = if name.is_empty() { "Playlist" } else { name };
-    let playlist_id = {
+    // The folder is decided at the press, as it is for one link (D136).
+    let root = pipeline::library_root(&app)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let (playlist_id, ids) = {
         let state = app.state::<Db>();
-        let conn = state.0.lock().unwrap();
-        playlist::create(&conn, name).map_err(|e| e.to_string())?
+        let mut conn = state.0.lock().unwrap();
+        jobs::queue_list(
+            &mut conn,
+            name,
+            &urls,
+            want_video.unwrap_or(false),
+            root.as_deref(),
+        )
+        .map_err(|e| e.to_string())?
     };
-    let mut ids = Vec::with_capacity(urls.len());
-    for url in urls {
-        ids.push(
-            jobs::enqueue(
-                &app,
-                url.trim(),
-                want_video.unwrap_or(false),
-                Some(playlist_id),
-            )
-            .map_err(|e| e.to_string())?,
-        );
-    }
+    jobs::tell_queued(&app);
     let _ = app.emit("library-changed", ());
     Ok(QueuedList {
         playlist_id,
@@ -123,51 +135,80 @@ struct QueuedList {
     ids: Vec<i64>,
 }
 
+/// Work that waits on a disk, off the thread that serves the windows (D218).
+///
+/// A command that is not `async` runs on that thread, and while it waits no
+/// window draws, drags or answers. A drive asleep takes seconds and a server
+/// that has gone takes half a minute, so a command that asks a disk a person
+/// can unplug does it through here, or is all of it marked `command(async)`,
+/// as the ones that read or write what a person picked are. The answer comes
+/// back a moment later, which its caller has to be ready for.
+async fn off_the_windows<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, db::DbError> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| db::DbError::Io(e.to_string()))
+}
+
 // ---- the storage budget (#162, D138) ------------------------------------------
 
 /// What the library takes, the download drive's room, the ceiling, and the
 /// rates estimates are made from.
 #[tauri::command]
-fn storage_status(app: AppHandle) -> Result<storage::Status, String> {
-    storage::status(&app).map_err(|e| e.to_string())
+async fn storage_status(app: AppHandle) -> Result<storage::Status, db::DbError> {
+    off_the_windows(move || storage::status(&app)).await?
 }
 
 /// Set a ceiling on the whole library in bytes, or take it away with null.
 #[tauri::command]
-fn set_storage_ceiling(app: AppHandle, bytes: Option<u64>) -> Result<storage::Status, String> {
+async fn set_storage_ceiling(
+    app: AppHandle,
+    bytes: Option<u64>,
+) -> Result<storage::Status, db::DbError> {
     {
         let state = app.state::<Db>();
         let conn = state.0.lock().unwrap();
-        storage::set_ceiling(&conn, bytes).map_err(|e| e.to_string())?;
+        storage::set_ceiling(&conn, bytes)?;
     }
-    storage::status(&app).map_err(|e| e.to_string())
+    off_the_windows(move || storage::status(&app)).await?
 }
 
 // ---- integrity checking (#164, D142) ------------------------------------------
 
 /// The rows a check has marked, for the library's line.
 #[tauri::command]
-fn integrity_failures(app: AppHandle) -> Result<Vec<integrity::Failed>, db::DbError> {
-    let state = app.state::<Db>();
-    let conn = state.0.lock().unwrap();
-    integrity::failures(&conn)
+async fn integrity_failures(app: AppHandle) -> Result<Vec<integrity::Failed>, db::DbError> {
+    off_the_windows(move || {
+        integrity::failures(&app.state::<Db>(), &app.state::<drives::Presence>())
+    })
+    .await?
 }
 
 /// Take a file as it is now and hash it again: what a person presses when
-/// they changed it themselves.
+/// they changed it themselves. The database is handed over whole, not
+/// locked here: `accept` holds it to find the file and to write, and lets it
+/// go for the read, which for a film is minutes (D205).
 #[tauri::command]
 async fn integrity_accept(app: AppHandle, id: i64) -> Result<(), String> {
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app2.state::<Db>();
-        let conn = state.0.lock().unwrap();
-        integrity::accept(&conn, id)
+        integrity::accept(&state, id)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
     let _ = app.emit("integrity:changed", ());
     Ok(())
+}
+
+/// Delete a damaged download and fetch it again for the same track (D220).
+/// `path` is the file the dialog named and the person agreed to delete;
+/// `None` when the track had no file to ask about.
+#[tauri::command]
+async fn download_again(app: AppHandle, id: i64, path: Option<String>) -> Result<(), db::DbError> {
+    off_the_windows(move || again::download_again(&app, id, path.as_deref())).await?
 }
 
 /// Check everything now, for the day before a storm. Returns as soon as the
@@ -199,7 +240,7 @@ pub(crate) fn show_prep(app: &AppHandle) -> Result<(), String> {
         layout::ping(app);
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(app, LABEL, tauri::WebviewUrl::App("prep.html".into()))
+    webview::window(app, LABEL, "prep.html")
         .title("Hurricane Party Planning")
         .inner_size(760.0, 620.0)
         .min_inner_size(520.0, 420.0)
@@ -225,7 +266,7 @@ async fn open_settings(app: AppHandle) -> Result<(), String> {
         layout::ping(&app);
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(&app, LABEL, tauri::WebviewUrl::App("settings.html".into()))
+    webview::window(&app, LABEL, "settings.html")
         .title("hurricane-party — settings")
         .inner_size(780.0, 540.0)
         .min_inner_size(380.0, 360.0)
@@ -251,18 +292,14 @@ async fn open_visuals(app: AppHandle) -> Result<(), String> {
         layout::ping(&app);
         return Ok(());
     }
-    let w = tauri::WebviewWindowBuilder::new(
-        &app,
-        VISUALS,
-        tauri::WebviewUrl::App("visuals.html".into()),
-    )
-    .title("hurricane-party — visuals")
-    .inner_size(960.0, 540.0)
-    .min_inner_size(320.0, 180.0)
-    .resizable(true)
-    .decorations(true)
-    .build()
-    .map_err(|e| e.to_string())?;
+    let w = webview::window(&app, VISUALS, "visuals.html")
+        .title("hurricane-party — visuals")
+        .inner_size(960.0, 540.0)
+        .min_inner_size(320.0, 180.0)
+        .resizable(true)
+        .decorations(true)
+        .build()
+        .map_err(|e| e.to_string())?;
     let handle = app.clone();
     w.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -374,42 +411,46 @@ fn audio_from_video(app: AppHandle, id: i64) -> Result<FromVideo, String> {
         return Err("That is already audio.".into());
     }
     let file = std::path::Path::new(&root).join(&relpath);
-    // The audio path tidies a .webm next to the MP3 it makes, as its own
-    // scratch, so a .webm video would go before a person chose to delete it.
+    // D138 refuses a .webm video, because the audio path used to tidy any
+    // .webm next to the MP3 it made as its own scratch, so the video would go
+    // before a person chose to delete it. It no longer does (D204: a job
+    // clears away only the file its own download wrote), so the reason has
+    // gone and the words no longer give it. Lifting the refusal is the
+    // owner's call, and is not made here.
     if file
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
     {
-        return Err("A .webm video can't be made audio only here: making the MP3 would delete the video before you chose to.".into());
+        return Err("A .webm video can't be made audio only here.".into());
     }
-    let no_link = || {
-        "This video didn't come from a download, so there is no link to make its audio from."
-            .to_string()
-    };
-    let video_id = pipeline::video_id_of(&file).ok_or_else(no_link)?;
-    let url = {
+    let (link, from_a_download) = {
         let state = app.state::<Db>();
         let conn = state.0.lock().unwrap();
-        conn.query_row(
-            "SELECT url FROM jobs WHERE video_id = ?1 ORDER BY id DESC LIMIT 1",
-            [&video_id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-    }
-    .or_else(|| {
-        // Downloads nest by extractor (`youtube\Song [id].mp4`); a row whose
-        // job has been cleared still says where it came from.
-        relpath
-            .split(['\\', '/'])
-            .next()
-            .filter(|dir| dir.eq_ignore_ascii_case("youtube"))
-            .map(|_| format!("https://www.youtube.com/watch?v={video_id}"))
-    })
-    .ok_or_else(no_link)?;
-    let job_id =
-        jobs::enqueue_in(&app, &url, false, None, Some(root)).map_err(|e| e.to_string())?;
+        // The answer Download again… goes by: a video is about to be deleted
+        // for what this link sends (D227).
+        let link = again::link_of(&conn, &file).map_err(|e| e.to_string())?;
+        let from = again::from_a_download(&conn, &file).map_err(|e| e.to_string())?;
+        (link.map(|(url, _)| url), from)
+    };
+    let url = link
+        .or_else(|| {
+            // Downloads nest by extractor (`youtube\Song [id].mp4`); a row whose
+            // job has been cleared still says where it came from.
+            let folder = relpath.split(['\\', '/']).next()?;
+            let video_id = pipeline::video_id_of(&file)?;
+            folder
+                .eq_ignore_ascii_case("youtube")
+                .then(|| format!("https://www.youtube.com/watch?v={video_id}"))
+        })
+        .ok_or(if from_a_download {
+            "Two downloads share this video's name, so there is no telling which link to make its audio from."
+        } else {
+            "This video didn't come from a download, so there is no link to make its audio from."
+        })?;
+    let job_id = jobs::enqueue_in(&app, &url, false, Some(root))
+        .map_err(|e| e.to_string())?
+        .id;
     Ok(FromVideo {
         job_id,
         title,
@@ -499,7 +540,9 @@ fn library_path(app: AppHandle) -> Result<String, pipeline::PipelineError> {
 }
 
 /// Where downloads go (#154, D136): the folder, whether a person chose it or
-/// it is the app's own, and whether it is there right now.
+/// it is the app's own, and whether it is there: false once it has said that
+/// it is not (`drives::Presence::out`). `library-changed` says that it has
+/// answered something else since.
 #[derive(serde::Serialize)]
 struct DownloadDir {
     path: String,
@@ -510,10 +553,11 @@ struct DownloadDir {
 fn download_dir(app: &AppHandle) -> Result<DownloadDir, String> {
     let chosen = pipeline::chosen_root(app);
     let path = pipeline::library_root(app).map_err(|e| e.to_string())?;
+    let path = path.to_string_lossy().into_owned();
     Ok(DownloadDir {
-        present: path.is_dir(),
+        present: !app.state::<drives::Presence>().out(&path),
         chosen: chosen.is_some(),
-        path: path.to_string_lossy().into_owned(),
+        path,
     })
 }
 
@@ -530,25 +574,44 @@ fn get_download_dir(app: AppHandle) -> Result<DownloadDir, String> {
 /// fails at the button. Its files are allowed to play at once, and the queue
 /// is woken in case downloads were waiting on a folder.
 #[tauri::command]
-fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, String> {
-    let p = path.trim();
+async fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, String> {
+    let mut p = path.trim().to_string();
     if !p.is_empty() {
-        let dir = std::path::PathBuf::from(p);
-        if !dir.is_absolute() {
+        if !std::path::Path::new(&p).is_absolute() {
             return Err("that path is not absolute".into());
         }
-        if !dir.is_dir() {
-            return Err("there is no folder there".into());
-        }
-        let probe = dir.join(".hurricane-party-write-test");
-        std::fs::write(&probe, b"").map_err(|e| format!("the app cannot write there: {e}"))?;
-        let _ = std::fs::remove_file(&probe);
-        localimport::allow_root(&app, &dir);
+        let app2 = app.clone();
+        p = off_the_windows(move || {
+            if !drives::here(&p, None) {
+                return Err("there is no folder there".to_string());
+            }
+            let probe = std::path::Path::new(&p).join(".hurricane-party-write-test");
+            std::fs::write(&probe, b"").map_err(|e| format!("the app cannot write there: {e}"))?;
+            let _ = std::fs::remove_file(&probe);
+            // As the library calls it, so what lands there is in one root with
+            // what is there (D228). A drive the system will not say more of
+            // keeps the name it was picked by: it takes a file, as was seen.
+            let (db, presence) = (app2.state::<Db>(), app2.state::<drives::Presence>());
+            let name = localimport::name_of_folder(&db, std::path::Path::new(&p), |root| {
+                presence.out(root)
+            });
+            let path = name.unwrap_or(p);
+            // Chosen again with its drive out, a root is out all the same,
+            // however much of a folder its mount point is (#275).
+            let volume = {
+                let conn = db.0.lock().unwrap();
+                drives::at(&conn, &path).map_err(|e| e.to_string())?.volume
+            };
+            drives::check(&app2, &path, volume.as_deref());
+            Ok(path)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     }
     {
         let state = app.state::<Db>();
         let conn = state.0.lock().unwrap();
-        db::set_setting(&conn, pipeline::DOWNLOAD_DIR_SETTING, p).map_err(|e| e.to_string())?;
+        db::set_setting(&conn, pipeline::DOWNLOAD_DIR_SETTING, &p).map_err(|e| e.to_string())?;
     }
     app.state::<RunnerHandle>().notify.notify_one();
     let _ = app.emit("jobs-changed", ());
@@ -557,12 +620,31 @@ fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, String>
 
 /// Open the library folder in Explorer (#155). It takes no path: the folder
 /// is the one downloads go to, so a page that asks can open that and nothing
-/// else. `library_root` makes the folder again if it has gone, as a download
-/// would.
+/// else. `library_root` makes the app's own folder again if it has gone, as a
+/// download would.
+///
+/// Whether there is a folder to open is all it asks, and it tells nobody.
+/// That is not whether the root is there: on Linux a mount point is a folder
+/// with its drive out too (#275), and an answer from here put its tracks back
+/// as ones that play.
 #[tauri::command]
-fn open_library_folder(app: AppHandle) -> Result<(), String> {
+async fn open_library_folder(app: AppHandle) -> Result<(), String> {
     let dir = pipeline::library_root(&app).map_err(|e| e.to_string())?;
-    platform::platform().open_folder(&dir)
+    let path = dir.to_string_lossy().into_owned();
+    if !off_the_windows(move || drives::here(&path, None))
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!("{} is not there", dir.display()));
+    }
+    // The shell is spoken to from the thread the windows are on, which is
+    // the one that is set up for it, and now that the folder has answered.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(platform::platform().open_folder(&dir));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
 }
 
 // ---- local folder import (D28 roots, D34 titles, D50 tags) -----------------
@@ -595,17 +677,33 @@ async fn add_local_folder(
 fn list_roots(app: AppHandle) -> Result<Vec<localimport::Root>, db::DbError> {
     let state = app.state::<Db>();
     let conn = state.0.lock().unwrap();
-    localimport::list_roots(&conn)
+    localimport::list_roots(&conn, &app.state::<drives::Presence>())
 }
 
 /// The root a track is under, named, when its drive is out (D143). Main asks
 /// when a file will not open, so it says "plug it in" rather than offering to
 /// remove a track that is only away.
+///
+/// The file not opening is newer than the root's last answer, so a root that
+/// was there is asked again. One that was out already is not waited for.
 #[tauri::command]
-fn track_drive_out(app: AppHandle, id: i64) -> Result<Option<String>, db::DbError> {
-    let state = app.state::<Db>();
-    let conn = state.0.lock().unwrap();
-    drives::out_for(&conn, id)
+async fn track_drive_out(app: AppHandle, id: i64) -> Result<Option<String>, db::DbError> {
+    let root = {
+        let state = app.state::<Db>();
+        let conn = state.0.lock().unwrap();
+        drives::root_of(&conn, id)?
+    };
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    if !app.state::<drives::Presence>().there(&root.path) {
+        return Ok(Some(root.label));
+    }
+    off_the_windows(move || {
+        let there = drives::check(&app, &root.path, root.volume.as_deref());
+        (!there).then_some(root.label)
+    })
+    .await
 }
 
 // ---- taking things out (#78) -------------------------------------------------
@@ -613,24 +711,22 @@ fn track_drive_out(app: AppHandle, id: i64) -> Result<Option<String>, db::DbErro
 /// The row goes; the file stays. Returns where the file still is, so the
 /// library window can offer the separate step.
 #[tauri::command]
-fn remove_from_library(app: AppHandle, id: i64) -> Result<library::Removed, db::DbError> {
-    let removed = {
-        let state = app.state::<Db>();
-        let mut conn = state.0.lock().unwrap();
-        library::remove(&mut conn, id)?
-    };
+async fn remove_from_library(app: AppHandle, id: i64) -> Result<library::Removed, db::DbError> {
+    let app2 = app.clone();
+    let removed = off_the_windows(move || library::remove(&app2.state::<Db>(), id)).await??;
     let _ = app.emit("library-changed", ());
     Ok(removed)
 }
 
 /// A checked selection goes together (D84), in one transaction.
 #[tauri::command]
-fn remove_tracks(app: AppHandle, ids: Vec<i64>) -> Result<Vec<library::Removed>, db::DbError> {
-    let removed = {
-        let state = app.state::<Db>();
-        let mut conn = state.0.lock().unwrap();
-        library::remove_many(&mut conn, &ids)?
-    };
+async fn remove_tracks(
+    app: AppHandle,
+    ids: Vec<i64>,
+) -> Result<Vec<library::Removed>, db::DbError> {
+    let app2 = app.clone();
+    let removed =
+        off_the_windows(move || library::remove_many(&app2.state::<Db>(), &ids)).await??;
     if !removed.is_empty() {
         let _ = app.emit("library-changed", ());
     }
@@ -639,12 +735,9 @@ fn remove_tracks(app: AppHandle, ids: Vec<i64>) -> Result<Vec<library::Removed>,
 
 /// Drop the rows under one root whose files are gone. Returns how many.
 #[tauri::command]
-fn prune_root(app: AppHandle, root_id: i64) -> Result<usize, db::DbError> {
-    let n = {
-        let state = app.state::<Db>();
-        let mut conn = state.0.lock().unwrap();
-        library::prune(&mut conn, root_id)?
-    };
+async fn prune_root(app: AppHandle, root_id: i64) -> Result<usize, db::DbError> {
+    let app2 = app.clone();
+    let n = off_the_windows(move || library::prune(&app2.state::<Db>(), root_id)).await??;
     if n > 0 {
         let _ = app.emit("library-changed", ());
     }
@@ -654,19 +747,25 @@ fn prune_root(app: AppHandle, root_id: i64) -> Result<usize, db::DbError> {
 /// The one destructive action. Inside a library root only; the frontend has
 /// already shown the path and asked.
 #[tauri::command]
-fn delete_media_file(app: AppHandle, path: String) -> Result<(), db::DbError> {
-    let state = app.state::<Db>();
-    let conn = state.0.lock().unwrap();
-    library::delete_file(&conn, &path)
+async fn delete_media_file(app: AppHandle, path: String) -> Result<(), db::DbError> {
+    off_the_windows(move || {
+        let presence = app.state::<drives::Presence>();
+        library::delete_file(&app.state::<Db>(), &path, |root| presence.out(root))
+    })
+    .await?
 }
 
 // ---- control API (D9/D15) ---------------------------------------------------
 
 /// The webview reporting playback state. Rust has no audio (D5), so this is
 /// the only way the control channel can answer `status` truthfully.
+///
+/// `started` comes only from Main, with the report it makes as it asks its
+/// element to play a track that has not begun (D214); the video window never
+/// sends it.
 #[tauri::command]
-fn report_state(app: AppHandle, state: hp_control::PlayerState) {
-    control::update_state(&app, state);
+fn report_state(app: AppHandle, state: hp_control::PlayerState, started: Option<bool>) {
+    control::update_state(&app, state, started.unwrap_or(false));
 }
 
 /// Main reporting the analyser's ramp, which it resolves from the skin and
@@ -691,6 +790,14 @@ fn transport(app: AppHandle, cmd: String, arg: Option<f64>) -> Result<(), String
 #[tauri::command]
 fn transport_state(app: AppHandle) -> hp_control::PlayerState {
     control::current(&app)
+}
+
+/// The track's level, as Main last set it: what a video window with no level
+/// of its own plays its first video at (D214). It asks, so no window has to
+/// be told. `None` until Main has reported.
+#[tauri::command]
+fn track_level(app: AppHandle) -> Option<f64> {
+    control::track_level(&app)
 }
 
 // ---- viz stream (D15, #6) ---------------------------------------------------
@@ -768,23 +875,19 @@ async fn open_video(app: AppHandle, id: i64, raise: Option<bool>) -> Result<(), 
     let quiet = !raise && wm::player_down(&app);
     let pending = app.state::<video::SwitchAcks>().expect(id);
     let started = std::time::Instant::now();
-    let window = tauri::WebviewWindowBuilder::new(
-        &app,
-        LABEL,
-        tauri::WebviewUrl::App(format!("video.html?id={id}").into()),
-    )
-    .title("hurricane-party — video")
-    .inner_size(960.0, 560.0)
-    .min_inner_size(320.0, 200.0)
-    .resizable(true)
-    .decorations(true)
-    // Never takes the keyboard (#191). While the person has the player down
-    // in the taskbar and did not ask for this video, it is built hidden and
-    // then shown straight into the taskbar beside it.
-    .focused(false)
-    .visible(!quiet)
-    .build()
-    .map_err(|e| e.to_string())?;
+    let window = webview::window(&app, LABEL, &format!("video.html?id={id}"))
+        .title("hurricane-party — video")
+        .inner_size(960.0, 560.0)
+        .min_inner_size(320.0, 200.0)
+        .resizable(true)
+        .decorations(true)
+        // Never takes the keyboard (#191). While the person has the player down
+        // in the taskbar and did not ask for this video, it is built hidden and
+        // then shown straight into the taskbar beside it.
+        .focused(false)
+        .visible(!quiet)
+        .build()
+        .map_err(|e| e.to_string())?;
     if quiet {
         platform::platform().show_minimized_no_activate(platform::handle_of(&window));
     } else if raise {
@@ -1066,14 +1169,15 @@ fn get_cookies_file(app: AppHandle) -> String {
 /// must exist when it is set, so a typo fails at the button rather than three
 /// minutes later inside a download.
 #[tauri::command]
-fn set_cookies_file(app: AppHandle, path: String) -> Result<String, String> {
+async fn set_cookies_file(app: AppHandle, path: String) -> Result<String, String> {
     let p = path.trim();
     if !p.is_empty() {
         let pb = std::path::PathBuf::from(p);
         if !pb.is_absolute() {
             return Err("that path is not absolute".into());
         }
-        if !pb.is_file() {
+        let there = off_the_windows(move || pb.is_file()).await;
+        if !there.map_err(|e| e.to_string())? {
             return Err("there is no file there".into());
         }
     }
@@ -1107,18 +1211,20 @@ fn os_name() -> &'static str {
 }
 
 #[tauri::command]
-fn get_ffmpeg(app: AppHandle) -> OwnFfmpeg {
+async fn get_ffmpeg(app: AppHandle) -> Result<OwnFfmpeg, db::DbError> {
+    let app2 = app.clone();
+    let own = off_the_windows(move || pipeline::own_ffmpeg(&app2)).await?;
+    // The setting last: it may have been changed while the drive was asked.
     let path = {
         let state = app.state::<Db>();
         let conn = state.0.lock().unwrap();
         db::get_setting(&conn, pipeline::FFMPEG_SETTING).unwrap_or_default()
     };
-    let present = pipeline::own_ffmpeg(&app).is_some();
-    OwnFfmpeg {
+    Ok(OwnFfmpeg {
+        present: own.is_some_and(|p| p == std::path::Path::new(path.trim())),
         path,
-        present,
         file: format!("ffmpeg{}", std::env::consts::EXE_SUFFIX),
-    }
+    })
 }
 
 /// Use an ffmpeg of a person's own, or the bundled one again with "".
@@ -1150,9 +1256,16 @@ async fn set_ffmpeg(app: AppHandle, path: String) -> Result<String, String> {
         pipeline::named_like_ffmpeg(&named)?;
         let ask = |flag: &'static str| {
             let cmd = app.shell().command(&pb).args(["-hide_banner", flag]);
+            let app = app.clone();
             async move {
                 use tauri_plugin_shell::process::CommandEvent;
+                let closing = || "the app is closing".to_string();
+                let starting = jobs::starting(&app).ok_or_else(closing)?;
                 let (mut rx, child) = cmd.spawn().map_err(|e| format!("it would not run: {e}"))?;
+                // With whatever it starts (D221): a package manager's ffmpeg
+                // is often a small program that starts the real one.
+                let child = jobs::Child::new(child, None);
+                let held = jobs::Reading::of(&app, child, starting).ok_or_else(closing)?;
                 let mut out = Vec::new();
                 // An ffmpeg answers these in well under a second. One that
                 // has not answered in ten is not one to keep, and is stopped.
@@ -1172,7 +1285,7 @@ async fn set_ffmpeg(app: AppHandle, path: String) -> Result<String, String> {
                     .await
                     .is_err()
                 {
-                    let _ = child.kill();
+                    held.end();
                     return Err("it did not answer within ten seconds".to_string());
                 }
                 Ok(String::from_utf8_lossy(&out).into_owned())
@@ -1253,7 +1366,7 @@ fn toggle_library(app: AppHandle) {
 fn list_playlists(app: AppHandle) -> Result<Vec<playlist::Playlist>, db::DbError> {
     let state = app.state::<Db>();
     let conn = state.0.lock().unwrap();
-    playlist::list(&conn)
+    playlist::list(&conn, &app.state::<drives::Presence>())
 }
 
 #[tauri::command]
@@ -1375,11 +1488,18 @@ fn get_concurrency(app: AppHandle) -> usize {
     db::concurrency(&conn)
 }
 
+/// How many downloads run at once. The runner is woken for it: with every
+/// slot taken it sleeps until one frees, and a person who raised the number
+/// saw nothing start until a film had ended (D222).
 #[tauri::command]
 fn set_concurrency(app: AppHandle, n: usize) -> Result<(), db::DbError> {
-    let state = app.state::<Db>();
-    let conn = state.0.lock().unwrap();
-    db::set_setting(&conn, "download.concurrency", &n.clamp(1, 4).to_string())
+    {
+        let state = app.state::<Db>();
+        let conn = state.0.lock().unwrap();
+        db::set_setting(&conn, "download.concurrency", &n.clamp(1, 4).to_string())?;
+    }
+    app.state::<jobs::RunnerHandle>().notify.notify_one();
+    Ok(())
 }
 
 /// Shuffle and repeat (#115, D97). The library holds them while it runs and
@@ -1433,7 +1553,7 @@ fn skins_dir(app: &AppHandle) -> std::path::PathBuf {
 
 const SKINS_DIR_SETTING: &str = "skins.dir";
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_skin(app: AppHandle, path: String) -> Result<skins::Unpacked, skins::SkinError> {
     let p = std::path::Path::new(&path);
     // A painted folder is picked by its manifest (#146), so the one dialog
@@ -1450,7 +1570,7 @@ fn import_skin(app: AppHandle, path: String) -> Result<skins::Unpacked, skins::S
 
 /// Start a template to paint (#146): a new folder inside the one the person
 /// chose, remembered as the only place `write_template_file` may write.
-#[tauri::command]
+#[tauri::command(async)]
 fn start_template(app: AppHandle, parent: String) -> Result<String, skins::SkinError> {
     let dir = skins::start_template(std::path::Path::new(&parent), "my-skin")?;
     *app.state::<skins::TemplateDir>().0.lock().unwrap() = Some(dir.clone());
@@ -1458,7 +1578,7 @@ fn start_template(app: AppHandle, parent: String) -> Result<String, skins::SkinE
 }
 
 /// One of the template's files, as a raw body with its name in a header.
-#[tauri::command]
+#[tauri::command(async)]
 fn write_template_file(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("write_template_file: expected a raw body".into());
@@ -1491,7 +1611,7 @@ fn make_skin(app: AppHandle, name: String) -> Result<skins::Made, skins::SkinErr
 
 /// The bytes of a picture the person chose, for the webview to decode. Raw, so
 /// a large photo does not become a JSON array of numbers on the way (#131).
-#[tauri::command]
+#[tauri::command(async)]
 fn read_picture(path: String) -> Result<tauri::ipc::Response, skins::SkinError> {
     skins::read_picture(std::path::Path::new(&path)).map(tauri::ipc::Response::new)
 }
@@ -1570,12 +1690,9 @@ struct SkinOnDisk {
 
 #[tauri::command]
 fn read_skin(app: AppHandle, id: String) -> Result<SkinOnDisk, skins::SkinError> {
-    let dir = skins_dir(&app).join(&id);
-    // Through `text_of`, so a manifest a person saved with a byte-order mark
-    // still parses (#146).
-    let manifest = std::fs::read(dir.join("manifest.json"))
-        .map(skins::text_of)
-        .map_err(|e| skins::SkinError::Io(format!("{id}: {e}")))?;
+    // The id names an installed skin, one of the folders `list_skins` offers
+    // from the skins directory, and never a path (`manifest_of`).
+    let (dir, manifest) = skins::manifest_of(&skins_dir(&app), &id)?;
     let art = skins::contents(&dir);
     Ok(SkinOnDisk {
         manifest,
@@ -1781,14 +1898,15 @@ fn clear_track_eq(app: AppHandle, id: i64) -> Result<(), db::DbError> {
 /// Every preset in the `.eqf` files the person picked (D31). Read here, not
 /// over the asset protocol: a preset file lives wherever they keep it.
 #[tauri::command]
-fn import_eqf(
+async fn import_eqf(
     app: AppHandle,
     paths: Vec<String>,
     shipped: Vec<eq_presets::Shipped>,
-) -> eq_presets::Imported {
+) -> Result<eq_presets::Imported, db::DbError> {
+    let files = off_the_windows(move || eq_presets::read_all(paths)).await?;
     let state = app.state::<Db>();
     let conn = state.0.lock().unwrap();
-    eq_presets::import(&conn, &paths, &shipped)
+    Ok(eq_presets::import(&conn, &files, &shipped))
 }
 
 #[tauri::command]
@@ -1883,7 +2001,7 @@ fn set_companion_pick(app: AppHandle, id: String) -> Result<(), String> {
 /// Bring a finished companion in (#208): its companion.json or a zip of one.
 /// The companion's own loader checks it (D162), and a pack it refuses is
 /// taken out again, with its reason.
-#[tauri::command]
+#[tauri::command(async)]
 fn import_companion(app: AppHandle, path: String) -> Result<packs::PackInfo, String> {
     let dir = companions_dir(&app);
     let id = packs::import(std::path::Path::new(&path), &dir)?;
@@ -1935,7 +2053,7 @@ fn remove_companion(app: AppHandle, id: String) -> Result<(), String> {
 /// Start a companion to paint (D163): a new folder inside the one the person
 /// chose, remembered as the only place `write_companion_template_file` may
 /// write.
-#[tauri::command]
+#[tauri::command(async)]
 fn start_companion_template(app: AppHandle, parent: String) -> Result<String, String> {
     let dir = skins::start_template(std::path::Path::new(&parent), "my-companion")
         .map_err(|e| e.to_string())?;
@@ -1945,7 +2063,7 @@ fn start_companion_template(app: AppHandle, parent: String) -> Result<String, St
 
 /// One of the companion template's files, as a raw body with its name in a
 /// header.
-#[tauri::command]
+#[tauri::command(async)]
 fn write_companion_template_file(
     app: AppHandle,
     request: tauri::ipc::Request<'_>,
@@ -2068,12 +2186,18 @@ fn wire_library_close(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
+        // First: whether there is a library for the rest to work on, and
+        // whether it is ours to open (D217).
+        .plugin(one_player::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(pages::own_pages_only())
         .manage(RunnerHandle::default())
         .manage(jobs::Running::default())
         .manage(control::ControlState::default())
         .manage(control::Broadcaster::default())
+        .manage(media_keys::MediaKeys::default())
+        .manage(sound_name::SoundName::default())
         .manage(viz::VizHub::default())
         .manage(companion::Companion::default())
         .manage(wm::Wm::default())
@@ -2114,12 +2238,13 @@ pub fn run() {
             }
 
             let handle = app.handle().clone();
-            let path = handle
-                .path()
-                .app_data_dir()
-                .expect("no app data dir")
-                .join("hurricane-party.db");
-            let mut conn = db::open(&path).expect("couldn't open the database");
+            let data = handle.path().app_data_dir().expect("no app data dir");
+            pipeline::forget_cookie_read(&data);
+            pipeline::sweep_unpacked(&handle);
+            // Opened by `one_player`, before there was a window to ask it
+            // anything (D217).
+            let db = app.state::<Db>();
+            let mut conn = db.0.lock().unwrap();
 
             // D10: anything that was mid-flight when the process died goes back
             // in the queue. This re-enters the runner; it does NOT start over,
@@ -2141,12 +2266,16 @@ pub fn run() {
                 Err(e) => eprintln!("root normalization failed: {e}"),
             }
 
-            app.manage(Db(std::sync::Mutex::new(conn)));
+            drop(conn);
+            app.manage(drives::Presence::default());
 
             // Asset-protocol scope is runtime state and doesn't survive a
             // restart the way the library_roots rows do, so re-grant it or
-            // yesterday's imported folder stops playing today.
-            localimport::allow_known_roots(&handle);
+            // yesterday's imported folder stops playing today. A root that
+            // does not answer in a second is waited for from here on by a
+            // thread of its own, not by this one, which has the windows to
+            // show (D218).
+            drives::at_launch(&handle);
 
             jobs::spawn_runner(handle.clone());
             // The roots, watched while the app runs (#111, D137).
@@ -2169,6 +2298,10 @@ pub fn run() {
             wm::register(&handle)?;
             wire_focus_events(&handle);
             wire_library_close(&handle);
+            // The media keys, in Main's name (D231).
+            media_keys::take(&handle);
+            // And its name on its sound in the volume list (D232).
+            sound_name::watch(&handle);
             // Last: the windows are only revealed once the bond graph and the
             // ownership topology behind them are real.
             wm::show_classic_windows(&handle)?;
@@ -2256,6 +2389,7 @@ pub fn run() {
             report_palette,
             transport,
             transport_state,
+            track_level,
             viz_frame,
             viz_demand,
             wm_drag_start,
@@ -2299,6 +2433,7 @@ pub fn run() {
             set_prep_draft,
             integrity_failures,
             integrity_accept,
+            download_again,
             integrity_check_now,
             dismiss_jobs,
             audio_from_video,
@@ -2326,6 +2461,14 @@ pub fn run() {
             start_companion_template,
             write_companion_template_file
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        // The one thing done on the way out: what is still downloading is
+        // ended (D221) and the kills are waited for (D210). The exits
+        // themselves (D63, D87) are untouched.
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                jobs::before_exit(app);
+            }
+        });
 }

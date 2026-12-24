@@ -12,10 +12,10 @@
 //! thread, and D54's deadlock cannot happen here.
 
 use super::stub::StubPlatform;
-use super::{DiskSpace, NativeWindow, TreeEvent, TreeWatch, Volume, WindowPlatform};
-use std::ffi::CString;
+use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform};
+use std::ffi::{CStr, CString};
 use std::os::raw::{c_long, c_uchar, c_ulong};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 use x11_dl::xlib;
 
@@ -50,20 +50,52 @@ fn worth_saying(floated: &mut Vec<c_ulong>, w: c_ulong, on: bool) -> bool {
     }
 }
 
-thread_local! {
-    /// This thread's Xlib and display, opened on first use and kept for the
-    /// life of the thread. None when there is no X server to talk to.
-    static X: Option<(xlib::Xlib, *mut xlib::Display)> = {
-        let x = xlib::Xlib::open().ok();
-        x.and_then(|x| {
-            let d = unsafe { (x.XOpenDisplay)(ptr::null()) };
-            (!d.is_null()).then_some((x, d))
-        })
-    };
+/// Xlib and a display this thread opened. Closed with the thread: the ones
+/// that settle the windows (D182) live a second or two, and each would leave
+/// its connection open for good, out of the few hundred an X server takes.
+struct Connection {
+    x: xlib::Xlib,
+    d: NonNull<xlib::Display>,
 }
 
+/// Held to open a display and to close one. Xlib keeps the process's
+/// displays in one list, which before libX11 1.8 only `XInitThreads` guards.
+static DISPLAYS: Mutex<()> = Mutex::new(());
+
+impl Connection {
+    /// The display of this name, or the one `DISPLAY` names. None when it
+    /// cannot be opened: no X server, or one that has all the clients it takes.
+    fn open(name: Option<&CStr>) -> Option<Connection> {
+        let x = xlib::Xlib::open().ok()?;
+        let _list = DISPLAYS.lock();
+        let d = unsafe { (x.XOpenDisplay)(name.map_or(ptr::null(), CStr::as_ptr)) };
+        // Made only once there is a display to close: dropping one takes the
+        // lock held here, and this thread would wait for itself for good.
+        let d = NonNull::new(d)?;
+        Some(Connection { x, d })
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _list = DISPLAYS.lock();
+        // Nothing of ours goes with it: the windows are GTK's. An X error it
+        // brings in goes to GDK's handler, which lets another display's be.
+        unsafe { (self.x.XCloseDisplay)(self.d.as_ptr()) };
+    }
+}
+
+thread_local! {
+    /// This thread's connection, opened on first use and kept for the life
+    /// of the thread. None when there is no X server to talk to.
+    static X: Option<Connection> = Connection::open(None);
+}
+
+/// None too as the thread ends, once its connection is closed, for a call
+/// made from another thread-local's destructor.
 fn with_x<R>(f: impl FnOnce(&xlib::Xlib, *mut xlib::Display) -> R) -> Option<R> {
-    X.with(|x| x.as_ref().map(|(x, d)| f(x, *d)))
+    X.try_with(|c| c.as_ref().map(|c| f(&c.x, c.d.as_ptr())))
+        .ok()?
 }
 
 fn atom(x: &xlib::Xlib, d: *mut xlib::Display, name: &str) -> c_ulong {
@@ -116,6 +148,30 @@ fn first_long(bytes: &[u8]) -> Option<c_long> {
     bytes
         .get(..std::mem::size_of::<c_long>())
         .map(|b| c_long::from_ne_bytes(b.try_into().unwrap()))
+}
+
+/// Ask the window manager for something about window `w`, as EWMH has it: a
+/// client message to the root, with what is asked in `data`.
+fn ask_wm(x: &xlib::Xlib, d: *mut xlib::Display, w: c_ulong, what: &str, data: [c_long; 4]) {
+    unsafe {
+        let root = (x.XDefaultRootWindow)(d);
+        let mut ev: xlib::XEvent = std::mem::zeroed();
+        ev.client_message.type_ = xlib::ClientMessage;
+        ev.client_message.window = w;
+        ev.client_message.message_type = atom(x, d, what);
+        ev.client_message.format = 32;
+        for (i, v) in data.into_iter().enumerate() {
+            ev.client_message.data.set_long(i, v);
+        }
+        (x.XSendEvent)(
+            d,
+            root,
+            0,
+            xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
+            &mut ev,
+        );
+        (x.XFlush)(d);
+    }
 }
 
 /// The X window of this process titled `title`, searched from the root down.
@@ -211,29 +267,41 @@ impl WindowPlatform for X11Platform {
         if w.is_none() || !worth_saying(&mut FLOATED.lock().unwrap(), w.0 as c_ulong, on) {
             return;
         }
-        with_x(|x, d| unsafe {
-            let root = (x.XDefaultRootWindow)(d);
-            let mut ev: xlib::XEvent = std::mem::zeroed();
-            ev.client_message.type_ = xlib::ClientMessage;
-            ev.client_message.window = w.0 as c_ulong;
-            ev.client_message.message_type = atom(x, d, "_NET_WM_STATE");
-            ev.client_message.format = 32;
-            ev.client_message.data.set_long(0, on as c_long);
-            ev.client_message
-                .data
-                .set_long(1, atom(x, d, "_NET_WM_STATE_ABOVE") as c_long);
-            ev.client_message.data.set_long(2, 0);
+        with_x(|x, d| {
+            let above = atom(x, d, "_NET_WM_STATE_ABOVE") as c_long;
             // Source indication 1: a normal application.
-            ev.client_message.data.set_long(3, 1);
-            (x.XSendEvent)(
+            ask_wm(
+                x,
                 d,
-                root,
-                0,
-                xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
-                &mut ev,
+                w.0 as c_ulong,
+                "_NET_WM_STATE",
+                [on as c_long, above, 0, 1],
             );
-            (x.XFlush)(d);
         });
+    }
+
+    /// `_NET_ACTIVE_WINDOW`: out of the taskbar, raised, and given the
+    /// keyboard, by a window manager that will. With no time on it, which
+    /// Mutter takes as now: the press was made in another process, and with
+    /// the last one this process saw Mutter would only say that the window is
+    /// ready. Any X program can ask this of any window, so asking it for one
+    /// gives nothing away. True says it was asked.
+    ///
+    /// Asked once GTK has nothing else to do. tao's `show` and `unminimize`
+    /// wait in a queue of GTK's, and the library they bring back is to come
+    /// up before this window and not over it.
+    fn activate(&self, w: NativeWindow) -> bool {
+        if w.is_none() || with_x(|_, _| ()).is_none() {
+            return false;
+        }
+        gtk::glib::idle_add_once(move || {
+            with_x(|x, d| {
+                // Source indication 1, as above; no time; no window of ours
+                // named as the one in front.
+                ask_wm(x, d, w.0 as c_ulong, "_NET_ACTIVE_WINDOW", [1, 0, 0, 0]);
+            });
+        });
+        true
     }
 
     /// ICCCM: `WM_STATE` is IconicState (3). Not the map state: Mutter keeps
@@ -258,6 +326,29 @@ impl WindowPlatform for X11Platform {
             (x.XMapWindow)(d, w.0 as c_ulong);
             (x.XFlush)(d);
         });
+    }
+
+    /// GTK's own box. tao has started GTK by now; without a display to start
+    /// it on there is nowhere to put one.
+    fn message_box(&self, text: &str, wrong: bool) {
+        use gtk::prelude::{DialogExt, GtkWindowExt};
+        if gtk::init().is_err() {
+            return;
+        }
+        let kind = if wrong {
+            gtk::MessageType::Error
+        } else {
+            gtk::MessageType::Info
+        };
+        let d = gtk::MessageDialog::new(
+            None::<&gtk::Window>,
+            gtk::DialogFlags::empty(),
+            kind,
+            gtk::ButtonsType::Ok,
+            text,
+        );
+        d.set_title("hurricane-party");
+        d.run();
     }
 
     fn show_minimized_no_activate(&self, w: NativeWindow) {
@@ -321,8 +412,8 @@ impl WindowPlatform for X11Platform {
         true
     }
 
-    fn kill_tree(&self, pid: u32) {
-        procs::kill_tree(pid)
+    fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {
+        Box::new(procs::Tree::new(pid))
     }
 
     fn spawn_quiet(
@@ -387,11 +478,123 @@ impl WindowPlatform for X11Platform {
     fn mounts_of(&self, id: &str) -> Vec<std::path::PathBuf> {
         drives::mounts_of(id)
     }
+
+    /// A mount point is a folder, and outlives its drive: left empty when a
+    /// drive mounted by hand goes, or a dead mount whose every read fails
+    /// (#275). So a root marked with a drive is there only where its folder
+    /// can be read and is on that drive. Unmarked, it is its folder, as
+    /// before; a network share has no id, so is never read here.
+    fn root_here(&self, path: &std::path::Path, volume: Option<&str>) -> bool {
+        if !path.is_dir() {
+            return false;
+        }
+        let Some(id) = volume.filter(|v| !v.is_empty()) else {
+            return true;
+        };
+        std::fs::read_dir(path).is_ok() && drives::volume_of(path).is_some_and(|v| v.id == id)
+    }
+
+    /// By what the file is and not by its path: a stick formatted for Windows
+    /// takes `Song.mp3` and `song.mp3` for one file here too, and a path
+    /// comes back in the capitals it was asked in.
+    ///
+    /// Two hard links are one file as well, and yet two: deleting one leaves
+    /// the other. So a file with more than one name is the same only by one
+    /// of them, in one folder. The folder is asked what it is too, since a
+    /// drive bound to a second place has two paths for it.
+    fn same_file(&self, a: &std::path::Path, b: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let what = |p: &std::path::Path| p.metadata().ok().map(|m| (m.dev(), m.ino()));
+        let Ok(meta) = a.metadata() else {
+            return false;
+        };
+        if what(b) != Some((meta.dev(), meta.ino())) {
+            return false;
+        }
+        if meta.is_dir() || meta.nlink() < 2 {
+            return true;
+        }
+        let named = |p: &std::path::Path| {
+            let real = p.canonicalize().ok()?;
+            let name = real.file_name()?.to_string_lossy().to_lowercase();
+            Some((name, what(real.parent()?)?))
+        };
+        named(a).is_some_and(|a| Some(a) == named(b))
+    }
+
+    /// By what each folder on the way lists, for the same reason.
+    fn as_spelled(&self, root: &std::path::Path, rel: &std::path::Path) -> bool {
+        let mut at = root.to_path_buf();
+        rel.components().all(|part| {
+            let listed = std::fs::read_dir(&at).is_ok_and(|names| {
+                names
+                    .flatten()
+                    .any(|entry| entry.file_name() == part.as_os_str())
+            });
+            at.push(part);
+            listed
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #275: a root marked with a drive is there only on that drive. The
+    /// checkout is on a real drive with an id; the test folder is made in
+    /// its build folder for that.
+    #[test]
+    fn a_root_is_there_only_on_the_drive_it_was_marked_with() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/hp-root-here");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = X11Platform;
+        // Unmarked: its folder, as before.
+        assert!(p.root_here(&dir, None));
+        assert!(p.root_here(&dir, Some("")));
+        // Marked with the drive it is on.
+        if let Some(v) = drives::volume_of(&dir) {
+            assert!(p.root_here(&dir, Some(&v.id)));
+        }
+        // Marked with another: an empty mount point left by the drive that
+        // was there, or a folder of the same name on the system drive.
+        assert!(!p.root_here(&dir, Some("0000-0000")));
+        // Not there at all.
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!p.root_here(&dir, None));
+    }
+
+    /// D228: one file by another path is the same; one of its hard links is
+    /// not, since deleting that leaves this.
+    #[test]
+    fn a_hard_link_is_a_file_of_its_own() {
+        let dir = std::env::temp_dir().join("hp-x11-same-file");
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["A", "B"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let (a, b) = (dir.join("A/s.mp3"), dir.join("B/s.mp3"));
+        std::fs::write(&a, b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("A"), dir.join("Way")).unwrap();
+        let way = dir.join("Way/s.mp3");
+        let p = X11Platform;
+        assert!(p.same_file(&a, &way), "one name");
+        std::fs::hard_link(&a, &b).unwrap();
+        std::fs::hard_link(&a, dir.join("A/other.mp3")).unwrap();
+        assert!(p.same_file(&a, &way), "one of three names, by two paths");
+        assert!(!p.same_file(&a, &b));
+        assert!(!p.same_file(&a, &dir.join("A/other.mp3")));
+        assert!(!p.same_file(&a, &dir.join("A/none.mp3")));
+        assert!(p.same_file(&dir.join("A"), &dir.join("Way")), "a folder");
+        assert!(!p.same_file(&dir.join("A"), &dir.join("B")));
+
+        let spelled = |rel: &str| p.as_spelled(&dir, std::path::Path::new(rel));
+        assert!(spelled("A/s.mp3"));
+        assert!(!spelled("a/s.mp3"));
+        assert!(!spelled("A/S.mp3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_window_never_floated_is_not_told_to_sink() {
@@ -406,5 +609,42 @@ mod tests {
         assert!(worth_saying(&mut floated, 7, false));
         assert!(!worth_saying(&mut floated, 7, false), "sunk already");
         assert!(floated.is_empty());
+    }
+
+    /// What `f` gives on a thread that has since ended. One that is stuck
+    /// fails the test in ten seconds, where a join would wait for good.
+    fn on_a_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || tx.send(f()).unwrap());
+        let said = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let said = said.expect("the thread is stuck");
+        thread.join().unwrap();
+        said
+    }
+
+    /// A name with no `:` in it is no display's, so Xlib looks for no server
+    /// and this is the same with an X server and without.
+    #[test]
+    fn a_display_that_cannot_be_opened_is_none() {
+        assert!(on_a_thread(|| Connection::open(Some(c"nowhere")).is_none()));
+    }
+
+    /// Needs an X server; where there is none, as on CI, there is no
+    /// connection to leave open.
+    #[test]
+    fn a_thread_that_ends_closes_its_connection() {
+        let socket = on_a_thread(|| {
+            with_x(|x, d| {
+                let fd = unsafe { (x.XConnectionNumber)(d) };
+                std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap()
+            })
+        });
+        let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .collect();
+        if let Some(socket) = socket {
+            assert!(!open.contains(&socket), "{} is open", socket.display());
+        }
     }
 }

@@ -13,7 +13,7 @@
                 autobuild (D133).
 
     Versions are PINNED (O11). A surprise yt-dlp bump the day before a storm is the
-    wrong failure. Every file comes from this project's own sidecars release, where
+    wrong failure. Every file comes from this project's own sidecars releases, where
     the exact archives are kept (D184): yt-dlp prunes its dated ffmpeg autobuilds
     after a few weeks, which is how the first pin went 404. Each archive is checked
     against its SHA-256 and each program against its own, so a machine holding any
@@ -31,13 +31,15 @@
 #>
 [CmdletBinding()]
 param(
-    # The sidecars release (D184) and what it holds: yt-dlp 2026.08.19, deno
-    # 2.6.4, and yt-dlp's ffmpeg autobuild-2026-10-01-19-27.
-    [string]$Mirror       = "https://github.com/paperhurts/hurricane-party/releases/download/sidecars-2026-10",
-    [string]$YtDlpSha     = "66674953fe251b89f4d08c5f0e35e0728679bd67ab3d7d05c0562af101dd3e7a",
+    # The sidecars releases (D184) and what they hold: yt-dlp 2026.12.12 and
+    # deno 2.9.10 in the first, yt-dlp's ffmpeg autobuild-2026-10-01-19-27 in
+    # the second.
+    [string]$Mirror       = "https://github.com/paperhurts/hurricane-party/releases/download/sidecars-2026-12",
+    [string]$FfmpegMirror = "https://github.com/paperhurts/hurricane-party/releases/download/sidecars-2026-10",
+    [string]$YtDlpSha     = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
     [string]$DenoZip      = "deno-x86_64-pc-windows-msvc.zip",
-    [string]$DenoZipSha   = "0774ae74018ef970ac7364ecec5ef1689b2d67c177be8a541540ef106149d1d9",
-    [string]$DenoExeSha   = "58a59444d6318f933a9e115b4519df13d305b36818b724ca44aa2c4e7f42ad93",
+    [string]$DenoZipSha   = "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d",
+    [string]$DenoExeSha   = "428008ea031e5de664a50d321e1f628bde45d6d40d333e861868b1af412340b2",
     [string]$FfmpegZip    = "ffmpeg-N-127083-g65a3870462-win64-gpl.zip",
     [string]$FfmpegZipSha = "c10df25bfdd2f8ecfdbca2eefe6feb6391ae6d55c4d9795cf613ebd747d87ceb",
     [string]$FfmpegExeSha = "763ba7b90492a41f5f57cb7c9e3f488de6c44507fa5bb36e9b8917e8c8355a81",
@@ -71,9 +73,9 @@ function Need($name, $Sha) {
 }
 
 # A download that is not the pinned file is refused, not shipped.
-function Fetch($file, $Sha) {
+function Fetch($file, $Sha, $From = $Mirror) {
     $out = Join-Path $tmp $file
-    Invoke-WebRequest -Uri "$Mirror/$file" -OutFile $out -UseBasicParsing
+    Invoke-WebRequest -Uri "$From/$file" -OutFile $out -UseBasicParsing
     $got = Sha256 $out
     if ($got -ne $Sha) {
         throw "${file}: the download's SHA-256 is $got, not the pinned $Sha"
@@ -110,7 +112,7 @@ if ($dest) {
 $dest = Need "ffmpeg" $FfmpegExeSha
 if ($dest) {
     Write-Host "fetching ffmpeg (D133: yt-dlp's build, ~190 MB)" -ForegroundColor Cyan
-    Unzip (Fetch $FfmpegZip $FfmpegZipSha) "ffmpeg.exe" $dest $FfmpegExeSha
+    Unzip (Fetch $FfmpegZip $FfmpegZipSha $FfmpegMirror) "ffmpeg.exe" $dest $FfmpegExeSha
 }
 
 # A dev build runs its sidecars from target\debug (and a local release build

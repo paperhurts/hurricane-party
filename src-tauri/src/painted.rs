@@ -227,6 +227,20 @@ fn decode(bytes: &[u8]) -> Result<Image, String> {
     decode_named(bytes, "the sheet")
 }
 
+/// How big a PNG says it is, from the first 24 bytes of the file: its
+/// signature, and the width and height its header chunk opens with. Nothing
+/// of the picture is read, so a set of frames can be added up before any of
+/// them is decoded (`frames::charge`).
+pub(crate) fn size_named(bytes: &[u8], what: &str) -> Result<(u32, u32), String> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let head = bytes
+        .get(..24)
+        .filter(|b| b.starts_with(SIGNATURE) && &b[12..16] == b"IHDR")
+        .ok_or_else(|| format!("{what} is not a PNG"))?;
+    let side = |at: usize| u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    Ok((side(16), side(20)))
+}
+
 /// A PNG as straight RGBA8, refused before anything is allocated when it is
 /// bigger than a companion could want (`purricane.md`: a 16k x 16k PNG is a
 /// denial of service dressed as a unicorn). `what` names it in the errors.

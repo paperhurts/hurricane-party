@@ -1,13 +1,12 @@
 <#
     viz-client.ps1 - a harness for the viz channel, and the ruler for #7.
 
-    NOT the example client control-api.md asks for; that ships at v1.0 with
-    the frozen protocol, in Python. This subscribes over the control pipe,
+    NOT the example client: that is examples/viz_bars.py. This subscribes over the control pipe,
     opens the per-subscriber pipe it is given, reads binary frames, and
     reports how far behind the analyser's read each one arrived.
 
-    The protocol is UNDOCUMENTED AND UNSTABLE until v1.0. Do not build
-    anything real against it yet.
+    The protocol is frozen at version 1 since v1.0 (D151), and
+    docs/control-api.md is its reference.
 
     Usage:
       tools\viz-client.ps1                          # 32 bands, 30 Hz, u8, 10 s, then a summary

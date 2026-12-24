@@ -1,6 +1,7 @@
 //! Playlists and library queries.
 
 use crate::db::{self, DbError};
+use crate::drives::Presence;
 use crate::smart;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -114,12 +115,15 @@ fn candidates(conn: &Connection) -> Result<Vec<smart::Candidate>, DbError> {
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
-/// The roots whose drive is out (D143). A question for the disk, asked once
-/// per root rather than once per track.
-fn absent_roots(conn: &Connection) -> Result<std::collections::HashSet<i64>, DbError> {
-    Ok(crate::localimport::list_roots(conn)?
+/// The roots whose drive is out (D143), by what each last answered: a list is
+/// drawn with the database held, which is no time to ask a disk (D218).
+fn absent_roots(
+    conn: &Connection,
+    presence: &Presence,
+) -> Result<std::collections::HashSet<i64>, DbError> {
+    Ok(crate::drives::known(conn)?
         .into_iter()
-        .filter(|r| !r.present)
+        .filter(|r| !presence.there(&r.path))
         .map(|r| r.id)
         .collect())
 }
@@ -128,8 +132,13 @@ fn absent_roots(conn: &Connection) -> Result<std::collections::HashSet<i64>, DbE
 /// matched as the library's search box matches (`smart::words_match`), newest
 /// first, leaving out any on a drive that is out (D143). How many matched,
 /// and at most `limit` of them.
-pub fn search(conn: &Connection, q: &str, limit: usize) -> Result<(usize, Vec<MediaRow>), DbError> {
-    let absent = absent_roots(conn)?;
+pub fn search(
+    conn: &Connection,
+    presence: &Presence,
+    q: &str,
+    limit: usize,
+) -> Result<(usize, Vec<MediaRow>), DbError> {
+    let absent = absent_roots(conn, presence)?;
     let terms = smart::terms(q);
     let hits: Vec<MediaRow> = list_media(conn)?
         .into_iter()
@@ -142,7 +151,11 @@ pub fn search(conn: &Connection, q: &str, limit: usize) -> Result<(usize, Vec<Me
 
 /// What `queue_playlist` would start (#182): the list's name and how many of
 /// its tracks can play now. `None` when there is no such list.
-pub fn playable(conn: &Connection, id: i64) -> Result<Option<(String, usize)>, DbError> {
+pub fn playable(
+    conn: &Connection,
+    presence: &Presence,
+    id: i64,
+) -> Result<Option<(String, usize)>, DbError> {
     let name: Option<String> = conn
         .query_row("SELECT name FROM playlists WHERE id = ?1", [id], |r| {
             r.get(0)
@@ -151,7 +164,7 @@ pub fn playable(conn: &Connection, id: i64) -> Result<Option<(String, usize)>, D
     let Some(name) = name else {
         return Ok(None);
     };
-    let absent = absent_roots(conn)?;
+    let absent = absent_roots(conn, presence)?;
     let n = items(conn, id)?
         .iter()
         .filter(|t| !absent.contains(&t.root_id))
@@ -219,8 +232,8 @@ pub fn set_rule(conn: &Connection, id: i64, rule: &smart::Rule) -> Result<(), Db
     Ok(())
 }
 
-pub fn list(conn: &Connection) -> Result<Vec<Playlist>, DbError> {
-    let absent = absent_roots(conn)?;
+pub fn list(conn: &Connection, presence: &Presence) -> Result<Vec<Playlist>, DbError> {
+    let absent = absent_roots(conn, presence)?;
     let mut st = conn.prepare(
         "SELECT i.playlist_id, m.root_id, COUNT(*) FROM playlist_items i
          JOIN media m ON m.id = i.media_id GROUP BY i.playlist_id, m.root_id",
@@ -548,9 +561,11 @@ pub fn move_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drives::asked;
 
     fn names(conn: &Connection) -> Vec<String> {
-        list(conn).unwrap().into_iter().map(|p| p.name).collect()
+        let lists = list(conn, &asked(conn)).unwrap();
+        lists.into_iter().map(|p| p.name).collect()
     }
 
     #[test]
@@ -616,7 +631,7 @@ mod tests {
             ["At Port", "Beach"],
             "a new download appears"
         );
-        let lists = list(&conn).unwrap();
+        let lists = list(&conn, &asked(&conn)).unwrap();
         let me = lists.iter().find(|p| p.id == id).unwrap();
         assert!(me.smart);
         assert_eq!(me.rule.as_ref(), Some(&rule));
@@ -625,7 +640,7 @@ mod tests {
         assert!(!theirs.smart && theirs.rule.is_none());
 
         // Removing a track from the library takes it out, with nothing to cascade.
-        crate::library::remove(&mut conn, port).unwrap();
+        db::lend(&mut conn, |db| crate::library::remove(db, port)).unwrap();
         assert_eq!(titles(&conn), ["Beach"]);
 
         // No hand edits, and the list is as it was.
@@ -676,7 +691,7 @@ mod tests {
             add(&conn, pid, conn.last_insert_rowid()).unwrap();
         }
         let other = create(&conn, "nothing out").unwrap();
-        let lists = list(&conn).unwrap();
+        let lists = list(&conn, &asked(&conn)).unwrap();
         let find = |id| lists.iter().find(|p| p.id == id).unwrap();
         assert_eq!((find(pid).count, find(pid).offline), (3, 2));
         assert_eq!((find(other).count, find(other).offline), (0, 0));
@@ -796,13 +811,13 @@ mod tests {
         add_track(3, "Swamp", "Ian Stocker", 3);
         add_track(2, "Déjà Vu", "Beyoncé", 4);
 
-        let (total, hits) = search(&conn, "STOCKER", 50).unwrap();
+        let (total, hits) = search(&conn, &asked(&conn), "STOCKER", 50).unwrap();
         assert_eq!(total, 2, "Swamp is on the stick, which is out");
         let ids: Vec<i64> = hits.iter().map(|t| t.id).collect();
         assert_eq!(ids, [port, beach], "newest first");
-        let (total, hits) = search(&conn, "beyonce deja", 50).unwrap();
+        let (total, hits) = search(&conn, &asked(&conn), "beyonce deja", 50).unwrap();
         assert_eq!((total, hits.len()), (1, 1));
-        let (total, hits) = search(&conn, "stocker", 1).unwrap();
+        let (total, hits) = search(&conn, &asked(&conn), "stocker", 1).unwrap();
         assert_eq!((total, hits.len()), (2, 1), "capped, with the total");
 
         let list = create(&conn, "Road Tripping").unwrap();
@@ -814,10 +829,10 @@ mod tests {
             .unwrap();
         add(&conn, list, swamp).unwrap();
         assert_eq!(
-            playable(&conn, list).unwrap(),
+            playable(&conn, &asked(&conn), list).unwrap(),
             Some(("Road Tripping".to_string(), 1))
         );
-        assert_eq!(playable(&conn, 999).unwrap(), None);
+        assert_eq!(playable(&conn, &asked(&conn), 999).unwrap(), None);
     }
 
     /// #114: a checked selection goes in at the end, in the order given, a
@@ -1061,7 +1076,7 @@ mod tests {
         let ids: std::collections::BTreeSet<i64> = r.iter().map(|x| x.0).collect();
         assert_eq!(ids.len(), 4);
         assert!(mv(&mut conn, pid, r[0], at(None, Some(r[3]))));
-        crate::library::remove(&mut conn, r[1].1).unwrap();
+        db::lend(&mut conn, |db| crate::library::remove(db, r[1].1)).unwrap();
         assert_eq!(rows(&conn, pid), [r[2], r[3], r[0]]);
         assert!(list_media(&conn).unwrap().iter().all(|m| m.item.is_none()));
         let rule = smart::Rule::parse(r#"{"v":1}"#).unwrap();
@@ -1089,5 +1104,29 @@ mod tests {
                 after: Some(3)
             }
         );
+    }
+
+    /// D218: the lists and the pipe's search are read with the database held,
+    /// so they go by what each root last answered and ask no disk.
+    #[test]
+    fn which_drives_are_out_is_remembered_not_asked() {
+        let (conn, pid) = fixture(2);
+        let root = crate::drives::known(&conn).unwrap().remove(0);
+        let presence = Presence::default();
+        let ((), asked) = crate::drives::during::asks(
+            |_| {},
+            || {
+                for (there, offline) in [(true, 0), (false, 2), (true, 0)] {
+                    presence.note(&root.path, there);
+                    let lists = list(&conn, &presence).unwrap();
+                    assert_eq!(lists.iter().find(|p| p.id == pid).unwrap().offline, offline);
+                    let can_play = playable(&conn, &presence, pid).unwrap().unwrap().1;
+                    assert_eq!(can_play as i64, 2 - offline);
+                    let (found, _) = search(&conn, &presence, "", 50).unwrap();
+                    assert_eq!(found as i64, 2 - offline);
+                }
+            },
+        );
+        assert_eq!(asked, 0);
     }
 }

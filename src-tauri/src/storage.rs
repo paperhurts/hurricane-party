@@ -86,17 +86,26 @@ pub fn set_ceiling(conn: &Connection, bytes: Option<u64>) -> Result<(), DbError>
     db::set_setting(conn, CEILING_SETTING, value.as_deref().unwrap_or(""))
 }
 
-/// The whole picture, as the library window's footer shows it.
+/// The whole picture, as the library window's footer shows it. It asks the
+/// download drive for its room, so not on the thread that serves the windows
+/// (D218); one that was out when it was last asked is not asked again here.
+///
+/// The drive first and the rows last, so an answer that a slow drive held up
+/// is still about the library as it is when it arrives.
 pub fn status(app: &AppHandle) -> Result<Status, DbError> {
+    // Outside the lock: `library_root` reads a setting of its own.
+    let drive = crate::pipeline::library_root(app)
+        .ok()
+        .filter(|dir| {
+            let presence = app.state::<crate::drives::Presence>();
+            presence.there(&dir.to_string_lossy())
+        })
+        .and_then(|dir| platform::platform().disk_space(&dir));
     let (library_bytes, ceiling, (audio_bps, video_bps)) = {
         let state = app.state::<db::Db>();
         let conn = state.0.lock().unwrap();
         (library_bytes(&conn)?, ceiling(&conn), rates(&conn)?)
     };
-    // Outside the lock: `library_root` reads a setting of its own.
-    let drive = crate::pipeline::library_root(app)
-        .ok()
-        .and_then(|dir| platform::platform().disk_space(&dir));
     Ok(Status {
         library_bytes,
         drive,
