@@ -258,6 +258,17 @@ pub trait WindowPlatform: Send + Sync {
         args: &[&std::ffi::OsStr],
     ) -> std::io::Result<std::process::Output>;
 
+    /// D231: the system's media controls for this app, in the name of `w`,
+    /// with `pressed` called for each key, on any thread. `None` where the
+    /// engine keeps them, as WebKitGTK does on Linux. On the main thread.
+    fn take_media_controls(
+        &self,
+        _w: NativeWindow,
+        _pressed: Box<dyn Fn(MediaKey) + Send + Sync>,
+    ) -> Option<Box<dyn MediaControls>> {
+        None
+    }
+
     /// Open a folder in the OS file manager (#155). Not about a window
     /// either, and here for the same reason as `hold_tree`: there is no
     /// portable call, and the shell's own "open" is the one that gets a path
@@ -330,6 +341,31 @@ pub trait WindowPlatform: Send + Sync {
             .canonicalize()
             .is_ok_and(|real| real.ends_with(rel))
     }
+}
+
+/// A key of the system's media controls (D231).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKey {
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+}
+
+/// What the system's media controls say is on (D231).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlaying {
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+}
+
+/// The system's media controls, taken for this app until it ends (D231).
+pub trait MediaControls: Send + Sync {
+    /// Show this, or with `None` leave them, and the keys, to others. May
+    /// wait on the system: not on the main thread.
+    fn show(&self, now: Option<&NowPlaying>);
 }
 
 /// How the lock file is opened everywhere (D217): made once, never emptied.

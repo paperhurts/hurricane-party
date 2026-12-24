@@ -12,6 +12,7 @@ mod jobs;
 mod layout;
 mod library;
 mod localimport;
+mod media_keys;
 mod media_server;
 mod one_player;
 mod packs;
@@ -30,6 +31,7 @@ mod unpacked;
 mod video;
 mod viz;
 mod watch;
+mod webview;
 pub mod wm;
 
 use db::Db;
@@ -237,7 +239,7 @@ pub(crate) fn show_prep(app: &AppHandle) -> Result<(), String> {
         layout::ping(app);
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(app, LABEL, tauri::WebviewUrl::App("prep.html".into()))
+    webview::window(app, LABEL, "prep.html")
         .title("Hurricane Party Planning")
         .inner_size(760.0, 620.0)
         .min_inner_size(520.0, 420.0)
@@ -263,7 +265,7 @@ async fn open_settings(app: AppHandle) -> Result<(), String> {
         layout::ping(&app);
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(&app, LABEL, tauri::WebviewUrl::App("settings.html".into()))
+    webview::window(&app, LABEL, "settings.html")
         .title("hurricane-party — settings")
         .inner_size(780.0, 540.0)
         .min_inner_size(380.0, 360.0)
@@ -289,18 +291,14 @@ async fn open_visuals(app: AppHandle) -> Result<(), String> {
         layout::ping(&app);
         return Ok(());
     }
-    let w = tauri::WebviewWindowBuilder::new(
-        &app,
-        VISUALS,
-        tauri::WebviewUrl::App("visuals.html".into()),
-    )
-    .title("hurricane-party — visuals")
-    .inner_size(960.0, 540.0)
-    .min_inner_size(320.0, 180.0)
-    .resizable(true)
-    .decorations(true)
-    .build()
-    .map_err(|e| e.to_string())?;
+    let w = webview::window(&app, VISUALS, "visuals.html")
+        .title("hurricane-party — visuals")
+        .inner_size(960.0, 540.0)
+        .min_inner_size(320.0, 180.0)
+        .resizable(true)
+        .decorations(true)
+        .build()
+        .map_err(|e| e.to_string())?;
     let handle = app.clone();
     w.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -876,23 +874,19 @@ async fn open_video(app: AppHandle, id: i64, raise: Option<bool>) -> Result<(), 
     let quiet = !raise && wm::player_down(&app);
     let pending = app.state::<video::SwitchAcks>().expect(id);
     let started = std::time::Instant::now();
-    let window = tauri::WebviewWindowBuilder::new(
-        &app,
-        LABEL,
-        tauri::WebviewUrl::App(format!("video.html?id={id}").into()),
-    )
-    .title("hurricane-party — video")
-    .inner_size(960.0, 560.0)
-    .min_inner_size(320.0, 200.0)
-    .resizable(true)
-    .decorations(true)
-    // Never takes the keyboard (#191). While the person has the player down
-    // in the taskbar and did not ask for this video, it is built hidden and
-    // then shown straight into the taskbar beside it.
-    .focused(false)
-    .visible(!quiet)
-    .build()
-    .map_err(|e| e.to_string())?;
+    let window = webview::window(&app, LABEL, &format!("video.html?id={id}"))
+        .title("hurricane-party — video")
+        .inner_size(960.0, 560.0)
+        .min_inner_size(320.0, 200.0)
+        .resizable(true)
+        .decorations(true)
+        // Never takes the keyboard (#191). While the person has the player down
+        // in the taskbar and did not ask for this video, it is built hidden and
+        // then shown straight into the taskbar beside it.
+        .focused(false)
+        .visible(!quiet)
+        .build()
+        .map_err(|e| e.to_string())?;
     if quiet {
         platform::platform().show_minimized_no_activate(platform::handle_of(&window));
     } else if raise {
@@ -2201,6 +2195,7 @@ pub fn run() {
         .manage(jobs::Running::default())
         .manage(control::ControlState::default())
         .manage(control::Broadcaster::default())
+        .manage(media_keys::MediaKeys::default())
         .manage(viz::VizHub::default())
         .manage(companion::Companion::default())
         .manage(wm::Wm::default())
@@ -2301,6 +2296,8 @@ pub fn run() {
             wm::register(&handle)?;
             wire_focus_events(&handle);
             wire_library_close(&handle);
+            // The media keys, in Main's name (D231).
+            media_keys::take(&handle);
             // Last: the windows are only revealed once the bond graph and the
             // ownership topology behind them are real.
             wm::show_classic_windows(&handle)?;

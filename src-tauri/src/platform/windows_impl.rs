@@ -1,10 +1,13 @@
 //! The Windows implementation of [`WindowPlatform`]. Six calls, D44 + D57.
 //!
 //! Every `unsafe` block in the window engine is in this file. The folder
-//! watch (#111) is in `tree`, beside it, and what ends a download (D221) is
-//! in `job`.
+//! watch (#111) is in `tree`, beside it, what ends a download (D221) is in
+//! `job`, and the media keys (D231) are in `media`.
 
-use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform};
+use super::{
+    DiskSpace, MediaControls, MediaKey, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume,
+    WindowPlatform,
+};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::HiDpi::{
@@ -21,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 mod job;
+mod media;
 mod tree;
 
 pub struct Win32Platform;
@@ -224,6 +228,20 @@ impl WindowPlatform for Win32Platform {
     fn is_minimized(&self, w: NativeWindow) -> bool {
         // SAFETY: a state query on a window handle; no message is sent.
         unsafe { IsIconic(hwnd(w)) }.as_bool()
+    }
+
+    fn take_media_controls(
+        &self,
+        w: NativeWindow,
+        pressed: Box<dyn Fn(MediaKey) + Send + Sync>,
+    ) -> Option<Box<dyn MediaControls>> {
+        match media::take(hwnd(w), pressed) {
+            Ok(c) => Some(Box::new(c)),
+            Err(e) => {
+                eprintln!("media keys: Windows has no media controls for the app: {e}");
+                None
+            }
+        }
     }
 
     fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {
