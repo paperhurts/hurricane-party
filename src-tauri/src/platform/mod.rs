@@ -269,6 +269,19 @@ pub trait WindowPlatform: Send + Sync {
         None
     }
 
+    /// D232: which program the engine behind this window is, by its number,
+    /// told to `found` where the system lists the app's sound under the
+    /// engine's name. Never told on Linux.
+    fn engine_process(&self, _w: &tauri::WebviewWindow, _found: Box<dyn FnOnce(u32) + Send>) {}
+
+    /// D232: give the engine's sound this name in the system's volume list,
+    /// and the app's icon. Whether there was a sound, and it has the name
+    /// now. Asks the system about every sound there is: not on the main
+    /// thread.
+    fn name_sound(&self, _engine: u32, _name: &str) -> bool {
+        true
+    }
+
     /// Open a folder in the OS file manager (#155). Not about a window
     /// either, and here for the same reason as `hold_tree`: there is no
     /// portable call, and the shell's own "open" is the one that gets a path

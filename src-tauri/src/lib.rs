@@ -25,6 +25,7 @@ mod prep;
 mod radar;
 mod skins;
 mod smart;
+mod sound_name;
 mod storage;
 mod tray;
 mod unpacked;
@@ -2196,6 +2197,7 @@ pub fn run() {
         .manage(control::ControlState::default())
         .manage(control::Broadcaster::default())
         .manage(media_keys::MediaKeys::default())
+        .manage(sound_name::SoundName::default())
         .manage(viz::VizHub::default())
         .manage(companion::Companion::default())
         .manage(wm::Wm::default())
@@ -2298,6 +2300,8 @@ pub fn run() {
             wire_library_close(&handle);
             // The media keys, in Main's name (D231).
             media_keys::take(&handle);
+            // And its name on its sound in the volume list (D232).
+            sound_name::watch(&handle);
             // Last: the windows are only revealed once the bond graph and the
             // ownership topology behind them are real.
             wm::show_classic_windows(&handle)?;

@@ -37,6 +37,8 @@ Route: `<audio>` element → `MediaElementAudioSourceNode` → EQ filter chain �
 
 **The media keys** are not the element's on Windows (D231). The engine would take them for the page, and drop a paused page once a screensaver has run, so its handling is switched off and Rust takes Windows' media controls (`src-tauri/src/media_keys.rs`). A key goes through the same router as the pipe and Main's buttons (D81). On Linux WebKitGTK has them.
 
+**The name in Windows' volume list** is given from Rust too (D232, `src-tauri/src/sound_name.rs`): the engine plays the sound from a program of its own, and Windows would list it as Microsoft Edge WebView2.
+
 ---
 
 ## Process architecture
