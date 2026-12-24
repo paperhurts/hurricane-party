@@ -432,11 +432,11 @@ fn handle(
 /// videos and tracks alike, so they work from either. Targeted, not
 /// broadcast, or both windows would obey and D69's one transport becomes two.
 ///
-/// One router for three callers: the pipe, the tray, and Main's own buttons
-/// (D81), so a press in Main and a `pause` over the pipe do exactly the same
-/// thing to the transport. `raise` is the one difference (#191, D152): true
-/// only for a press in Main or its mini-player, which may bring a resumed
-/// video up; the pipe and the tray never raise a window.
+/// One router for four callers: the pipe, the tray, the media keys (D231) and
+/// Main's own buttons (D81), so a press in Main and a `pause` over the pipe
+/// do exactly the same thing to the transport. `raise` is the one difference
+/// (#191, D152): true only for a press in Main or its mini-player, which may
+/// bring a resumed video up; the others never raise a window.
 pub fn route(app: &AppHandle, cmd: &str, arg: Option<f64>, raise: bool) -> Result<(), String> {
     let needs_arg = matches!(cmd, "seek" | "volume");
     match cmd {
@@ -467,7 +467,7 @@ pub fn route(app: &AppHandle, cmd: &str, arg: Option<f64>, raise: bool) -> Resul
     // video row does (`open_video`): it may have gone behind something while
     // it sat paused. Only when the command would start it, so a toggle that
     // pauses does not pull a window forward on its way to stopping; never
-    // with focus, and never for the pipe or the tray (#191).
+    // with focus, and never for the pipe, the tray or a media key (#191).
     if raise && to_video && (cmd == "play" || (cmd == "toggle" && video_paused)) {
         if let Some(w) = app.get_webview_window("video") {
             crate::video_forward(&w);
@@ -716,6 +716,10 @@ fn apply(app: &AppHandle, change: impl FnOnce(&mut Mirror)) {
     // Main displays and drives whatever is playing (D81), so it hears the
     // same state the pipe would: every change, position ticks included.
     let _ = app.emit_to("main", "player:current", &now);
+    // The system's media controls say the same (D231).
+    if state_changed || track_changed {
+        crate::media_keys::tell(app);
+    }
 
     let bc = app.state::<Broadcaster>();
     if track_changed {

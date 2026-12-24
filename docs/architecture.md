@@ -35,6 +35,8 @@ Because you want a Winamp-style spectrum analyzer. `AnalyserNode` from the Web A
 
 Route: `<audio>` element → `MediaElementAudioSourceNode` → EQ filter chain → `AnalyserNode` → destination.
 
+**The media keys** are not the element's on Windows (D231). The engine would take them for the page, and drop a paused page once a screensaver has run, so its handling is switched off and Rust takes Windows' media controls (`src-tauri/src/media_keys.rs`). A key goes through the same router as the pipe and Main's buttons (D81). On Linux WebKitGTK has them.
+
 ---
 
 ## Process architecture

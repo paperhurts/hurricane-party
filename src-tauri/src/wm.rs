@@ -14,9 +14,7 @@ use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
-use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 use crate::bond::{self, Bond, Edge, Layout, Px, Rect, WindowGraph, WindowId};
 use crate::platform::{self, NativeWindow};
@@ -622,29 +620,28 @@ pub fn build_classic_windows(app: &AppHandle) -> tauri::Result<()> {
     let p = platform::platform();
 
     for id in CLASSIC.iter() {
-        let win =
-            WebviewWindowBuilder::new(app, label_of(*id), WebviewUrl::App(entry_of(*id).into()))
-                .title(format!("hurricane-party — {}", label_of(*id)))
-                .decorations(false)
-                .shadow(false)
-                // D43: EVERY classic window is resizable(false), the playlist
-                // included, even though the app does resize it. An undecorated
-                // resizable window gets an invisible TAURI_DRAG_RESIZE_WINDOW
-                // helper ~8 physical px wide that hit-tests ABOVE the webview —
-                // sitting exactly on top of the bond seam, which is precisely
-                // where D35 puts the splitter. It ate every click in the spike
-                // and nearly cost us the signature interaction. set_size() still
-                // works, which is how the playlist resizes at all.
-                .resizable(false)
-                // D59: skipTaskbar + undecorated + minimized is unrecoverable,
-                // and these windows are undecorated permanently. Main keeps its
-                // taskbar button as the OS-level escape hatch; the other two are
-                // satellites and follow it. Deliberate deviation from the spike,
-                // which skipped the taskbar for all three and had no way back.
-                .skip_taskbar(*id != MAIN)
-                .disable_drag_drop_handler()
-                .visible(false)
-                .build()?;
+        let win = crate::webview::window(app, label_of(*id), entry_of(*id))
+            .title(format!("hurricane-party — {}", label_of(*id)))
+            .decorations(false)
+            .shadow(false)
+            // D43: EVERY classic window is resizable(false), the playlist
+            // included, even though the app does resize it. An undecorated
+            // resizable window gets an invisible TAURI_DRAG_RESIZE_WINDOW
+            // helper ~8 physical px wide that hit-tests ABOVE the webview —
+            // sitting exactly on top of the bond seam, which is precisely
+            // where D35 puts the splitter. It ate every click in the spike
+            // and nearly cost us the signature interaction. set_size() still
+            // works, which is how the playlist resizes at all.
+            .resizable(false)
+            // D59: skipTaskbar + undecorated + minimized is unrecoverable,
+            // and these windows are undecorated permanently. Main keeps its
+            // taskbar button as the OS-level escape hatch; the other two are
+            // satellites and follow it. Deliberate deviation from the spike,
+            // which skipped the taskbar for all three and had no way back.
+            .skip_taskbar(*id != MAIN)
+            .disable_drag_drop_handler()
+            .visible(false)
+            .build()?;
 
         let r = seeded[id];
         // D192: where each display has its own scale, Windows is to judge the
@@ -696,7 +693,7 @@ pub fn build_classic_windows(app: &AppHandle) -> tauri::Result<()> {
         // whole classic window in it costs a webview for nothing -- and every
         // one of them would also try to listen for events it has no capability
         // to receive.
-        WebviewWindowBuilder::new(app, label, WebviewUrl::App("root.html".into()))
+        crate::webview::window(app, label, "root.html")
             .title(label)
             .decorations(false)
             .shadow(false)
