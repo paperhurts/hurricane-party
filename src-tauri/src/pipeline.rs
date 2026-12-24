@@ -10,7 +10,9 @@
 //!   deno   — JS runtime for yt-dlp's EJS challenges, passed via --js-runtimes
 //!   ffmpeg — MP3 extraction (D3): yt-dlp's own build, or a person's own
 
+use crate::unpacked::{self, Unpacked};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_shell::process::CommandEvent;
@@ -36,8 +38,18 @@ pub enum PipelineError {
     MissingOutput(String),
     #[error("{0}")]
     BadUrl(String),
+    /// The link is a channel, an album or a playlist, and a job is one video
+    /// (D222).
+    #[error("This link is a whole list{}, not one video, so nothing was downloaded. Paste the link of the one you want from it. A YouTube playlist can be picked from: paste its own link, the one with list= in it.", .0.as_deref().map(|t| format!(", \"{t}\"")).unwrap_or_default())]
+    WholeList(Option<String>),
     #[error("{0}")]
     Io(String),
+    /// The job was paused or cancelled, and its run found that out between
+    /// two of its children (D206). Not a failure, and never written to the
+    /// row as one: a row that has been stopped takes no ending from its run.
+    /// Or its video is one another run is fetching (D222), and the row waits.
+    #[error("the download was stopped")]
+    Stopped,
 }
 
 /// What a yt-dlp failure says to a person (D112). A failure we recognise leads
@@ -113,9 +125,17 @@ impl PipelineError {
 /// yt-dlp raises its `TransportError` for both, where a refusal from YouTube is
 /// an HTTP error or an extractor's message instead. The rest are the same
 /// failure on a network that is down in another way.
+///
+/// While it downloads yt-dlp says the same failures without that name, and a
+/// router that is up with no internet behind it is a wait that runs out:
+/// `Read timed out` of a connection that was there, `(connect timeout=` of
+/// one that is never made. Read off the real binary too, against a server on
+/// this machine that stops answering after the first look (D222).
 pub fn is_offline(tail: &str) -> bool {
     const SIGNS: &[&str] = &[
         "TransportError",
+        "Read timed out",
+        "(connect timeout=",
         "getaddrinfo failed",
         "Failed to resolve",
         "NameResolutionError",
@@ -143,7 +163,12 @@ type Result<T> = std::result::Result<T, PipelineError>;
 /// What the probe found. Shown to the user before anything is downloaded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Probed {
+    /// What its file is named by, and found by from then on.
     pub id: String,
+    /// Whether that is an id of the app's own making (`made_id`), and not the
+    /// one yt-dlp would write.
+    #[serde(skip)]
+    pub id_is_made: bool,
     /// The song when the video is one (#156, D134), else the video's title.
     pub title: String,
     /// Who it is by: the song's artists when the video is the song, else the
@@ -153,6 +178,9 @@ pub struct Probed {
     pub album: Option<String>,
     pub duration_s: Option<f64>,
     pub extractor: String,
+    /// The folder yt-dlp makes of its reader's name (`%(extractor)s`, D49).
+    #[serde(skip)]
+    pub folder: String,
     /// Best-effort estimate; yt-dlp often can't know before downloading.
     pub filesize_approx: Option<u64>,
 }
@@ -171,6 +199,11 @@ pub struct Track {
     pub kind: String,
     /// The library folder it landed in (#154), which its row is relative to.
     pub root: String,
+    /// Whether this job made the file, in this run or in one that was cut
+    /// short, and did not find it finished. What a check said of a file at
+    /// that path before is then about another one (D228).
+    #[serde(skip)]
+    pub made_here: bool,
 }
 
 /// Progress for the UI. `stage` distinguishes the two sidecars, which matters
@@ -199,7 +232,12 @@ fn with_db<T>(app: &AppHandle, f: impl FnOnce(&rusqlite::Connection) -> T) -> Op
 /// window move.
 fn emit(app: &AppHandle, job_id: Option<i64>, p: Progress) {
     if let Some(id) = job_id {
-        with_db(app, |conn| crate::jobs::set_progress(conn, id, &p).ok());
+        // A write the row refuses is said, not dropped (D206): every job's
+        // last report was refused from the day the queue shipped, and
+        // nothing showed it.
+        if let Some(Err(e)) = with_db(app, |conn| crate::jobs::set_progress(conn, id, &p)) {
+            eprintln!("job {id}: its {} progress was not written: {e}", p.stage);
+        }
     }
     let _ = app.emit("job-progress", p);
 }
@@ -453,15 +491,40 @@ pub struct CookieSource {
     pub spec: String,
 }
 
+/// Where one machine's browsers keep their profiles, and where a cookie
+/// database is copied to be looked at. Handed to what reads them and not
+/// looked up there, so a test reads a tree of its own and never the profiles
+/// of whoever runs it (D219).
+struct Browsers {
+    /// `%LOCALAPPDATA%`, which every Chromium browser keeps its own under.
+    local: Option<PathBuf>,
+    firefox: Vec<PathBuf>,
+    tmp: PathBuf,
+}
+
+impl Browsers {
+    fn of_this_machine() -> Self {
+        Self {
+            local: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            firefox: firefox_roots(),
+            tmp: std::env::temp_dir(),
+        }
+    }
+}
+
 /// Every profile of every browser installed, in the order `BROWSERS` lists
 /// them (D115). Directory listings and one small JSON file: no cookie
 /// database is opened, and no cookie is read.
 pub fn cookie_sources() -> Vec<CookieSource> {
+    sources_of(&Browsers::of_this_machine())
+}
+
+fn sources_of(on: &Browsers) -> Vec<CookieSource> {
     let mut out = Vec::new();
     for browser in BROWSERS {
         match browser {
-            "firefox" => out.extend(firefox_profiles()),
-            _ => out.extend(chromium_profiles(browser)),
+            "firefox" => out.extend(firefox_profiles(on)),
+            _ => out.extend(chromium_profiles(on, browser)),
         }
     }
     out
@@ -488,8 +551,8 @@ fn source(browser: &str, profile: Option<String>, name: Option<String>) -> Cooki
 /// Chromium keeps one folder per profile under `User Data`, and the display
 /// names in `Local State`. A profile with no `Cookies` file has never stored
 /// one, so it is not a source.
-fn chromium_profiles(browser: &str) -> Vec<CookieSource> {
-    let Some(root) = chromium_root(browser) else {
+fn chromium_profiles(on: &Browsers, browser: &str) -> Vec<CookieSource> {
+    let Some(root) = chromium_root(on, browser) else {
         return Vec::new();
     };
     let names: std::collections::HashMap<String, String> =
@@ -529,8 +592,8 @@ fn chromium_profiles(browser: &str) -> Vec<CookieSource> {
     found
 }
 
-fn chromium_root(browser: &str) -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+fn chromium_root(on: &Browsers, browser: &str) -> Option<PathBuf> {
+    let local = on.local.as_ref()?;
     let rel = match browser {
         "chrome" => r"Google\Chrome\User Data",
         "chromium" => r"Chromium\User Data",
@@ -546,12 +609,12 @@ fn chromium_root(browser: &str) -> Option<PathBuf> {
 
 /// Firefox lists its profiles in `profiles.ini`, by name and path. yt-dlp
 /// takes either; the name is what a person recognises.
-fn firefox_profiles() -> Vec<CookieSource> {
-    firefox_roots()
-        .into_iter()
+fn firefox_profiles(on: &Browsers) -> Vec<CookieSource> {
+    on.firefox
+        .iter()
         .filter_map(|root| {
             let ini = std::fs::read_to_string(root.join("profiles.ini")).ok()?;
-            Some(profiles_in(&ini, &root))
+            Some(profiles_in(&ini, root))
         })
         .flatten()
         .filter(|(_, dir)| dir.join("cookies.sqlite").is_file())
@@ -623,7 +686,7 @@ fn profiles_in(ini: &str, root: &Path) -> Vec<(String, PathBuf)> {
 
 /// The cookie database behind one source, and the query that lists the names
 /// in it for youtube.com. Firefox and Chromium keep different schemas.
-fn store_db(s: &CookieSource) -> Option<(PathBuf, &'static str)> {
+fn store_db(on: &Browsers, s: &CookieSource) -> Option<(PathBuf, &'static str)> {
     if s.browser == "firefox" {
         let dir = PathBuf::from(s.profile.as_deref()?);
         let db = dir.join("cookies.sqlite");
@@ -632,7 +695,7 @@ fn store_db(s: &CookieSource) -> Option<(PathBuf, &'static str)> {
             "SELECT name FROM moz_cookies WHERE host LIKE '%youtube.com'",
         ));
     }
-    let root = chromium_root(&s.browser)?;
+    let root = chromium_root(on, &s.browser)?;
     let prof = root.join(s.profile.as_deref()?);
     // Chromium moved the file under `Network/` and older profiles still have
     // it beside the rest.
@@ -656,15 +719,23 @@ fn store_db(s: &CookieSource) -> Option<(PathBuf, &'static str)> {
 /// deletes the copy. No cookie value is read, nothing is kept, and a store
 /// that will not copy is skipped rather than guessed at.
 pub fn stores_with_session() -> Vec<String> {
+    signed_in_on(&Browsers::of_this_machine())
+}
+
+fn signed_in_on(on: &Browsers) -> Vec<String> {
     const SESSION: [&str; 3] = ["SID", "__Secure-1PSID", "LOGIN_INFO"];
-    let tmp = std::env::temp_dir();
     let mut out = Vec::new();
-    for (i, s) in cookie_sources().into_iter().enumerate() {
-        let Some((db, query)) = store_db(&s) else {
+    for (i, s) in sources_of(on).into_iter().enumerate() {
+        let Some((db, query)) = store_db(on, &s) else {
             continue;
         };
-        let copy = tmp.join(format!("hp-cookie-peek-{}-{i}.db", std::process::id()));
+        let copy = on
+            .tmp
+            .join(format!("{COOKIE_PEEK}{}-{i}.db", std::process::id()));
         if std::fs::copy(&db, &copy).is_err() {
+            // A copy that stopped part way is part of a cookie database, and
+            // goes the same way as a whole one.
+            let _ = std::fs::remove_file(&copy);
             continue;
         }
         let found = rusqlite::Connection::open(&copy)
@@ -717,6 +788,29 @@ pub struct CookieExport {
     pub encrypted: bool,
 }
 
+/// The file a cookie read writes, beside the jar it may replace (D115).
+const COOKIE_READ: &str = "cookies.reading.txt";
+
+/// Remove what a cookie read left when the app went in the middle of it
+/// (D221), at launch: a browser's cookies, kept for nothing.
+pub fn forget_cookie_read(data: &Path) {
+    let _ = std::fs::remove_file(data.join(COOKIE_READ));
+}
+
+/// What the app's own copies of a browser's cookie database are called, in
+/// the temp folder (`stores_with_session`).
+const COOKIE_PEEK: &str = "hp-cookie-peek-";
+
+/// And those (D226): the app may go while it looks at one.
+fn forget_cookie_peeks(tmp: &Path, age: std::time::Duration) {
+    for e in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let ours = e.file_name().to_string_lossy().starts_with(COOKIE_PEEK);
+        if ours && unpacked::older_than(&e.path(), age) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Read a browser's cookie store with yt-dlp and write the jar into the app's
 /// own data folder (D113).
 ///
@@ -749,27 +843,13 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
     // with a working session one click behind it. So a read lands beside the
     // jar and replaces it only when that loses nothing.
     let live = dir.join("cookies.txt");
-    let out = dir.join("cookies.reading.txt");
+    let out = dir.join(COOKIE_READ);
     let _ = std::fs::remove_file(&out);
 
-    let args: Vec<String> = vec![
-        "--cookies-from-browser".into(),
-        source.spec.clone(),
-        "--cookies".into(),
-        out.to_string_lossy().into_owned(),
-        "--simulate".into(),
-        "--skip-download".into(),
-        "--no-warnings".into(),
-        "--".into(),
-        "https://cookies.invalid/".into(),
-    ];
-    let (mut rx, _child) = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args)
-        .spawn()
-        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
+    let args = cookie_read_args(&source.spec, &out);
+    // No Pause for this one, but a quit ends it (D221): what it is writing
+    // is a browser's cookies.
+    let (mut rx, _held) = start_ytdlp(app, None, args)?;
 
     let mut tail = Tail::new();
     while let Some(ev) = rx.recv().await {
@@ -781,6 +861,12 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
         }
     }
 
+    // Ended by a quit, it leaves half a jar, which must not replace a whole
+    // one.
+    if goes_on(app, None).is_err() {
+        let _ = std::fs::remove_file(&out);
+        return Err(PipelineError::Stopped);
+    }
     let count = count_cookies(&out);
     if count == 0 {
         // Nothing usable: leave no half-written jar behind for yt-dlp to send.
@@ -807,6 +893,25 @@ pub async fn export_cookies(app: &AppHandle, spec: &str) -> Result<CookieExport>
             .filter(|l| *l != source.label)
             .collect(),
     })
+}
+
+/// The cookie read's arguments, split out so their shape can be tested
+/// without an app. `IGNORE_CONFIG` and `NO_PLUGIN_DIRS` lead them, as they
+/// lead every other call: this is the call that opens a browser's cookies.
+fn cookie_read_args(spec: &str, out: &Path) -> Vec<String> {
+    vec![
+        IGNORE_CONFIG.into(),
+        NO_PLUGIN_DIRS.into(),
+        "--cookies-from-browser".into(),
+        spec.into(),
+        "--cookies".into(),
+        out.to_string_lossy().into_owned(),
+        "--simulate".into(),
+        "--skip-download".into(),
+        "--no-warnings".into(),
+        "--".into(),
+        "https://cookies.invalid/".into(),
+    ]
 }
 
 /// Put a fresh read where yt-dlp will use it, unless that loses a sign-in
@@ -905,6 +1010,43 @@ pub fn cookies_file(app: &AppHandle) -> Option<PathBuf> {
     (p.is_absolute() && p.is_file()).then_some(p)
 }
 
+/// yt-dlp takes its options from what the app passes it and from nowhere
+/// else (D206): this is the first argument of every call, the cookie read
+/// included. Options only: the plugin folders are `NO_PLUGIN_DIRS`' to shut.
+///
+/// Without it yt-dlp also reads a `yt-dlp.conf` in the folder the app was
+/// started from, one beside its own exe, and the person's own under their
+/// profile. So what a person keeps there for their own yt-dlp was applied to
+/// every download here: `--embed-thumbnail`, say, which `download_media`
+/// leaves out because it fails an audio job after its download. And a file
+/// planted beside the app could carry the `--exec` that `validate_url` and
+/// the `--` terminator keep out of argv.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-21) with a config
+/// holding `--verbose` in each of the three places and the probe's own
+/// arguments: each is loaded (`Home config`, `Portable config`, `User
+/// config` in the debug output) without this, and none with it.
+const IGNORE_CONFIG: &str = "--ignore-config";
+
+/// yt-dlp loads no plugins (D206): the second argument of every call,
+/// beside `IGNORE_CONFIG`, which does not cover this.
+///
+/// yt-dlp imports every package it finds in its plugin folders and runs it:
+/// a `yt-dlp-plugins` folder beside its own exe, and the person's own under
+/// their profile. So a folder planted beside the app was the door
+/// `IGNORE_CONFIG` shuts, one over, and as Python rather than one option;
+/// and an extractor a person installed for their own yt-dlp was applied to
+/// every download here.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-21) with
+/// `--ignore-config` first: a module under `%APPDATA%\yt-dlp\plugins`, and
+/// one under `yt-dlp-plugins` beside a copy of the exe, each ran its code on
+/// the probe's arguments and on the cookie read's (with no browser named,
+/// so none was opened), and neither ran with this. A probe of a YouTube
+/// video came back with the same formats with it and without: the bundled
+/// deno and yt-dlp's own solver are not plugins.
+const NO_PLUGIN_DIRS: &str = "--no-plugin-dirs";
+
 /// Args every yt-dlp invocation needs, plus the person's cookies when they
 /// have set some (D112).
 fn ytdlp_base(app: &AppHandle) -> Vec<String> {
@@ -933,12 +1075,20 @@ fn ytdlp_args_for(app: &AppHandle, playlists: bool) -> Vec<String> {
 /// video it was queued for, so its file keeps the `[id]` a resume depends on
 /// (D49), and a pasted `watch?v=…&list=…` never turns into forty downloads
 /// nobody asked for.
+///
+/// `IGNORE_CONFIG` and `NO_PLUGIN_DIRS` come first, on every call.
 fn ytdlp_args(cookies: Option<&Path>, playlists: bool, deno: Option<&Path>) -> Vec<String> {
     let runtime = match deno {
         Some(p) => format!("deno:{}", p.to_string_lossy()),
         None => "deno".into(),
     };
-    let mut args: Vec<String> = vec!["--js-runtimes".into(), runtime, "--no-warnings".into()];
+    let mut args: Vec<String> = vec![
+        IGNORE_CONFIG.into(),
+        NO_PLUGIN_DIRS.into(),
+        "--js-runtimes".into(),
+        runtime,
+        "--no-warnings".into(),
+    ];
     if !playlists {
         args.push("--no-playlist".into());
     }
@@ -1042,25 +1192,119 @@ pub(crate) fn validate_url(raw: &str) -> Result<String> {
     }
 }
 
-/// Phase 1 — probe. No download. Cheap enough to run on paste.
-/// Hand a job's current child to the runner's registry, so Pause and Cancel
-/// can stop it (D117). Each stage replaces the last: probe, download, extract.
-fn track_child(
-    app: &AppHandle,
-    job_id: Option<i64>,
-    child: tauri_plugin_shell::process::CommandChild,
-) {
-    if let Some(id) = job_id {
-        app.state::<crate::jobs::Running>()
-            .0
-            .lock()
-            .unwrap()
-            .insert(id, child);
+/// Whether a job's run may start its next child (D206): not once its row
+/// has been paused or cancelled. Asked at the head of every stage, so a stop
+/// that landed while the job had no child to kill, after its claim, or
+/// between two stages, starts nothing more. A probe made for no job (a
+/// pasted link) has no row and nothing to ask. Nothing goes on once the app
+/// is closing (D221).
+fn goes_on(app: &AppHandle, job_id: Option<i64>) -> Result<()> {
+    if app
+        .state::<crate::jobs::RunnerHandle>()
+        .in_flight
+        .is_leaving()
+    {
+        return Err(PipelineError::Stopped);
+    }
+    let Some(id) = job_id else {
+        return Ok(());
+    };
+    match with_db(app, |conn| crate::jobs::holds(conn, id)) {
+        Some(true) => Ok(()),
+        _ => Err(PipelineError::Stopped),
     }
 }
 
+/// Hand a job's current child to the runner's registry, so Pause and Cancel
+/// can stop it (D117). Each stage replaces the last: probe, download, extract.
+///
+/// The row is read again once the child is registered (D206,
+/// `jobs::register`): a stop that came between the stage's first look and
+/// here found no child of this stage to kill, so the stage ends the child
+/// itself and stops.
+///
+/// The hold on a child of no job is handed back, for the stage to keep until
+/// it is done: on Windows, letting go of it ends the child (D221).
+///
+/// `starting` is what `jobs::starting` gave before the child was started. It
+/// goes when this returns, and by then a quit can find the child, or it has
+/// been ended.
+fn track_child(
+    app: &AppHandle,
+    job_id: Option<i64>,
+    child: crate::jobs::Child,
+    starting: crate::jobs::Starting,
+) -> Result<Option<crate::jobs::Reading>> {
+    use crate::jobs::{kill, register, Reading, Running};
+    let Some(id) = job_id else {
+        let held = Reading::of(app, child, starting);
+        return held.map(Some).ok_or(PipelineError::Stopped);
+    };
+    let running = app.state::<Running>();
+    let tracked = register(&running.0, id, child, || goes_on(app, job_id).is_ok());
+    let tracked = tracked.map_err(|child| {
+        if let Some(child) = child {
+            kill(child);
+        }
+        PipelineError::Stopped
+    });
+    drop(starting);
+    tracked.map(|()| None)
+}
+
+/// Where the yt-dlps unpack themselves, one folder each (D226).
+fn unpacks_under(app: &AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_cache_dir().ok()?.join("yt-dlp"))
+}
+
+/// Remove what a crash left there and in the temp folder, at launch, on a
+/// thread of its own.
+pub fn sweep_unpacked(app: &AppHandle) {
+    let under = unpacks_under(app);
+    std::thread::spawn(move || {
+        if let Some(under) = under {
+            unpacked::sweep(&under, unpacked::SETTLED);
+        }
+        forget_cookie_peeks(&std::env::temp_dir(), unpacked::SETTLED);
+    });
+}
+
+/// Start the bundled yt-dlp, held for as long as it runs (`track_child`),
+/// with a temp folder of its own that goes when it does (D226). Where one
+/// cannot be made it has the system's, as it always had.
+fn start_ytdlp(
+    app: &AppHandle,
+    job_id: Option<i64>,
+    args: Vec<String>,
+) -> Result<(
+    tauri::async_runtime::Receiver<CommandEvent>,
+    Option<crate::jobs::Reading>,
+)> {
+    let starting = crate::jobs::starting(app).ok_or(PipelineError::Stopped)?;
+    let unpacked = unpacks_under(app).and_then(|under| {
+        Unpacked::new(&under)
+            .inspect_err(|e| eprintln!("yt-dlp unpacks into the system's temp folder: {e}"))
+            .ok()
+    });
+    let mut command = app
+        .shell()
+        .sidecar("yt-dlp")
+        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
+        .args(args);
+    if let Some(unpacked) = &unpacked {
+        command = command.envs(unpacked::TEMP_NAMES.map(|name| (name, unpacked.path())));
+    }
+    let (rx, child) = command
+        .spawn()
+        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
+    let child = crate::jobs::Child::new(child, unpacked);
+    Ok((rx, track_child(app, job_id, child, starting)?))
+}
+
+/// Phase 1 — probe. No download. Cheap enough to run on paste.
 pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Probed> {
     let url = &validate_url(url)?;
+    goes_on(app, job_id)?;
     emit(
         app,
         job_id,
@@ -1076,23 +1320,20 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
     );
 
     let mut args = ytdlp_base(app);
-    // `--` ends option parsing: everything after it is a positional argument.
+    // Two entries are enough to know a list by (D222), and a channel can have
+    // thousands. `--` ends option parsing: everything after it is a
+    // positional argument.
     args.extend([
         "-J".to_string(),
         "--flat-playlist".into(),
+        "--playlist-items".into(),
+        "1:2".into(),
         "--".into(),
         url.to_string(),
     ]);
 
-    let (mut rx, child) = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args)
-        .spawn()
-        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    let (mut rx, _held) = start_ytdlp(app, job_id, args)?;
 
     let mut json = String::new();
     let mut tail = Tail::new();
@@ -1113,19 +1354,134 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
             cookies: jar_state(app, &tail.text()),
         });
     }
+    crate::jobs::reached(app, job_id);
 
     let v: serde_json::Value =
         serde_json::from_str(json.trim()).map_err(|e| PipelineError::Metadata(e.to_string()))?;
 
-    // A playlist URL yields entries[]; v0.1 takes the first and moves on.
-    // Selecting from the list is v0.2's job (architecture.md phase 1).
-    let node = v
-        .get("entries")
-        .and_then(|e| e.as_array())
-        .and_then(|a| a.first())
-        .unwrap_or(&v);
+    Ok(told_apart(url, probed_from(one_video(&v)?)?))
+}
 
-    probed_from(node)
+/// A download under the id its file is named by and found by (D49).
+///
+/// Invariant (D227): two links have one id only when they are one video. A
+/// file that carries the id is the finished download, so with one id between
+/// two of them the second was called done on the strength of the first one's
+/// file, and never fetched. A site's own id keeps that. Of a link to a file,
+/// on no site it knows, yt-dlp makes an id from the last part of the address,
+/// and `show-1/01.mp3` and `show-2/01.mp3` are both `01`; a page could give
+/// its file any video's id. So that one's is told by its link as well, and so
+/// is that of a page with a bare player on it (`NO_SITE`).
+///
+/// So is an id with a character no file name holds. yt-dlp writes another in
+/// its place, and a download that was whole was looked for under a name it
+/// did not have, and failed, however often it was tried.
+fn told_apart(url: &str, probed: Probed) -> Probed {
+    let no_site = NO_SITE
+        .iter()
+        .any(|key| probed.extractor.eq_ignore_ascii_case(key));
+    let no_name = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
+    if !no_site && !probed.id.contains(no_name) {
+        return probed;
+    }
+    // It goes into the name as it stands here, so it is kept to what every
+    // file system takes, yt-dlp reads as nothing but itself, and
+    // `video_id_of` knows for an id.
+    let word: String = probed
+        .id
+        .chars()
+        .take(40)
+        .map(|c| match c {
+            '-' | '_' => c,
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '_',
+        })
+        .collect();
+    Probed {
+        id: format!("{word}-{}", link_digits(url)),
+        id_is_made: true,
+        ..probed
+    }
+}
+
+/// yt-dlp's readers that belong to no site, and take an id from the end of an
+/// address, by their keys. A link to a file; and a page whose player is a
+/// bare tag, a quoted one, WordPress's own, or Camtasia's, where
+/// `lesson-1/video.html` and `lesson-2/video.html` are both `video-1`. The
+/// last is what the app itself calls an answer that names no reader.
+const NO_SITE: [&str; 7] = [
+    "Generic",
+    "QuotedHTML",
+    "HTML5MediaEmbed",
+    "WordpressPlaylistEmbed",
+    "WordpressMiniAudioPlayerEmbed",
+    "CamtasiaEmbed",
+    "unknown",
+];
+
+/// Whether a folder of downloads is one that `NO_SITE`'s go to: named by the
+/// reader (`%(extractor)s`, D49), up to the `:` that yt-dlp writes as a wide
+/// one. By the whole of that, since `Unknown Album` is a person's.
+pub(crate) fn is_no_sites_folder(name: &str) -> bool {
+    let reader = name.split([':', '\u{ff1a}']).next().unwrap_or(name);
+    ["generic", "html5", "wordpress", "CamtasiaEmbed"]
+        .iter()
+        .any(|folder| reader.eq_ignore_ascii_case(folder))
+}
+
+/// A reader's name as yt-dlp writes it for a folder's: what no file name holds
+/// becomes a wide one of its kind, so `wordpress:playlist` is one folder.
+fn folder_of(reader: &str) -> String {
+    let wide = |c: char| match c {
+        '/' => '\u{29f8}',
+        '\\' => '\u{29f9}',
+        '"' | '*' | ':' | '<' | '>' | '?' | '|' => char::from_u32(c as u32 + 0xfee0).unwrap_or(c),
+        _ => c,
+    };
+    reader.chars().map(wide).collect()
+}
+
+/// What tells two links apart in an id the app makes: ten digits of the
+/// SHA-256 of a link as `validate_url` gives it.
+pub(crate) fn link_digits(url: &str) -> String {
+    let link = Sha256::digest(url.as_bytes());
+    link.iter().take(5).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Where yt-dlp is to write a download: grouped by extractor, flat within it
+/// (D49), under the id it will be looked for by.
+fn out_template(root: &Path, probed: &Probed) -> PathBuf {
+    let id = if probed.id_is_made {
+        &probed.id
+    } else {
+        "%(id)s"
+    };
+    root.join(format!("%(extractor)s/%(title)s [{id}].%(ext)s"))
+}
+
+/// The one video a probe's answer is about, or the refusal of a link that is
+/// a list of them (D222).
+///
+/// Told by the answer, never by how the link is spelled: a channel, an album
+/// or a set has no `list=` in it, `--no-playlist` does not reduce it, and
+/// yt-dlp downloaded all of it under one row, of which the first was recorded.
+/// A list of one is that one, when the answer names it: a file is found by
+/// its video's id (D49), and a feed's entry has none.
+fn one_video(v: &serde_json::Value) -> Result<&serde_json::Value> {
+    let Some(entries) = v.get("entries").and_then(|e| e.as_array()) else {
+        return Ok(v);
+    };
+    match entries.as_slice() {
+        // A channel with one tab is a list with one list in it.
+        [only]
+            if only.get("entries").is_none() && only.get("id").is_some_and(|i| i.is_string()) =>
+        {
+            Ok(only)
+        }
+        _ => Err(PipelineError::WholeList(
+            v.get("title").and_then(|t| t.as_str()).map(str::to_string),
+        )),
+    }
 }
 
 /// What a download is called and who it is by (#156, D134), from one video's
@@ -1193,17 +1549,25 @@ fn probed_from(node: &serde_json::Value) -> Result<Probed> {
         uploader,
         album,
         duration_s: node.get("duration").and_then(|x| x.as_f64()),
+        // The one entry of a list of one names its site in `ie_key` alone.
         extractor: node
             .get("extractor_key")
             .or_else(|| node.get("extractor"))
+            .or_else(|| node.get("ie_key"))
             .and_then(|x| x.as_str())
             .unwrap_or("unknown")
             .to_string(),
+        folder: folder_of(
+            &text("extractor")
+                .or_else(|| text("ie_key"))
+                .unwrap_or_default(),
+        ),
         filesize_approx: node
             .get("filesize_approx")
             .and_then(|x| x.as_u64())
             .or_else(|| node.get("filesize").and_then(|x| x.as_u64())),
         id,
+        id_is_made: false,
     })
 }
 
@@ -1338,13 +1702,8 @@ pub async fn probe_playlist(app: &AppHandle, url: &str) -> Result<PlaylistProbe>
         "--".into(),
         url.clone(),
     ]);
-    let (mut rx, _child) = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args)
-        .spawn()
-        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
+    // Kept for as long as it runs (D221).
+    let (mut rx, _held) = start_ytdlp(app, None, args)?;
 
     let mut json = String::new();
     let mut tail = Tail::new();
@@ -1364,6 +1723,7 @@ pub async fn probe_playlist(app: &AppHandle, url: &str) -> Result<PlaylistProbe>
             cookies: jar_state(app, &tail.text()),
         });
     }
+    crate::jobs::reached(app, None);
     let v: serde_json::Value =
         serde_json::from_str(json.trim()).map_err(|e| PipelineError::Metadata(e.to_string()))?;
     let have = |id: &str| with_db(app, |conn| crate::library::held(conn, id)).unwrap_or_default();
@@ -1466,7 +1826,12 @@ async fn download_media(
     job_id: Option<i64>,
     want_video: bool,
     root: &Path,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    stays_in(root, &probed.folder).await?;
+    // The probe has ended and its child with it: a Pause or a Cancel since
+    // then had nothing to kill (D206).
+    goes_on(app, job_id)?;
+
     // Grouped by extractor, flat within it (D49).
     //
     // architecture.md's template also nested by `%(uploader)s`, which was
@@ -1474,7 +1839,7 @@ async fn download_media(
     // produced roughly one folder per file for no navigational gain. It is
     // still captured on `media.uploader`, so nothing is lost — and the app's
     // own browser is a DB query (O6), not a directory listing.
-    let outtmpl = root.join("%(extractor)s/%(title)s [%(id)s].%(ext)s");
+    let outtmpl = out_template(root, probed);
 
     let mut args = ytdlp_base(app);
     // Point yt-dlp at our ffmpeg rather than letting it search PATH: the
@@ -1509,7 +1874,11 @@ async fn download_media(
         "--convert-thumbnails".into(),
         "jpg".into(),
         "--continue".into(), // D26: resume, don't restart
-        "--newline".into(),  // without this every progress line concatenates
+        // A link answered as a list of one is that one (`one_video`), and
+        // stays it if the list has grown since.
+        "--playlist-items".into(),
+        "1".into(),
+        "--newline".into(), // without this every progress line concatenates
         "--progress-template".into(),
         "download:HPPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|\
          %(progress.speed)s|%(progress.eta)s|%(progress.status)s"
@@ -1522,15 +1891,8 @@ async fn download_media(
         url.to_string(),
     ]);
 
-    let (mut rx, child) = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args)
-        .spawn()
-        .map_err(|e| PipelineError::Sidecar(format!("couldn't start yt-dlp: {e}")))?;
     // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    let (mut rx, _held) = start_ytdlp(app, job_id, args)?;
 
     let mut tail = Tail::new();
     let mut code = 0;
@@ -1538,13 +1900,30 @@ async fn download_media(
     // persisting each one is a SQLite write per tick for every concurrent job.
     // Throttle to ~4Hz; the final state is always written on completion below.
     let mut last_persist = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let no_single_before = want_video && single_file(root, &probed.id).is_none();
+    // The file this download wrote, once it can be told which one that is
+    // (D204). Looked for as the transfer ends, not only when yt-dlp exits:
+    // the tags and the cover are still to come then, and a Pause or a kill
+    // in that second must find the row already saying whose the file is.
+    let mut wrote: Option<PathBuf> = None;
+    let note_output = |wrote: &mut Option<PathBuf>| {
+        if wrote.is_none() {
+            *wrote = sole_output(root, &probed.id, want_video);
+            if let (Some(id), Some(path)) = (job_id, wrote.as_deref()) {
+                with_db(app, |conn| crate::jobs::set_output(conn, id, path).ok());
+            }
+        }
+    };
 
     while let Some(ev) = rx.recv().await {
         match ev {
             CommandEvent::Stdout(b) => {
                 let chunk = String::from_utf8_lossy(&b);
                 for line in chunk.lines() {
-                    if let Some((done, total, speed, eta, _status)) = parse_progress(line) {
+                    if let Some((done, total, speed, eta, status)) = parse_progress(line) {
+                        if status == "finished" {
+                            note_output(&mut wrote);
+                        }
                         let persist =
                             last_persist.elapsed() >= std::time::Duration::from_millis(250);
                         if persist {
@@ -1579,20 +1958,148 @@ async fn download_media(
         });
     }
 
+    // A video is whole only once its streams are merged, which is after the
+    // last transfer ends, so look again now that yt-dlp is done.
+    note_output(&mut wrote);
+
     // Deterministic path is why the probe ran first: scan for <id>.* rather
-    // than parsing the filename back out of yt-dlp's chatter.
-    downloaded_output(root, &probed.id, want_video)
-        .ok_or_else(|| PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id)))
+    // than parsing the filename back out of yt-dlp's chatter. The file that
+    // is known to be this download's is the one handed back; where it could
+    // not be told apart from another, the lookup's answer is, as before, and
+    // the job then clears nothing away.
+    let out = match &wrote {
+        Some(path) => path.clone(),
+        None => downloaded_output(root, &probed.id, want_video).ok_or_else(|| {
+            PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id))
+        })?,
+    };
+    // A video that came as one file is this download's own when there was no
+    // such file before it (D222).
+    let single = || single_file(root, &probed.id);
+    if wrote.is_none() && no_single_before && single().as_ref() == Some(&out) {
+        wrote = Some(out.clone());
+        if let Some(id) = job_id {
+            with_db(app, |conn| crate::jobs::set_output(conn, id, &out).ok());
+        }
+    }
+    Ok((out, wrote))
+}
+
+/// A video a site sent as one file, in whatever container it has there: a
+/// `.webm`, mostly (D222). Nothing is merged then, so `--merge-output-format`
+/// does not apply. Only what the library takes for a video, and only when it
+/// is the one such file with the id, where the template puts it.
+///
+/// Never taken for a finished video before a download, when a `.webm` can be
+/// the audio path's intermediate (`find_video_by_id`). Once yt-dlp has ended
+/// well it has written this file, or said that it is there already.
+fn single_file(root: &Path, id: &str) -> Option<PathBuf> {
+    sole_by_id(root, id, |p| {
+        crate::localimport::kind_of(p) == Some("video")
+    })
+}
+
+/// Invariant (D228): nothing is downloaded through a link that leads out of
+/// the root. A person can make a site's folder one, to a bigger disk, and
+/// yt-dlp writes through it. But no lookup here passes a link, and the player
+/// is given only what lies in a library folder (D29), so what landed there
+/// was fetched whole, and then neither found nor played.
+///
+/// Asked off the async threads: a link can lead to a server that has gone.
+async fn stays_in(root: &Path, folder: &str) -> Result<()> {
+    let (root, site) = (root.to_path_buf(), root.join(folder));
+    let asked = site.clone();
+    let out = tauri::async_runtime::spawn_blocking(move || leads_out(&root, &asked));
+    if !out.await.map_err(|e| PipelineError::Io(e.to_string()))? {
+        return Ok(());
+    }
+    Err(PipelineError::Io(format!(
+        "The folder {} is a link to a place outside the download folder, and the player can't open what lands there. Pick the folder it leads to as the download folder, and add this link again.",
+        site.display()
+    )))
+}
+
+/// Whether a site's folder is a link, and to a place that is not in the root
+/// or can't be told.
+fn leads_out(root: &Path, site: &Path) -> bool {
+    let is_link = std::fs::symlink_metadata(site).is_ok_and(|m| m.file_type().is_symlink());
+    is_link && !is_within(root, site)
+}
+
+/// The file a download just wrote, when it can be told which one that is
+/// (D204): the only file under the root that carries the id and is the kind
+/// this download writes, lying one folder below the root, where the template
+/// puts it (D49).
+///
+/// The job found no such file before it started, so one alone is the one
+/// yt-dlp has just written. Two are not: a person's own copy that landed
+/// while the download ran, or another job's for the same video, carries the
+/// same name, and there is no telling them apart by it. The answer is then
+/// none, and the job clears nothing away, which leaves a file behind where
+/// the other guess deletes one.
+fn sole_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
+    let keep: fn(&Path) -> bool = if want_video {
+        is_video_container
+    } else {
+        |_| true
+    };
+    sole_by_id(root, id, keep)
+}
+
+/// The one file of a kind under `root` that carries `[id]`, one folder below
+/// it, or none when there are two.
+fn sole_by_id(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut all = all_by_id_where(root, id, keep);
+    if all.len() != 1 {
+        return None;
+    }
+    let only = all.pop()?;
+    (only.parent().and_then(Path::parent) == Some(root)).then_some(only)
+}
+
+/// Every file under `root` that carries `[id]` and that `keep` counts, by
+/// the lookup's own rules: a media file, never a transcode's scratch, never
+/// a `.part`, six folders deep at most, and nothing by way of a link.
+fn all_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
+    fn walk(
+        dir: &Path,
+        marker: &str,
+        keep: fn(&Path) -> bool,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if is_link(&e) {
+                continue;
+            }
+            if p.is_dir() {
+                walk(&p, marker, keep, depth + 1, out);
+            } else if keep(&p) && carries(&p, marker) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &format!("[{id}]"), keep, 0, &mut out);
+    out
 }
 
 /// The file a download just produced, by the kind it was asked for. The
 /// video path must find its MP4 even when an earlier audio import left an
 /// MP3 with the same id beside it (#22): the general lookup prefers the MP3,
 /// and reporting that path made the video's row collide with the audio's,
-/// leaving the MP4 on disk with no row in the library.
+/// leaving the MP4 on disk with no row in the library. A video that is in
+/// none of the containers a merge makes is the one file it came as.
 fn downloaded_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
     if want_video {
-        find_video_by_id(root, id)
+        find_video_by_id(root, id).or_else(|| single_file(root, id))
     } else {
         find_by_id(root, id)
     }
@@ -1629,13 +2136,22 @@ fn find_by_id(root: &Path, id: &str) -> Option<PathBuf> {
 /// the audio path's intermediate is a webm, and a dead job leaves one behind
 /// (D26), so a webm here would be taken for a finished video and served as
 /// one, silent picture and all. The video path merges to mp4 (D3), so the
-/// cost is at most one re-download of a single-stream fallback.
+/// cost is one more ask of yt-dlp for a video that is a single `.webm`: it
+/// says the file is there already, and `single_file` takes it.
 fn find_video_by_id(root: &Path, id: &str) -> Option<PathBuf> {
     find_by_id_where(root, id, is_video_container)
 }
 
+/// An MP3, in whatever capitals its name ends. One that a person put in the
+/// folder may end in `.MP3`, and taken for a source to convert it was
+/// written over by a copy of itself (D227).
+pub(crate) fn is_mp3(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+}
+
 /// The containers the video path produces, and only those.
-fn is_video_container(p: &Path) -> bool {
+pub(crate) fn is_video_container(p: &Path) -> bool {
     matches!(
         p.extension()
             .and_then(|s| s.to_str())
@@ -1645,32 +2161,41 @@ fn is_video_container(p: &Path) -> bool {
     )
 }
 
+/// Whether an entry of a folder is a link, and so no place to look for a
+/// download: a junction is one too, and a disk mounted on a folder that has a
+/// letter as well (D228). What is behind one lies elsewhere, and is found
+/// there if that is under the root. A copy of a video seen through one was
+/// handed on and then refused for lying outside the root, so a download that
+/// was whole failed, at every Retry. No download is sent through one that
+/// leads out (`stays_in`).
+fn is_link(e: &std::fs::DirEntry) -> bool {
+    e.file_type()
+        .is_ok_and(|t| crate::localimport::is_link(t, &e.path()))
+}
+
+/// The first file under `root` that carries `[id]` and that `keep` counts, by
+/// the rules `all_by_id_where` goes by.
 fn find_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<PathBuf> {
     let marker = format!("[{id}]");
     fn walk(dir: &Path, marker: &str, keep: fn(&Path) -> bool, depth: usize) -> Option<PathBuf> {
         if depth > 6 {
-            return None; // the template is 3 deep; this is a symlink-loop guard
+            return None; // the template is 3 deep
         }
         let entries = std::fs::read_dir(dir).ok()?;
         let mut dirs = Vec::new();
         let mut best: Option<PathBuf> = None;
         for e in entries.filter_map(|e| e.ok()) {
             let p = e.path();
+            if is_link(&e) {
+                continue;
+            }
             if p.is_dir() {
                 dirs.push(p);
                 continue;
             }
-            // The thumbnail yt-dlp writes shares the stem exactly, so match on
-            // extension too or the "downloaded file" turns out to be a JPEG.
-            if !is_media_ext(&p) || is_scratch(&p) || !keep(&p) {
-                continue;
-            }
-            if p.file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|stem| stem.ends_with(marker))
-            {
+            if keep(&p) && carries(&p, marker) {
                 // Prefer the finished MP3 if both it and its source are here.
-                if p.extension().and_then(|s| s.to_str()) == Some("mp3") {
+                if is_mp3(&p) {
                     return Some(p);
                 }
                 best.get_or_insert(p);
@@ -1688,43 +2213,104 @@ fn find_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<Pa
     is_within(root, &found).then_some(found)
 }
 
-/// Remove the intermediate download and the loose artwork, keeping `keep`.
+/// The file a job's own download wrote, when `found` is that file or the
+/// result made from it, and `None` when what was found is somebody else's
+/// (D204).
+///
+/// `mine` is what the job's row records (`jobs::own_output`), or what this
+/// run's download knew for its own (`sole_output`). `found` is what the
+/// lookup by `[id]` turned up, and
+/// that lookup takes any media file under the root carrying the id. With a
+/// chosen download folder (D136) such a file can be a person's own: a video
+/// or a song fetched by hand with yt-dlp is named the same way. So the job
+/// is asked which file is its own, and what was found counts only when it is
+/// that file, or lies beside it under the same name, as the MP3 made from it
+/// does. And only one folder below the root, which is the one place the
+/// template writes (D49): a file lying anywhere else was never the app's.
+fn own_source(mine: Option<&Path>, found: &Path, root: &Path) -> Option<PathBuf> {
+    let mine = mine?;
+    let beside = mine.parent() == found.parent() && mine.file_stem() == found.file_stem();
+    let placed = mine.parent().and_then(Path::parent) == Some(root);
+    (beside && placed).then(|| mine.to_path_buf())
+}
+
+/// Clear away what a job's own download left beside its finished file,
+/// keeping `keep`: the source it fetched, the cover yt-dlp wrote next to it,
+/// and the transcode's scratch. `source` is [`own_source`]'s answer. A job
+/// with none fetched nothing, and deletes nothing (D204).
+///
+/// That is the whole list (`INTERMEDIATES`, `SIDECARS`). An `.info.json`
+/// under the source's name was on it until D206 and stays now: the app's
+/// yt-dlp no longer reads the config that could make it write one.
+///
+/// It used to sweep every file beside the result that shared its name and
+/// had one of thirteen extensions, whoever had put it there. A person's own
+/// download of the same video, in a folder they had chosen, went with it.
 ///
 /// Deliberately NOT inside `extract_mp3`: the resume path can arrive at a
 /// finished MP3 without extracting anything, and the video path never extracts
 /// at all. Cleanup that only runs on one branch leaves a 64 MB `.webm` next to
 /// every interrupted job, and a stray cover next to every video.
 ///
-/// Video containers are not on the list. A finished video next to an MP3 is
-/// not scratch, it is the other kind's result, and the audio path derives its
-/// MP3 *from* it (D3) — so stripping `.mp4` here deleted the user's video the
-/// moment they asked for the audio as well (#22, D80). The audio path's own
-/// intermediate is a webm or an m4a, which are still stripped.
-fn tidy_intermediates(keep: &Path) {
-    for ext in [
-        "webm",
-        "m4a",
-        "opus",
-        "ogg",
-        "oga",
-        "aac",
-        "wav",
-        "jpg",
-        "jpeg",
-        "png",
-        "webp",
-        "info.json",
-        "part.mp3",
-    ] {
-        let stray = keep.with_extension(ext);
-        // The guard is what makes this safe to call with either an .mp3 or an
-        // .mp4 as the thing being kept: the result's own extension is in the
-        // list, and skipping self is the only reason it survives.
+/// The source goes when it is one of the audio path's intermediates, and
+/// when it is a whole video the audio path was sent because the site has no
+/// audio by itself (`MUXED`, D222): it was in no list and on no meter, and an
+/// audio-only import took the room of a video. A finished video next to an
+/// MP3 is another matter: it is the other kind's result, and the audio path
+/// derives its MP3 *from* it (D3), so stripping every `.mp4` here deleted the
+/// user's video the moment they asked for the audio as well (#22, D80). That
+/// one is never `source`: this job did not fetch it, or fetched it as a video
+/// before it was made audio only, and then its row has forgotten it
+/// (`jobs::switch_idle`). A FLAC stays, as it always has.
+fn tidy_own(keep: &Path, source: Option<&Path>) {
+    let Some(source) = source else {
+        return;
+    };
+    let ext = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default()
+    };
+    let kind = ext(source);
+    let scratch = INTERMEDIATES.contains(&kind.as_str())
+        || (ext(keep) == "mp3" && MUXED.contains(&kind.as_str()));
+    if scratch && source != keep {
+        let _ = std::fs::remove_file(source);
+    }
+    for ext in SIDECARS {
+        let stray = source.with_extension(ext);
         if stray != keep {
             let _ = std::fs::remove_file(stray);
         }
     }
 }
+
+/// What the audio path's own download can be, and so may be cleared away
+/// once the MP3 is made from it.
+const INTERMEDIATES: [&str; 7] = ["webm", "m4a", "opus", "ogg", "oga", "aac", "wav"];
+
+/// What else it can be: the picture and the sound in one file, from a site
+/// that has no audio by itself, or a container only older sites still send.
+const MUXED: [&str; 10] = [
+    "mp4", "mkv", "mov", "m4v", "avi", "flv", "ts", "3gp", "mka", "wma",
+];
+
+/// What a download leaves beside its file under the same name: the cover
+/// yt-dlp writes for `--write-thumbnail --convert-thumbnails jpg`, before
+/// and after the conversion; and `extract_mp3`'s scratch.
+///
+/// Not an `.info.json` (D206). yt-dlp writes one only when it is asked to.
+/// The app never asks, and the person's own yt-dlp config that could ask is
+/// no longer read (`IGNORE_CONFIG`). So one lying beside a download is not
+/// this job's: it is a person's own, or what a download made before D206
+/// under such a config left, and either way it stays.
+///
+/// Run against the bundled binary (2026.08.19, 2026-12-22) with the audio
+/// download's own arguments, on a local file by `--enable-file-urls`, and a
+/// config holding `--write-info-json`: one is written without
+/// `IGNORE_CONFIG`, none with it, and none where there is no config at all.
+const SIDECARS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "part.mp3"];
 
 /// Audio/video containers only. Excludes the `.jpg` thumbnail, `.info.json`,
 /// subtitle sidecars, and `.part` files.
@@ -1748,8 +2334,22 @@ fn is_media_ext(p: &Path) -> bool {
                 | "aac"
                 | "mov"
                 | "m4v"
+                | "avi"
+                | "flv"
+                | "ts"
+                | "3gp"
+                | "mka"
+                | "wma"
         )
     )
+}
+
+/// Whether a file is a download with this `[id]`. The thumbnail yt-dlp writes
+/// shares the stem exactly, so it goes by the extension too, or the
+/// "downloaded file" turns out to be a JPEG.
+fn carries(p: &Path, marker: &str) -> bool {
+    let stem = p.file_stem().and_then(|s| s.to_str());
+    is_media_ext(p) && !is_scratch(p) && stem.is_some_and(|stem| stem.ends_with(marker))
 }
 
 /// `foo.part.mp3` is a transcode in flight, not a finished track.
@@ -1776,10 +2376,13 @@ async fn extract_mp3(
     probed: &Probed,
     job_id: Option<i64>,
 ) -> Result<PathBuf> {
-    let dest = src.with_extension("mp3");
-    if dest == src {
-        return Ok(dest); // already an mp3
+    if is_mp3(src) {
+        return Ok(src.to_path_buf());
     }
+    let dest = src.with_extension("mp3");
+    // The download has ended, or was found whole, and no child is running:
+    // a Pause or a Cancel since then had nothing to kill (D206).
+    goes_on(app, job_id)?;
 
     // Write to a scratch name and rename only on success. A killed ffmpeg
     // otherwise leaves a truncated file with the finished name, and the resume
@@ -1868,12 +2471,21 @@ async fn extract_mp3(
             .sidecar("ffmpeg")
             .map_err(|e| PipelineError::Sidecar(format!("ffmpeg sidecar missing: {e}")))?,
     };
+    let starting = crate::jobs::starting(app).ok_or(PipelineError::Stopped)?;
     let (mut rx, child) = program
         .args(args)
         .spawn()
         .map_err(|e| PipelineError::Sidecar(format!("couldn't start ffmpeg: {e}")))?;
-    // Pause and Cancel stop this child (D117).
-    track_child(app, job_id, child);
+    // Pause and Cancel stop this child (D117). A stop that came as ffmpeg
+    // was starting ends it too (D206), here or in the stop's own hands, and
+    // the run does not leave on the spot: it waits below until ffmpeg has
+    // gone, as it does for one stopped later, so that the scratch is no
+    // longer open in ffmpeg when it is removed.
+    let child = crate::jobs::Child::new(child, None);
+    let (stopped, _held) = match track_child(app, job_id, child, starting) {
+        Ok(held) => (None, held),
+        Err(stop) => (Some(stop), None),
+    };
 
     let mut tail = Tail::new();
     let mut code = 0;
@@ -1886,19 +2498,39 @@ async fn extract_mp3(
             _ => {}
         }
     }
-    if code != 0 {
-        let _ = std::fs::remove_file(&scratch);
-        return Err(PipelineError::Ffmpeg {
-            code,
-            tail: tail.text(),
-        });
-    }
+    settle_conversion(&scratch, &dest, stopped, code, tail.text())?;
+    Ok(dest)
+}
 
+/// What becomes of a conversion's scratch once ffmpeg has gone: the finished
+/// name when it ended well, and nothing at all otherwise.
+///
+/// `stopped` is a run that was paused or cancelled as ffmpeg started and
+/// ended the child itself (`track_child`, D206). Its scratch goes the way a
+/// failed conversion's does, and however ffmpeg ended: a stop that a short
+/// conversion outran is still a stop, and makes no MP3. Left behind, a
+/// cancelled job's `Song [id].part.mp3` has no row to keep the folder watch
+/// off it (D137), and the library takes a file for a track by its last
+/// extension.
+fn settle_conversion(
+    scratch: &Path,
+    dest: &Path,
+    stopped: Option<PipelineError>,
+    code: i32,
+    tail: String,
+) -> Result<()> {
+    if let Some(stop) = stopped {
+        let _ = std::fs::remove_file(scratch);
+        return Err(stop);
+    }
+    if code != 0 {
+        let _ = std::fs::remove_file(scratch);
+        return Err(PipelineError::Ffmpeg { code, tail });
+    }
     // Atomic on the same volume: after this the name either doesn't exist or
     // refers to a complete file. Never both.
-    std::fs::rename(&scratch, &dest)
-        .map_err(|e| PipelineError::Io(format!("couldn't finalise {}: {e}", dest.display())))?;
-    Ok(dest)
+    std::fs::rename(scratch, dest)
+        .map_err(|e| PipelineError::Io(format!("couldn't finalise {}: {e}", dest.display())))
 }
 
 /// The whole job: probe, fetch, extract, hand back something playable.
@@ -1928,16 +2560,29 @@ pub async fn import_job(
     let probed = probe(app, url, job_id).await?;
 
     // Give the queue row a human name as soon as we have one, so a resumed job
-    // isn't an anonymous URL in the UI.
+    // isn't an anonymous URL in the UI. If another run is fetching the same
+    // video into the same folder, the row is back in the queue and this run
+    // is over (D222).
     if let Some(id) = job_id {
-        with_db(app, |conn| {
-            crate::jobs::set_identity(conn, id, &probed.title, &probed.id).ok()
+        let goes_on = with_db(app, |conn| {
+            crate::jobs::set_identity(conn, id, &probed.title, &probed.id)
         });
+        if matches!(goes_on, Some(Ok(false))) {
+            return Err(PipelineError::Stopped);
+        }
     }
 
     // The folder the job was queued for (#154), not whatever is chosen now: a
     // half-finished download resumes where its `.part` file is.
     let root = root.to_path_buf();
+
+    // The file an earlier run of this job fetched for itself, when one did
+    // and was then cut short (D204). What a job finds on disk is its to clear
+    // away only when it is that file: the source a kill left whole is, a file
+    // a person put in the folder is not.
+    let mine = job_id
+        .and_then(|id| with_db(app, |conn| crate::jobs::own_output(conn, id)))
+        .flatten();
 
     // Resume derives its recovery from what is on disk, not from the recorded
     // stage: a status column is written by a process that then died, possibly
@@ -1949,14 +2594,24 @@ pub async fn import_job(
         // container counts as finished: after an audio-only import the id's
         // file is an MP3, and taking it as the video "done" is #22. The MP3's
         // source was tidied away, so this really does download again (D80).
-        let file = match find_video_by_id(&root, &probed.id) {
-            Some(p) => p,
-            None => download_media(app, url, &probed, job_id, true, &root).await?,
+        let (file, source, made_here) = match find_video_by_id(&root, &probed.id) {
+            // Finished by an earlier run of this job, or there before it.
+            Some(found) => {
+                let source = own_source(mine.as_deref(), &found, &root);
+                let made_here = source.is_some();
+                (found, source, made_here)
+            }
+            None => {
+                let (fetched, wrote) =
+                    download_media(app, url, &probed, job_id, true, &root).await?;
+                let source = own_source(wrote.as_deref(), &fetched, &root);
+                (fetched, source, true)
+            }
         };
         // Same cleanup the audio path gets. This branch returns early, so
         // without an explicit call the cover art yt-dlp wrote is left behind —
         // the identical shape of bug as the extract-path-only cleanup.
-        tidy_intermediates(&file);
+        tidy_own(&file, source.as_deref());
 
         let filesize = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         emit(
@@ -1981,30 +2636,47 @@ pub async fn import_job(
             filesize,
             kind: "video".into(),
             root: root.to_string_lossy().into_owned(),
+            made_here,
         });
     }
 
     let existing = find_by_id(&root, &probed.id);
-    let already_mp3 = existing
-        .as_deref()
-        .is_some_and(|p| p.extension().and_then(|s| s.to_str()) == Some("mp3"));
+    let already_mp3 = existing.as_deref().is_some_and(is_mp3);
 
-    let mp3 = match existing {
-        // The finished MP3 survived; the kill happened after conversion.
-        Some(p) if already_mp3 => p,
+    let (mp3, source, made_here) = match existing {
+        // The finished MP3 survived; the kill happened after conversion. Or
+        // it was there before this job, which then has nothing to clear.
+        Some(found) if already_mp3 => {
+            let source = own_source(mine.as_deref(), &found, &root);
+            let made_here = source.is_some();
+            (found, source, made_here)
+        }
         // A complete source stream survived — the download is done, only the
-        // extract needs redoing.
-        Some(source) => extract_mp3(app, url, &source, &probed, job_id).await?,
+        // extract needs redoing. Or it is a file this job never fetched: a
+        // video an earlier import finished (D80), or a person's own in a
+        // chosen folder, and then it is read and it stays.
+        Some(found) => {
+            let source = own_source(mine.as_deref(), &found, &root);
+            let mp3 = extract_mp3(app, url, &found, &probed, job_id).await?;
+            (mp3, source, true)
+        }
         // Either a `.part` (which `--continue` picks up mid-file) or nothing.
         None => {
-            let source = download_media(app, url, &probed, job_id, false, &root).await?;
-            extract_mp3(app, url, &source, &probed, job_id).await?
+            let (fetched, wrote) = download_media(app, url, &probed, job_id, false, &root).await?;
+            let mp3 = extract_mp3(app, url, &fetched, &probed, job_id).await?;
+            (mp3, own_source(wrote.as_deref(), &fetched, &root), true)
         }
     };
 
+    // A file the library has as a track is no scratch, though this job
+    // fetched it (D222): a video job for the same link can have found it
+    // finished while this one was paused, and landed it.
+    let source = source.filter(|s| {
+        with_db(app, |conn| crate::library::holds_file(conn, s, &probed.id)) == Some(false)
+    });
     // Runs on every path to a finished MP3, including the resume path that
     // found one already converted and skipped extraction entirely.
-    tidy_intermediates(&mp3);
+    tidy_own(&mp3, source.as_deref());
 
     let filesize = std::fs::metadata(&mp3).map(|m| m.len()).unwrap_or(0);
 
@@ -2031,6 +2703,7 @@ pub async fn import_job(
         filesize,
         kind: "audio".into(),
         root: root.to_string_lossy().into_owned(),
+        made_here,
     })
 }
 
@@ -2121,6 +2794,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// D206: a conversion stopped as ffmpeg starts takes its scratch with
+    /// it, as one that failed does, and makes no MP3 even when ffmpeg got
+    /// to the end before the kill reached it. The scratch matters after a
+    /// Cancel: the library claims a file by its last extension, and a
+    /// cancelled job has no row to keep the folder watch off it (D137).
+    #[test]
+    fn a_stopped_conversion_leaves_no_scratch_and_makes_no_mp3() {
+        let tmp = std::env::temp_dir().join("hp-settle-conversion-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let scratch = tmp.join("Song [abc123].part.mp3");
+        let dest = tmp.join("Song [abc123].mp3");
+        let begin = || std::fs::write(&scratch, b"a few frames").unwrap();
+
+        begin();
+        assert!(
+            crate::localimport::claims(&scratch),
+            "which is what the library would make of one left behind"
+        );
+
+        // Stopped, and ffmpeg killed.
+        let ended = settle_conversion(
+            &scratch,
+            &dest,
+            Some(PipelineError::Stopped),
+            1,
+            String::new(),
+        );
+        assert!(matches!(ended, Err(PipelineError::Stopped)));
+        assert!(!scratch.exists(), "the scratch of a stopped conversion");
+        assert!(!dest.exists());
+
+        // Stopped, and ffmpeg ended well before the kill reached it.
+        begin();
+        let ended = settle_conversion(
+            &scratch,
+            &dest,
+            Some(PipelineError::Stopped),
+            0,
+            String::new(),
+        );
+        assert!(matches!(ended, Err(PipelineError::Stopped)));
+        assert!(!scratch.exists());
+        assert!(!dest.exists(), "a stop makes no MP3");
+
+        // Failed, or killed by a stop that came later: as it always was.
+        begin();
+        let ended = settle_conversion(&scratch, &dest, None, 1, "no such codec".into());
+        assert!(matches!(
+            ended,
+            Err(PipelineError::Ffmpeg { code: 1, ref tail }) if tail == "no such codec"
+        ));
+        assert!(!scratch.exists());
+        assert!(!dest.exists());
+
+        // Ended well: the scratch becomes the MP3.
+        begin();
+        settle_conversion(&scratch, &dest, None, 0, String::new()).unwrap();
+        assert!(!scratch.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"a few frames");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Cleanup has to run on every path to a finished file, not just the one
     /// that did the extracting: the resume path can arrive at a converted file
     /// without extracting, and the video path never extracts at all.
@@ -2140,7 +2876,8 @@ mod tests {
             std::fs::write(tmp.join(f), b"x").unwrap();
         }
 
-        tidy_intermediates(&mp3);
+        // The job's own download was the webm, and it knows it.
+        tidy_own(&mp3, Some(&tmp.join("Song [abc123].webm")));
 
         assert!(mp3.exists(), "the finished mp3 must survive");
         assert!(
@@ -2160,9 +2897,226 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A chosen download folder (D136) as D204 finds it: a person's own copy
+    /// of a video at its top, fetched by hand with yt-dlp, which names a
+    /// file the way the app does, and the folder the app's own downloads go
+    /// in, one below (D49). Returns the root, that folder, and the names of
+    /// the person's files.
+    fn a_chosen_folder(name: &str) -> (PathBuf, PathBuf, [&'static str; 3]) {
+        let root = std::env::temp_dir().join(format!("hp-d204-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let ours = root.join("youtube");
+        std::fs::create_dir_all(&ours).unwrap();
+        let theirs = [
+            "Some Talk [abc123DEFgh].webm",
+            "Some Talk [abc123DEFgh].jpg",
+            "Some Talk [abc123DEFgh].info.json",
+        ];
+        for f in theirs {
+            std::fs::write(root.join(f), b"a person's own").unwrap();
+        }
+        (root, ours, theirs)
+    }
+
+    /// What the audio path does with what the lookup found: makes the MP3
+    /// beside it (`extract_mp3`), then clears up as `import_job` does, with
+    /// `mine` being the file the job's row says its own download wrote.
+    fn make_audio_from(found: &Path, mine: Option<&Path>, root: &Path) -> PathBuf {
+        let mp3 = found.with_extension("mp3");
+        std::fs::write(&mp3, b"made from it").unwrap();
+        tidy_own(&mp3, own_source(mine, found, root).as_deref());
+        mp3
+    }
+
+    /// D204: the audio path took a person's own copy of the video as its
+    /// source, made the MP3 beside it, and deleted the copy and its cover as
+    /// its own scratch. A job that has fetched nothing deletes nothing.
+    #[test]
+    fn a_job_that_fetched_nothing_deletes_nothing() {
+        let (root, _, theirs) = a_chosen_folder("nothing");
+        let found = find_by_id(&root, "abc123DEFgh").unwrap();
+        assert_eq!(found, root.join("Some Talk [abc123DEFgh].webm"));
+
+        let mp3 = make_audio_from(&found, None, &root);
+
+        assert!(mp3.exists());
+        for f in theirs {
+            assert!(root.join(f).exists(), "{f} was never this job's to delete");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same folder, and a job that has got as far as fetching a whole
+    /// source of its own before it was cut short. The lookup takes a file at
+    /// the top of the root before it looks any deeper, so what it finds is
+    /// still the person's copy. Having a download of its own does not make
+    /// that one the job's: it is not the file the job wrote.
+    #[test]
+    fn a_persons_copy_is_not_the_jobs_however_far_the_job_had_got() {
+        let (root, ours, theirs) = a_chosen_folder("far");
+        let wrote = ours.join("Some Talk [abc123DEFgh].webm");
+        std::fs::write(&wrote, b"the job's own download").unwrap();
+
+        let found = find_by_id(&root, "abc123DEFgh").unwrap();
+        assert_eq!(found, root.join("Some Talk [abc123DEFgh].webm"));
+        make_audio_from(&found, Some(&wrote), &root);
+
+        for f in theirs {
+            assert!(root.join(f).exists(), "{f} was never this job's to delete");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The resume D26 is for: the job fetched its source, was killed, and
+    /// comes back. It finds its own file, by the name its row kept, and
+    /// clears it away as it always did, with the cover yt-dlp left beside
+    /// it, at whichever point it was killed. Another media file of the same
+    /// name in that folder stays: the job wrote one, and deletes one. So
+    /// does an `.info.json` of that name: the app's yt-dlp is never asked
+    /// for one and reads no config that could ask (D206), so it is not this
+    /// download's to clear.
+    #[test]
+    fn a_job_clears_away_the_file_its_own_download_wrote_and_no_other() {
+        let (root, ours, _) = a_chosen_folder("resume");
+        let wrote = ours.join("Song [zzz999].webm");
+        let cover = ours.join("Song [zzz999].jpg");
+        let info = ours.join("Song [zzz999].info.json");
+        let other = ours.join("Song [zzz999].opus");
+
+        // Killed between the download and the conversion: the source is found.
+        for f in [&wrote, &cover, &info, &other] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mp3 = make_audio_from(&wrote, Some(&wrote), &root);
+        assert!(mp3.exists());
+        assert!(!wrote.exists(), "its source goes");
+        assert!(!cover.exists(), "and its cover with it");
+        assert!(other.exists(), "the .opus was not the file it wrote");
+        assert!(info.exists(), "nor was the .info.json its download's");
+
+        // Killed after the conversion, before clearing up: the MP3 is found,
+        // and the source is still known by the name beside it.
+        std::fs::write(&wrote, b"x").unwrap();
+        std::fs::write(&cover, b"x").unwrap();
+        tidy_own(&mp3, own_source(Some(&wrote), &mp3, &root).as_deref());
+        assert!(mp3.exists());
+        assert!(!wrote.exists() && !cover.exists());
+        assert!(other.exists());
+        assert!(info.exists(), "at whichever point it was killed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The row records the file a download wrote only when it can be told
+    /// which one that is: the one file carrying the id, one folder below the
+    /// root. A second copy, wherever under the root it landed while the
+    /// download ran, makes two that no name tells apart. Then there is no
+    /// answer, nothing is recorded, and nothing is cleared away.
+    #[test]
+    fn a_download_knows_its_file_only_when_there_is_one() {
+        let root = std::env::temp_dir().join("hp-d204-sole");
+        let _ = std::fs::remove_dir_all(&root);
+        let ours = root.join("youtube");
+        let talks = root.join("Talks");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&talks).unwrap();
+        let put = |p: &Path| std::fs::write(p, b"x").unwrap();
+        let wrote = ours.join("Song [zzz999].webm");
+
+        // What a download leaves as it ends: the file, its cover, and no
+        // more. A `.part` and a picture are not files of the kind it writes.
+        put(&wrote);
+        put(&ours.join("Song [zzz999].jpg"));
+        put(&ours.join("Other [zzz999].webm.part"));
+        assert_eq!(sole_output(&root, "zzz999", false), Some(wrote.clone()));
+
+        // A second copy in another folder one below the root.
+        let theirs = talks.join("Song [zzz999].webm");
+        put(&theirs);
+        assert_eq!(sole_output(&root, "zzz999", false), None);
+        std::fs::remove_file(&theirs).unwrap();
+
+        // Or at the top of the root, in another container.
+        let theirs = root.join("Song [zzz999].opus");
+        put(&theirs);
+        assert_eq!(sole_output(&root, "zzz999", false), None);
+        std::fs::remove_file(&theirs).unwrap();
+        assert_eq!(sole_output(&root, "zzz999", false), Some(wrote.clone()));
+
+        // Alone, but not where the template writes.
+        std::fs::remove_file(&wrote).unwrap();
+        put(&root.join("Song [zzz999].webm"));
+        assert_eq!(sole_output(&root, "zzz999", false), None);
+
+        // A video download writes a video container. The MP3 an audio import
+        // left, and a `.webm`, are not that, and do not make it two (#22).
+        let video = ours.join("Clip [vvv111].mp4");
+        put(&video);
+        put(&ours.join("Clip [vvv111].mp3"));
+        put(&ours.join("Clip [vvv111].webm"));
+        assert_eq!(sole_output(&root, "vvv111", true), Some(video));
+        assert_eq!(sole_output(&root, "vvv111", false), None);
+        assert_eq!(sole_output(&root, "nope", true), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A FLAC that a job fetched was never among what the audio path cleared
+    /// away, and still is not: the MP3 is made, and the lossless file stays.
+    #[test]
+    fn a_flac_source_stays_as_it_always_has() {
+        let (root, ours, _) = a_chosen_folder("flac");
+        let wrote = ours.join("Song [zzz999].flac");
+        let cover = ours.join("Song [zzz999].jpg");
+        std::fs::write(&wrote, b"x").unwrap();
+        std::fs::write(&cover, b"x").unwrap();
+
+        let mp3 = make_audio_from(&wrote, Some(&wrote), &root);
+
+        assert!(mp3.exists());
+        assert!(wrote.exists(), "a FLAC is not one of the intermediates");
+        assert!(!cover.exists(), "its cover is");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A job's own file is the one it recorded, found again or lying beside
+    /// what was found under the same name, and only one folder below the
+    /// root, where the template writes (D49).
+    #[test]
+    fn a_file_is_the_jobs_own_only_where_and_as_the_job_wrote_it() {
+        let root = Path::new("D:/Music");
+        let wrote = root.join("youtube").join("Song [zzz999].webm");
+        let own = |mine: Option<&Path>, found: &Path| own_source(mine, found, root);
+
+        assert_eq!(own(Some(&wrote), &wrote), Some(wrote.clone()));
+        assert_eq!(
+            own(Some(&wrote), &wrote.with_extension("mp3")),
+            Some(wrote.clone()),
+            "the MP3 made from it lies beside it"
+        );
+        assert_eq!(own(None, &wrote), None, "a job that recorded nothing");
+        assert_eq!(
+            own(Some(&wrote), &root.join("Song [zzz999].webm")),
+            None,
+            "the same name in another folder"
+        );
+        assert_eq!(
+            own(
+                Some(&wrote),
+                &root.join("youtube").join("Other [zzz999].webm")
+            ),
+            None,
+            "another name in the same folder"
+        );
+        // Not where the app writes: at the top of the root, and two below.
+        let top = root.join("Song [zzz999].webm");
+        let deep = root.join("youtube").join("live").join("Song [zzz999].webm");
+        assert_eq!(own(Some(&top), &top), None);
+        assert_eq!(own(Some(&deep), &deep), None);
+    }
+
     /// The video path keeps an .mp4 rather than an .mp3, and calls the same
-    /// cleanup. The result's own extension is in the strip list, so "skip
-    /// self" is the only thing stopping it deleting what it just produced.
+    /// cleanup with the video as both the result and the file it fetched:
+    /// the cover goes and the video stays. A `.webm` beside it under the same
+    /// name is not something this download wrote, and stays too (D204).
     #[test]
     fn tidy_keeps_a_video_result_and_strips_its_cover() {
         let tmp = std::env::temp_dir().join("hp-tidy-video-test");
@@ -2177,14 +3131,17 @@ mod tests {
             std::fs::write(tmp.join(f), b"x").unwrap();
         }
 
-        tidy_intermediates(&mp4);
+        tidy_own(&mp4, Some(&mp4));
 
         assert!(
             mp4.exists(),
             "the video result must survive its own cleanup"
         );
         assert!(!tmp.join("Clip [abc123].jpg").exists());
-        assert!(!tmp.join("Clip [abc123].webm").exists());
+        assert!(
+            tmp.join("Clip [abc123].webm").exists(),
+            "not what this download wrote"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -2245,25 +3202,30 @@ mod tests {
 
     /// D3 says the MP3 derives from the video; D80 says the video is then a
     /// finished import of its own kind. Cleanup after the extract must leave
-    /// it, while still stripping the audio path's own intermediates.
+    /// it, while still stripping the audio path's own intermediate. And a
+    /// video that is the audio path's own intermediate goes as one (D222):
+    /// what a site that has no audio by itself sends for an audio download.
     #[test]
     fn tidy_after_an_audio_import_keeps_a_finished_video() {
         let tmp = std::env::temp_dir().join("hp-tidy-keep-video-test");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let mp3 = tmp.join("Clip [abc123].mp3");
-        for f in [
-            "Clip [abc123].mp3",
-            "Clip [abc123].mp4",
-            "Clip [abc123].mkv",
-            "Clip [abc123].m4a",
-            "Clip [abc123].jpg",
-        ] {
-            std::fs::write(tmp.join(f), b"x").unwrap();
-        }
+        let fill = || {
+            for f in [
+                "Clip [abc123].mp3",
+                "Clip [abc123].mp4",
+                "Clip [abc123].mkv",
+                "Clip [abc123].m4a",
+                "Clip [abc123].jpg",
+            ] {
+                std::fs::write(tmp.join(f), b"x").unwrap();
+            }
+        };
 
-        tidy_intermediates(&mp3);
-
+        // The job's own download was the m4a.
+        fill();
+        tidy_own(&mp3, Some(&tmp.join("Clip [abc123].m4a")));
         assert!(mp3.exists());
         assert!(
             tmp.join("Clip [abc123].mp4").exists(),
@@ -2275,7 +3237,66 @@ mod tests {
             "the audio intermediate goes"
         );
         assert!(!tmp.join("Clip [abc123].jpg").exists());
+
+        // The job's own download was the video itself, for its sound.
+        fill();
+        tidy_own(&mp3, Some(&tmp.join("Clip [abc123].mp4")));
+        assert!(mp3.exists());
+        assert!(
+            !tmp.join("Clip [abc123].mp4").exists(),
+            "an audio download left the whole video behind"
+        );
+        for f in ["Clip [abc123].mkv", "Clip [abc123].m4a"] {
+            assert!(tmp.join(f).exists(), "{f} was not what it fetched");
+        }
+        assert!(!tmp.join("Clip [abc123].jpg").exists());
+
+        // It fetched nothing: the video was there, and all of it stays.
+        fill();
+        tidy_own(&mp3, None);
+        assert!(tmp.join("Clip [abc123].mp4").exists());
+        // And a video download keeps its video, whatever else it is told.
+        tidy_own(
+            &tmp.join("Clip [abc123].mkv"),
+            Some(&tmp.join("Clip [abc123].mp4")),
+        );
+        assert!(tmp.join("Clip [abc123].mp4").exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// D222: a video a site sends as one file is finished in the container
+    /// it came in, when the library takes that for a video. The bundled
+    /// binary (2026.08.19), with the download's own arguments and a server
+    /// on this machine, leaves a `.webm` as it is and ends well, and on the
+    /// next run says it has it and ends well again; the lookup used to miss
+    /// it both times, so the row failed however often it was retried.
+    #[test]
+    fn a_video_sent_as_one_file_is_finished_as_it_came() {
+        let root = std::env::temp_dir().join("hp-222-single-file");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("generic");
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        let webm = dir.join("Clip [abc123].webm");
+        std::fs::write(&webm, b"x").unwrap();
+        // The MP3 of an earlier audio import, and another video.
+        std::fs::write(dir.join("Clip [abc123].mp3"), b"x").unwrap();
+        std::fs::write(dir.join("Other [zzz999].webm"), b"x").unwrap();
+        assert_eq!(
+            find_video_by_id(&root, "abc123"),
+            None,
+            "before a download it may be an audio job's source"
+        );
+        assert_eq!(downloaded_output(&root, "abc123", true), Some(webm));
+        // Not one the library would not show.
+        let flv = dir.join("Tape [def456].flv");
+        std::fs::write(&flv, b"x").unwrap();
+        assert_eq!(downloaded_output(&root, "def456", true), None);
+        // For its sound alone, that one will do.
+        assert_eq!(downloaded_output(&root, "def456", false), Some(flv));
+        // Two of them cannot be told apart.
+        std::fs::write(dir.join("kept").join("Clip [abc123].webm"), b"x").unwrap();
+        assert_eq!(downloaded_output(&root, "abc123", true), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Found by hand test: the video downloaded, then the job reported the
@@ -2327,6 +3348,27 @@ mod tests {
         assert!(!ytdlp_args(None, false, None).contains(&"--".to_string()));
     }
 
+    /// D206: yt-dlp takes its options from the app and loads no plugins.
+    /// Every call's arguments begin with the two flags that say so, the
+    /// config files first and the plugin folders second, which the first
+    /// does not cover: a probe, a list probe and a download, with cookies
+    /// and without, and the cookie read, which builds its own.
+    #[test]
+    fn every_yt_dlp_call_ignores_a_config_and_the_plugins_of_the_persons_own() {
+        let leads = ["--ignore-config", "--no-plugin-dirs"];
+        for playlists in [false, true] {
+            for cookies in [None, Some(Path::new(r"C:\keys\cookies.txt"))] {
+                assert_eq!(ytdlp_args(cookies, playlists, None)[..2], leads);
+            }
+        }
+        let read = cookie_read_args("firefox", Path::new(r"C:\data\cookies.reading.txt"));
+        assert_eq!(read[..2], leads);
+        // The rest of the read is what it was: the store it was asked for,
+        // and the address that reaches nobody, last, after the terminator.
+        assert_eq!(read[2..4], ["--cookies-from-browser", "firefox"]);
+        assert_eq!(read[read.len() - 2..], ["--", "https://cookies.invalid/"]);
+    }
+
     /// The progress template is pipe-delimited and parsed positionally — never
     /// scrape the human-readable bar (D4).
     #[test]
@@ -2366,6 +3408,280 @@ mod tests {
         // No query at all is a plain URL, which is a job like any other.
         assert!(names_a_video("https://example.com/song.mp3"));
         assert!(!names_a_video("https://www.youtube.com/watch?v=&list=PL1"));
+    }
+
+    /// D227: a file is taken for a finished download by its id, so two
+    /// links have one id only when they are one video. The ids and titles
+    /// are what the bundled binary (2026.08.19) gives for a link to a file.
+    #[test]
+    fn two_links_to_files_of_one_name_are_two_downloads() {
+        let probed = |url: &str, id: &str, extractor: &str| {
+            let v = serde_json::json!({"id": id, "title": id, "extractor_key": extractor, "extractor": extractor.to_lowercase()});
+            told_apart(url, probed_from(&v).unwrap())
+        };
+        let root = std::env::temp_dir().join("hp-227-one-name");
+        let _ = std::fs::remove_dir_all(&root);
+        let one = probed("https://host.example/show-1/01.mp3", "01", "Generic");
+        let two = probed("https://host.example/show-2/01.mp3", "01", "Generic");
+        assert_ne!(one.id, two.id);
+        assert!(one.id.starts_with("01-"), "{}", one.id);
+        // The same link finds its own again, or a kill would start it over.
+        let again = probed("https://host.example/show-1/01.mp3", "01", "Generic");
+        assert_eq!(one.id, again.id);
+
+        // The name yt-dlp is told to write is the one that is looked for.
+        let template = out_template(&root, &one).to_string_lossy().into_owned();
+        assert!(!template.contains("%(id)s"), "{template}");
+        let written = PathBuf::from(
+            template
+                .replace("%(extractor)s", "generic")
+                .replace("%(title)s", "01")
+                .replace("%(ext)s", "mp3"),
+        );
+        std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+        std::fs::write(&written, b"x").unwrap();
+        assert_eq!(find_by_id(&root, &one.id), Some(written));
+        assert_eq!(find_by_id(&root, &two.id), None, "taken for the other");
+
+        // Two pages with a bare player, whose ids say no more than that.
+        for (key, id) in [
+            ("HTML5MediaEmbed", "video-1"),
+            ("QuotedHTML", "video"),
+            ("WordpressPlaylistEmbed", "video"),
+            ("CamtasiaEmbed", "video"),
+        ] {
+            let page = |n: i32| format!("https://host.example/lesson-{n}/video.html");
+            let (one, two) = (probed(&page(1), id, key), probed(&page(2), id, key));
+            assert_ne!(one.id, two.id, "{key}");
+        }
+
+        // Nor can a page name its file after a video.
+        let video = "dQw4w9WgXcQ";
+        for key in ["Generic", "WordpressMiniAudioPlayerEmbed"] {
+            let link = format!("https://evil.example/{video}.mp3");
+            let posing = probed(&link, video, key);
+            let named = format!("x [{}].mp3", posing.id);
+            std::fs::write(root.join("generic").join(named), b"x").unwrap();
+            assert_eq!(find_by_id(&root, video), None, "{key}");
+        }
+
+        // Whatever is in the address, the name is one a file can have, and
+        // nothing in it is a field to yt-dlp or a step to another folder.
+        let odd = probed(
+            "https://host.example/x",
+            &format!("a%(title)s/..\\b:*?\u{e9} {}", "z".repeat(300)),
+            "Generic",
+        );
+        assert!(odd.id.len() < 60, "{}", odd.id);
+        let named = PathBuf::from(format!("x [{}].mp3", odd.id));
+        assert_eq!(video_id_of(&named), Some(odd.id));
+
+        // A site's id is its own, and its files keep the names they have.
+        let tube = probed("https://youtu.be/dQw4w9WgXcQ", video, "Youtube");
+        assert_eq!(tube.id, video);
+        assert!(out_template(&root, &tube)
+            .to_string_lossy()
+            .ends_with("[%(id)s].%(ext)s"));
+        // The same of a list of one, whose entry says less of itself.
+        let entry =
+            serde_json::json!({"_type": "url", "ie_key": "Youtube", "id": video, "title": "x"});
+        let entry = told_apart("https://a.example/list", probed_from(&entry).unwrap());
+        assert_eq!((entry.id.as_str(), entry.id_is_made), (video, false));
+
+        // But not one that no name holds: yt-dlp writes `a:b` as another, and
+        // the file was never found.
+        let site = |id: &str| probed(&format!("https://site.example/{id}"), id, "Site");
+        for id in ["a:b", "what?", "a/b", "a|b"] {
+            let made = site(id);
+            assert!(made.id_is_made, "{id}");
+            let template = out_template(&root, &made);
+            assert!(template.to_string_lossy().contains(&made.id), "{id}");
+            assert!(!made.id.contains([':', '?', '/', '|']), "{}", made.id);
+        }
+        assert_ne!(site("a:b").id, site("a|b").id);
+        assert_eq!(site("a b.c").id, "a b.c");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D227: the folders that downloads of no site's go to, and a person's own
+    /// that only begin like one.
+    #[test]
+    fn a_folder_of_no_sites_is_told() {
+        for (folder, no_sites) in [
+            ("generic", true),
+            ("html5", true),
+            // As yt-dlp writes `wordpress:playlist` for a folder's name.
+            ("wordpress\u{ff1a}playlist", true),
+            ("generic\u{ff1a}quoted-html", true),
+            ("CamtasiaEmbed", true),
+            ("youtube", false),
+            ("Show 1", false),
+            ("Unknown Album", false),
+            ("unknown", false),
+            ("Generic Songs", false),
+        ] {
+            assert_eq!(is_no_sites_folder(folder), no_sites, "{folder}");
+        }
+    }
+
+    /// D228: a copy of the video behind a link in the folder, a junction to
+    /// another drive or a folder of the root's own seen twice, is not where a
+    /// download is looked for. It was found there, refused for lying outside,
+    /// and a download that was whole failed; or it was a second file, and
+    /// nothing was cleared away.
+    #[test]
+    fn a_link_in_the_folder_is_no_place_to_find_a_download() {
+        let dir = std::env::temp_dir().join("hp-228-link");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, away) = (dir.join("root"), dir.join("away"));
+        for folder in [&root.join("youtube"), &away] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(away.join("Theirs [abc123].mp4"), b"x").unwrap();
+        // First by name, so a walk comes to it before the real folder.
+        crate::platform::link_folder(&away, &root.join("a"));
+        assert!(root.join("a").join("Theirs [abc123].mp4").is_file());
+        assert_eq!(find_video_by_id(&root, "abc123"), None);
+        assert_eq!(find_by_id(&root, "abc123"), None);
+
+        let ours = root.join("youtube").join("Ours [abc123].mp4");
+        std::fs::write(&ours, b"x").unwrap();
+        crate::platform::link_folder(&root.join("youtube"), &root.join("b"));
+        assert_eq!(find_video_by_id(&root, "abc123"), Some(ours.clone()));
+        assert_eq!(sole_output(&root, "abc123", true), Some(ours));
+        for at in [root.join("a"), root.join("b")] {
+            let _ = std::fs::remove_dir(&at).or_else(|_| std::fs::remove_file(&at));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228: a site's folder that is itself a link. One that leads out of the
+    /// root is told before anything is fetched, since what lands there is
+    /// neither found nor played. One that leads to a folder of the root is no
+    /// harm: the file is found where it lies.
+    #[test]
+    fn nothing_is_downloaded_through_a_link_that_leads_out() {
+        let dir = std::env::temp_dir().join("hp-228-linked-site");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, big) = (dir.join("root"), dir.join("big"));
+        let inside = root.join("Mine");
+        for folder in [&root.join("generic"), &big, &inside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let (out, home) = (root.join("youtube"), root.join("vimeo"));
+        crate::platform::link_folder(&big, &out);
+        crate::platform::link_folder(&inside, &home);
+        // The root may be reached by a link itself.
+        let other_name = dir.join("music");
+        crate::platform::link_folder(&root, &other_name);
+        let asked = |root: &Path, folder: &str| {
+            let asked = tauri::async_runtime::block_on(stays_in(root, folder));
+            asked.err().map(|e| e.to_string())
+        };
+
+        for root in [&root, &other_name] {
+            let why = asked(root, "youtube").expect("it leads out");
+            assert!(why.contains(&*root.join("youtube").to_string_lossy()));
+            assert!(why.contains("is a link"), "{why}");
+            for folder in ["vimeo", "generic", "not-there", ""] {
+                assert_eq!(asked(root, folder), None, "{folder}");
+            }
+        }
+        std::fs::write(home.join("Song [abc123].webm"), b"x").unwrap();
+        let own = Some(inside.join("Song [abc123].webm"));
+        assert_eq!(sole_output(&root, "abc123", false), own);
+
+        // One that leads nowhere just now can't be told to stay.
+        std::fs::rename(&big, dir.join("away")).unwrap();
+        assert!(asked(&root, "youtube").is_some());
+
+        for link in [&out, &home, &other_name] {
+            let _ = std::fs::remove_dir(link).or_else(|_| std::fs::remove_file(link));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228: a site's folder is the one yt-dlp makes of its reader's name, as
+    /// the bundled one (2026.08.19) does.
+    #[test]
+    fn a_sites_folder_is_named_as_yt_dlp_names_it() {
+        for (answer, folder) in [
+            (
+                serde_json::json!({"extractor": "youtube", "extractor_key": "Youtube"}),
+                "youtube",
+            ),
+            (
+                serde_json::json!({"extractor": "wordpress:playlist"}),
+                "wordpress\u{ff1a}playlist",
+            ),
+            (serde_json::json!({"ie_key": "Youtube"}), "Youtube"),
+            (serde_json::json!({"extractor": "a/b"}), "a\u{29f8}b"),
+            (serde_json::json!({}), ""),
+        ] {
+            let mut answer = answer;
+            answer["id"] = "x".into();
+            assert_eq!(probed_from(&answer).unwrap().folder, folder);
+        }
+    }
+
+    /// D227: an MP3 is one however its name ends.
+    #[test]
+    fn an_mp3_in_capitals_is_not_a_source_to_convert() {
+        for (name, mp3) in [
+            ("Song [abc123].mp3", true),
+            ("Song [abc123].MP3", true),
+            ("Song [abc123].Mp3", true),
+            ("Song [abc123].mp4", false),
+            ("mp3", false),
+        ] {
+            assert_eq!(is_mp3(Path::new(name)), mp3, "{name}");
+        }
+        let root = std::env::temp_dir().join("hp-227-capitals");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // First by the name, and still the finished file.
+        std::fs::write(root.join("A Song [abc123].m4a"), b"x").unwrap();
+        let theirs = root.join("Song [abc123].MP3");
+        std::fs::write(&theirs, b"x").unwrap();
+        assert_eq!(find_by_id(&root, "abc123"), Some(theirs));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D222: a link is one job only when yt-dlp's answer is one video. The
+    /// shapes are the bundled binary's (2026.08.19), asked with the probe's
+    /// own arguments of a feed and of pages served on this machine: a page's
+    /// videos carry their ids, a feed's entries carry none. A channel's tabs
+    /// are as one was answered when the fault was found.
+    #[test]
+    fn a_link_that_is_a_list_is_not_one_job() {
+        let list = |entries: serde_json::Value| serde_json::json!({"_type": "playlist", "id": "two", "title": "A page", "entries": entries});
+        let video = |id: &str| serde_json::json!({"id": id, "url": "http://127.0.0.1/b.mp4", "title": "A page (2)"});
+        let item = serde_json::json!({"_type": "url_transparent", "url": "http://127.0.0.1/first.mp4", "title": "First"});
+
+        let alone = serde_json::json!({"_type": "video", "id": "one-1", "title": "A page (1)"});
+        assert_eq!(one_video(&alone).unwrap()["id"], "one-1");
+        let one = list(serde_json::json!([video("two-2")]));
+        assert_eq!(one_video(&one).unwrap()["id"], "two-2");
+
+        for list in [
+            list(serde_json::json!([video("two-1"), video("two-2")])),
+            list(serde_json::json!([])),
+            // A feed, of two and of one.
+            list(serde_json::json!([item, item])),
+            list(serde_json::json!([item])),
+            // A bare channel: its tabs, each a list.
+            list(serde_json::json!([list(serde_json::json!([video("a")]))])),
+        ] {
+            let said = one_video(&list).unwrap_err();
+            assert!(!said.is_offline());
+            let said = said.to_string();
+            assert!(
+                said.contains("a whole list, \"A page\", not one video"),
+                "{said}"
+            );
+        }
+        let nameless = PipelineError::WholeList(None).to_string();
+        assert!(nameless.starts_with("This link is a whole list, not one video"));
     }
 
     #[test]
@@ -2561,26 +3877,112 @@ mod tests {
         assert_eq!(probe.items[0].title, "One");
     }
 
+    /// A machine of the test's own (D219): a tree of made-up browser profiles
+    /// under one temp folder. Firefox and the second Chrome profile hold a
+    /// sign-in; the others hold cookies and no sign-in, or a file that is no
+    /// database, or no cookies at all.
+    fn made_up_browsers(what: &str) -> (PathBuf, Browsers) {
+        let dir = std::env::temp_dir().join(format!("hp-browsers-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let local = dir.join("local");
+        let firefox = dir.join("firefox");
+        let tmp = dir.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = |path: PathBuf, table: &str, host: &str, cookies: &[(&str, &str)]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("CREATE TABLE {table} ({host} TEXT, name TEXT)"))
+                .unwrap();
+            for (from, name) in cookies {
+                conn.execute(
+                    &format!("INSERT INTO {table} VALUES (?1, ?2)"),
+                    [from, name],
+                )
+                .unwrap();
+            }
+        };
+
+        let chrome = local.join(r"Google\Chrome\User Data");
+        store(
+            chrome.join("Default").join("Network").join("Cookies"),
+            "cookies",
+            "host_key",
+            &[(".youtube.com", "PREF"), (".example.com", "SID")],
+        );
+        // The older place, beside the rest of the profile.
+        store(
+            chrome.join("Profile 1").join("Cookies"),
+            "cookies",
+            "host_key",
+            &[(".youtube.com", "__Secure-1PSID")],
+        );
+        std::fs::create_dir_all(chrome.join("Profile 2")).unwrap();
+        std::fs::write(
+            chrome.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"First"},"Profile 1":{"name":"Second"}}}}"#,
+        )
+        .unwrap();
+        let edge = local.join(r"Microsoft\Edge\User Data").join("Default");
+        std::fs::create_dir_all(&edge).unwrap();
+        std::fs::write(edge.join("Cookies"), b"not a database").unwrap();
+
+        store(
+            firefox
+                .join("Profiles")
+                .join("ab12.main")
+                .join("cookies.sqlite"),
+            "moz_cookies",
+            "host",
+            &[(".youtube.com", "LOGIN_INFO")],
+        );
+        std::fs::create_dir_all(firefox.join("Profiles").join("cd34.bare")).unwrap();
+        std::fs::write(
+            firefox.join("profiles.ini"),
+            "[Profile0]\nName=main\nIsRelative=1\nPath=Profiles/ab12.main\n\n[Profile1]\nName=bare\nIsRelative=1\nPath=Profiles/cd34.bare\n",
+        )
+        .unwrap();
+        let on = Browsers {
+            local: Some(local),
+            // The second is a place this install never used.
+            firefox: vec![firefox, dir.join("nowhere")],
+            tmp,
+        };
+        (dir, on)
+    }
+
     #[test]
-    fn looking_for_a_sign_in_elsewhere_names_only_known_stores() {
-        // Whatever this machine holds, every answer is the label of a store
-        // `cookie_sources` offers — never a path, never a cookie (D115).
-        let labels: Vec<String> = cookie_sources().into_iter().map(|s| s.label).collect();
-        let found = stores_with_session();
-        for l in &found {
-            assert!(labels.contains(l), "{l}");
-        }
+    fn looking_for_a_sign_in_elsewhere_names_the_stores_that_hold_one() {
+        let (dir, on) = made_up_browsers("signed-in");
+        // Every answer is the label of a store the picker offers: never a
+        // path, never a cookie (D115).
+        assert_eq!(signed_in_on(&on), ["firefox — main", "chrome — Second"]);
         // And it leaves nothing behind in the temporary directory.
-        let left = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("hp-cookie-peek-{}-", std::process::id()))
-            })
-            .count();
-        assert_eq!(left, 0);
+        assert_eq!(std::fs::read_dir(&on.tmp).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// D221, D226: a browser's cookies are not kept because the app went while
+    /// it was reading them. A jar, and what is not the app's, are left alone.
+    #[test]
+    fn what_a_cookie_read_left_goes_at_the_next_launch() {
+        let dir = std::env::temp_dir().join(format!("hp-cookies-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let at = dir.join(name);
+            std::fs::write(&at, b"x").unwrap();
+            at
+        };
+        let (jar, read) = (file("cookies.txt"), file("cookies.reading.txt"));
+        let (peek, other) = (file("hp-cookie-peek-1-0.db"), file("cookie-peek.db"));
+
+        forget_cookie_read(&dir);
+        assert!(jar.exists() && !read.exists());
+
+        forget_cookie_peeks(&dir, unpacked::SETTLED);
+        assert!(peek.exists(), "it may be in use by a player there is");
+        forget_cookie_peeks(&dir, std::time::Duration::ZERO);
+        assert!(jar.exists() && other.exists() && !peek.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2646,16 +4048,30 @@ mod tests {
     }
 
     #[test]
-    fn every_source_this_machine_offers_names_a_browser_on_the_list() {
-        // Whatever is installed here, nothing invented reaches argv: a spec is
+    fn every_source_offered_names_a_browser_on_the_list() {
+        let (dir, on) = made_up_browsers("offered");
+        let offered = sources_of(&on);
+        // A profile with no cookie store is not one of them.
+        let labels: Vec<&str> = offered.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "firefox — main",
+                "chrome — First",
+                "chrome — Second",
+                "edge — Default"
+            ]
+        );
+        // Whatever is installed, nothing invented reaches argv: a spec is
         // always "<browser>" or "<browser>:<profile>" with the browser on the
         // allowlist (D115).
-        for s in cookie_sources() {
+        for s in &offered {
             assert!(BROWSERS.contains(&s.browser.as_str()), "{}", s.browser);
             let head = s.spec.split(':').next().unwrap();
             assert_eq!(head, s.browser);
-            assert!(!s.label.is_empty());
         }
+        assert_eq!(offered[2].spec, "chrome:Profile 1");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2970,8 +4386,15 @@ mod tests {
         let refused = "ERROR: [youtube:tab] PLx: Unable to download API page: ('Unable to connect to proxy', NewConnectionError(\"HTTPSConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [WinError 10061] No connection could be made because the target machine actively refused it\"))";
         let forbidden =
             "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 403: Forbidden";
-        assert!(is_offline(dns));
-        assert!(is_offline(refused));
+        // What a download that was under way says of a server that went
+        // silent, of one that stopped half way, and of one that no longer
+        // takes a connection.
+        let silent = "ERROR: / [download] Got error: HTTPConnectionPool(host='127.0.0.1', port=56389): Read timed out. (read timeout=2.0). Giving up after 2 retries";
+        let stopped = "ERROR: / [download] Got error: HTTPConnectionPool(host='127.0.0.1', port=55280): Read timed out.. Giving up after 2 retries";
+        let never = "ERROR: / [download] Got error: (<HTTPConnection(host='127.0.0.1', port=56395) at 0x1c2b01fab00>, 'Connection to 127.0.0.1 timed out. (connect timeout=2.0)'). Giving up after 2 retries";
+        for gone in [dns, refused, silent, stopped, never] {
+            assert!(is_offline(gone), "{gone}");
+        }
         assert!(!is_offline(forbidden));
         assert!(!is_offline("ERROR: [youtube] abc: Video unavailable"));
         assert_eq!(

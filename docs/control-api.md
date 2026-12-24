@@ -23,7 +23,11 @@ The fastest way in is the example: [`examples/viz_bars.py`](../examples/viz_bars
 
 **Local only, by design** (D9, D11, D29). The pipe is not a network port, and the player opens no connection for any of this. A rig on another machine (a Raspberry Pi behind an LED strip, say) is fed by a program the person runs on the player's machine, which reads the viz stream and forwards it however it likes. That relay is theirs; the player stays offline.
 
-Any local process may connect. There is no authentication: an attacker who can open the pipe already runs code as the person. A client can limit *itself* to part of the protocol at the handshake (`want`, below), which is what a bars-only client should do.
+**Who may connect: any program run by the person the player runs as, and nobody else** (D217). Not another account signed in to the same machine, and not another machine. On Windows the pipe's own rights say so; on Linux the socket's folder does. Among the person's own programs there is no authentication: one that can open the pipe already runs as them. A client can limit *itself* to part of the protocol at the handshake (`want`, below), which is what a bars-only client should do.
+
+**One player at a time.** There is one player to a data folder, so to a person: started again, it brings the running one forward and leaves (`show`, below). On Windows the pipe's name is the machine's, not the person's: with two people signed in and a player each, the first to start has the pipe, and the other's cannot be reached until it closes. A player that finds the name held, by another person's player or by any other program, says so in its log and tries again every five seconds; it never shares the name.
+
+**A name proves nothing.** A program that made the pipe's name before the player did is what a client would reach. A client that minds should open the pipe letting the server identify it and no more (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`), and open a `stream` only when it is named as [Viz](#viz) says. The desktop companion does both.
 
 **Messages** are UTF-8 JSON, one object per line. A request has a `cmd` and an `id` of the client's choosing; the reply echoes the `id`:
 
@@ -32,6 +36,8 @@ Any local process may connect. There is no authentication: an attacker who can o
 ← {"id":6, "ok":true, "result":{…}}
 ← {"id":7, "ok":false, "error":"\"search\" needs q"}
 ```
+
+An `id` is a whole number, 0 or more; leave it out and the reply says 0. A line is at most 65,536 bytes, its newline not counted, which is many times the longest request here. A longer one is refused and the connection closed, since where the next line starts is lost with it (D219).
 
 An **event** is a line with an `event` field and no `id`, sent when something changes. A client reading replies and events off the same stream tells them apart by `id`.
 
@@ -46,7 +52,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 ← {"id":0, "ok":true, "result":{
      "protocol_version": 1,
      "app_version": "1.0.0",
-     "capabilities": ["transport","viz","layout","library","palette"],
+     "capabilities": ["transport","viz","layout","library","palette","show"],
      "granted": ["viz","palette"],
      "stable": true
    }}
@@ -70,6 +76,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 | `layout` | `layout` | `layout_changed` |
 | `library` | `playlists` `search` `queue_playlist` `play` with a `media_id` | |
 | `palette` | `palette` | `palette_changed` |
+| `show` | `show` | |
 
 ---
 
@@ -93,7 +100,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 ```
 
 - `state` is `playing`, `paused` or `stopped`.
-- **One thing plays at a time** (D69, D70). Starting a video pauses the track, starting a track pauses the video, and nothing resumes by itself. `kind` says which, `audio` or `video`, and describes whichever last started. `play` `pause` `toggle` `stop` `seek` `volume` act on it; `stop` on a video is pause-and-rewind. Closing the video window hands the transport back to the track.
+- **One thing plays at a time** (D69, D70). Starting a video pauses the track, starting a track pauses the video, and nothing resumes by itself. `kind` says which, `audio` or `video`, and describes whichever last started. `state` is `playing` only once that has begun to play: a track that will not open is `paused`, never `playing` for a moment first, and it is the transport all the same. A track started while a video is the transport takes its place at once. One that has to be opened is `paused` until it plays, so from a playing video to that track a client hears `paused` and then `playing`, as it does from a playing track to a video. One that is open already, paused and played again, is `playing` at once, and a client hears `now_playing_changed` alone, unless the video's own pause reaches the channel ahead of it, which puts a `paused` first. From one playing track to the next a client hears `now_playing_changed` alone, when the new one begins to play (D214). `play` `pause` `toggle` `stop` `seek` `volume` act on it; `stop` on a video is pause-and-rewind. Closing the video window hands the transport back to the track, and so does a video window left with nothing to play: its video removed from the library, or one that would not open (D209).
 - `next` and `prev` step through the list that is playing, videos and tracks alike. `play` with nothing loaded starts that list, at the playlist window's selected row or the top. Only a track *ending* honours repeat one: `next` always moves on.
 - `shuffle` and `repeat` (`off`, `one`, `all`) are the library's play order (D97).
 - The Main window's own buttons go through the same router as these commands (D81), so a client and the person see the same thing.
@@ -114,7 +121,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 
 Every field is optional. A value out of range is refused by name, never clamped: a frame shaped differently from what a rig asked for is worse than an error it can read.
 
-`stream` is a pipe of this subscriber's own, `\\.\pipe\hurricane-party-viz-` and four hex digits; on Linux a socket beside the control one, `$XDG_RUNTIME_DIR/hurricane-party-viz-7f3a.sock`. Open whatever `stream` says. It exists before the reply is sent, and the client has ten seconds to open it. **The subscription belongs to that pipe, not to the control connection:** close the control connection and the frames keep coming; close the viz pipe and the subscription ends. Several subscribers at different sizes and rates are fine. What the frames hold is under [Viz channel](#viz-channel).
+`stream` is a pipe of this subscriber's own, `\\.\pipe\hurricane-party-viz-` and four to eight hex digits in lower case; on Linux a socket beside the control one, `$XDG_RUNTIME_DIR/hurricane-party-viz-7f3a.sock`. Open the name `stream` gives, and never one that is neither of these. It exists before the reply is sent, and the client has ten seconds to open it. **The subscription belongs to that pipe, not to the control connection:** close the control connection and the frames keep coming; close the viz pipe and the subscription ends. Several subscribers at different sizes and rates are fine. What the frames hold is under [Viz channel](#viz-channel).
 
 ### Layout
 
@@ -169,6 +176,20 @@ Where the windows are, for anything that wants to put something on them.
 
 The 24 colours the analyser draws with right now, darkest first, each `#rrggbb` in lower case: the theme's, or a skin's own when it brings one. For Purricane it is the base ramp, not the kaleidoscope's drifting hue. Empty only in the moment before the Main window has opened.
 
+### Show
+
+```jsonc
+→ {"id":13, "cmd":"show"}
+← {"id":13, "ok":true, "result":{"shown":true}}
+```
+
+Bring the player to the front, as starting it a second time does: that second start sends this and leaves (D217). The library comes out of the notification area or the taskbar, the classic windows out of the taskbar, and Main is in front. A classic window the person has switched off stays off. Nothing is played, stopped or changed.
+
+- The reply is sent once the player has done it. `"shown":false` means it was not let to the front, and then nothing else was brought up either. A player that is closing, or too busy to begin within a second, answers with an error instead, and does not do it later.
+- **On Windows it cannot take the keyboard from someone who is typing.** Windows lets a program come to the front only on the word of the one in front, so sent out of the blue this makes the player's taskbar button flash and no more. A client the person has just pressed something in can pass its own turn on, with `AllowSetForegroundWindow` for the pipe server's process.
+- On Linux the window manager decides, and GNOME's says yes to any program that asks, so there it can.
+- It is the one command that brings a minimised player up (D152), so send it for a person's press and for nothing else.
+
 ---
 
 ## Events
@@ -186,6 +207,8 @@ The 24 colours the analyser draws with right now, darkest first, each `#rrggbb` 
 | `state_changed` | `transport` | playing, paused or stopped changed; not on every position tick |
 | `layout_changed` | `layout` | a window moved, resized, shaded, shown or hidden, a bond was made or broken, a display came or went. At most every 50 ms during a drag, always once after the last change, never twice the same. Same shape as `layout`'s result |
 | `palette_changed` | `palette` | the skin or the theme changed the ramp. Same shape as `palette`'s result |
+
+**Keep reading.** Events wait for a client that is slow, 1,200 of them, which is a minute of a window being dragged without a stop. A connection that falls further behind than that has stopped reading, and is closed, and what it had not read may go with it (D219). Its viz pipes stay open: they have a rule of their own, below. A client that only sends commands is sent events like any other, and has to read them if only to throw them away. Only `viz` and `library` come with none, so a client that asks for no more than those at `hello` is sent none. One that is finished closes the connection.
 
 ---
 
@@ -229,7 +252,7 @@ Every refusal is a reply with `"ok": false` and an `error` in words:
 - `"search" needs q`: a field is missing
 - `"subscribe_viz": bands must be 8..=128, not 4`: a field is out of range
 - `protocol version 2 is not supported (this server speaks 1)`
-- `malformed request: …`: the line is not a request
+- `malformed request: …`: the line is not a request: not JSON, no `cmd`, a field of the wrong type, not UTF-8, or too long. The reply carries the line's own `id` where it has one that can be read, and 0 where it does not. Only a line that is too long also ends the connection
 - `say hello first: …`
 - `"next" needs "transport", and this connection asked for ["viz"] at hello`
 - and the domain's own: `no playlist 99`, `"At Port" is on hp, which isn't plugged in`
@@ -292,7 +315,7 @@ The webview-to-Rust hop is about 1.0 ms median and under 2 ms at p95; the rest i
 
 ### Security
 
-Any local process can connect. The alternative is a token dance that makes integration annoying, to protect against an attacker who already has code execution. `want` at the handshake is a limit a client puts on itself, so a bars-only client cannot also skip tracks or search the library through a bug; it is not security, and it was built for the freeze because narrowing what a connection may do after the fact would have been a breaking change (D151).
+Any program the person runs can connect, and no other account's (D217). The alternative is a token dance that makes integration annoying, to protect against an attacker who already has code execution. `want` at the handshake is a limit a client puts on itself, so a bars-only client cannot also skip tracks or search the library through a bug; it is not security, and it was built for the freeze because narrowing what a connection may do after the fact would have been a breaking change (D151).
 
 ### How it arrived
 
@@ -301,5 +324,6 @@ Any local process can connect. The alternative is a token dance that makes integ
 | v0.3 | The control channel: handshake, transport, events. Unstable, on purpose |
 | v0.4b | The viz channel, with the analyser; latency measured |
 | v1.0 | `layout` and `layout_changed` (#181, D148); the library commands (#182, D149); `palette` and `palette_changed`, placed at v0.5 and missed there (#183, D150); `want`, hello first, `"stable": true`, this reference and the Python example (#184, D151) |
+| after v1.5.1 | `show`; the pipes this person's alone, and their names never shared (D217) |
 
 This is the protocol's own history; the canonical milestone table is in `decisions.md` (D27).

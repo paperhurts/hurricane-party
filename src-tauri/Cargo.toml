@@ -41,6 +41,11 @@ walkdir = "2"
 tauri-plugin-dialog = "2"
 # A `.wsz` is a zip (D6, D17). Deflate and stored only: a skin is BMPs and two
 # text files, and the exotic compression methods are attack surface for art.
+# 2.4.2 has published advisories, and none is in a call made here: they are in
+# the streaming reader, in the crate's own `extract`, and in AES. Before moving
+# it, ask the new version for `enclosed_name` of an entry named `skin/C:x.bmp`:
+# 9.0.5 answers `C:x.bmp`, which on Windows is outside any folder it is joined
+# to. 9.10.1 answers None, which is right.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 hp-control = { path = "../crates/hp-control" }
 # The Cone theme's radar and alerts (#85, D135), and nothing else: every
@@ -70,10 +75,20 @@ windows = { version = "0.61", features = [
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Foundation",
   "Win32_Security",
+  # Who may open the pipes, written out as Windows reads it (D217).
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   # Asking a drive for its volume without the "no disk" box (D143).
   "Win32_System_Diagnostics_Debug",
+  # What a program had started before it was put in its job (D221).
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
+  # Ending what the app started and nothing else (D221), and Windows' own
+  # folder, for the program that does it when that cannot be had.
+  "Win32_System_JobObjects",
+  "Win32_System_SystemInformation",
+  # Whose pipe it is, to give that process the foreground (D217).
+  "Win32_System_Pipes",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",
   "Win32_UI_Shell",

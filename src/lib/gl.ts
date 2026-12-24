@@ -24,6 +24,18 @@ export function glOf(canvas: HTMLCanvasElement): WebGL2RenderingContext {
   return gl;
 }
 
+/**
+ * `x` within one `period`, for a uniform the shader takes the sine of or
+ * wraps itself: it sees the same thing, and nothing jumps as the turn comes
+ * round. A uniform is a 32-bit float, which holds a count of seconds in steps
+ * of 1/16 after six days and of an eighth after twelve, so in a window left
+ * open what should glide would go in jerks. The numbers here are 64 bits, and
+ * have room for centuries.
+ */
+export function within(x: number, period: number): number {
+  return x % period;
+}
+
 /** A vertex shader for a triangle that covers the screen, with `uv` 0..1 across it. */
 export const FULL_VS = `#version 300 es
 in vec2 pos;

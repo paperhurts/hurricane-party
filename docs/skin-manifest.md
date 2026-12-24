@@ -80,7 +80,7 @@ A sprite reference is `{ "sheet", "rect" }`, plus `"tint"`, a palette token name
 
 A skin never names a family: that is the theme's.
 
-**How a bitmap font draws** (D104): the sheet is a grid of `glyphSize` cells and `map` says what sits in each, in reading order; how many fit across is the sheet's own width. One sprite is cut per character, matched without case. A character the sheet has no glyph for keeps its box and draws nothing, rather than shifting the line. `tracking` is the gap between boxes in pixels, 0 by default — 3 on the classic clock, whose colon is painted into the window between two pairs of digits, which is also why `elapsedMinutes` and `elapsedSeconds` exist beside `elapsed`.
+**How a bitmap font draws** (D104): the sheet is a grid of `glyphSize` cells and `map` says what sits in each, in reading order; how many fit across is the sheet's own width. One sprite is cut per character, matched without case. A character the `map` does not have keeps its box and draws nothing, rather than shifting the line; one the `map` has and the sheet does not is a refusal (Validation, below). `tracking` is the gap between boxes in pixels, 0 by default — 3 on the classic clock, whose colon is painted into the window between two pairs of digits, which is also why `elapsedMinutes` and `elapsedSeconds` exist beside `elapsed`.
 
 ### `viscolor` is one array, used twice
 
@@ -324,14 +324,20 @@ Document the limitation honestly: *many modern skins load; heavily scripted ones
 Packs are untrusted input from the internet even without code in them. Same rules as `companion.json` (`purricane.md`):
 
 - **Validate against the schema and refuse to load rather than half-load.** A partially-valid skin is a support burden and an unreproducible bug report
-- **Cap sheet dimensions and total decoded size.** A 16k × 16k PNG is a denial of service dressed as a skin. The `.wsz` importer's caps are 200 entries, 8 MB a file and 32 MB unpacked (D105), and it writes only `.bmp` and `.txt`, by basename — which is also what closes zip slip
+- **Cap sheet dimensions and total decoded size.** A 16k × 16k PNG is a denial of service dressed as a skin. The `.wsz` importer's caps are 200 entries, 8 MB a file and 32 MB unpacked (D105), each size counted as what came out of the zip as well as what the zip declares, and it writes only `.bmp` and `.txt`, by basename, and only a basename that is one plain file name — which together are what closes zip slip: the basename of `skin/C:x.bmp` is `C:x.bmp`, and on Windows that joined onto a folder is somewhere else (D207). An import refused part way takes its folder with it, so a refused skin is never listed
 - **Every `sprite.rect` must lie inside its sheet.** Out-of-bounds is a hard failure, not a clamp
+- **A bitmap font's sheet must have a glyph for every character of its `map`**, at every scale the sheet comes in (D225). A row the sheet's edge cuts through counts; one that is not there at all does not
+- **The caps on what is drawn** (D225): a sheet is at most 4096 px on a side and so 64 MB decoded, a skin's sheets at both scales come to at most 128 MB together, and so do the sprites cut from them. A font's glyphs are sprites: its whole `map` is counted once for each tint a `text` wears it in, and a `text`'s own `value` a glyph a character. All of it is read from the files' own sizes before anything is drawn
+- **What has no sheet to be held inside is held to a classic window**, 275 × 116 (D225): a bitmap font's `glyphSize` and a `visualizer`'s `rect`, each of which has a canvas made to fit it
+- **At most 256 of anything in a list**: `sheets`, `fonts`, and the `elements` of one window or strip. And at most 256 characters in a literal `value` (D225)
+- **A nine-slice's `insets` must fit in its sprite**: left and right together no wider, top and bottom together no taller. Meeting in the middle is allowed, and is a frame with no centre
+- **A skin is checked whole before it is put on**, whether it was imported, made, picked from the list or already on at launch. One that is refused changes nothing: the windows keep the skin they have, or wear Eyewall at launch, and the reason is said (D225)
 - **Unknown keys are ignored, not errors**, so `hp-skin/2` degrades rather than dying
 - **Missing required elements are a hard failure.** Missing *optional* ones fall back to the default skin's art for that element, so a skin that forgets the balance slider still loads. *As built*, nothing is borrowed from Eyewall: an optional element a skin leaves out is simply not drawn, which is what lets a `.wsz` with a short sheet wear (D106)
 
 The asymmetry is deliberate: structural errors fail loudly at load time, missing art falls back quietly at render time. The first is a broken file; the second is an incomplete one, and incomplete skins are the norm.
 
-**For an imported skin, “incomplete” includes a sheet that stops short** (D106), which is common: a `.wsz` whose `volume.bmp` has no thumb frames, or whose `eqmain.bmp` ends above the sliders. The importer measures every sheet before it maps and leaves out the art that is not there, so what it writes is a manifest this validator accepts; an element that loses art it can do without keeps going, one that loses art it cannot is dropped, the equalizer's curve box degrades to a `slot`, and a missing title bar is still a refusal. Out-of-bounds stays a hard failure for the manifest itself — a native skin's rectangle outside its sheet is a mistake worth refusing.
+**For an imported skin, “incomplete” includes a sheet that stops short** (D106), which is common: a `.wsz` whose `volume.bmp` has no thumb frames, or whose `eqmain.bmp` ends above the sliders. The importer measures every sheet before it maps and leaves out the art that is not there, so what it writes is a manifest this validator accepts; an element that loses art it can do without keeps going, one that loses art it cannot is dropped, the equalizer's curve box degrades to a `slot`, a font's `map` ends where its sheet does (D225), and a missing title bar is still a refusal. Out-of-bounds stays a hard failure for the manifest itself — a native skin's rectangle outside its sheet is a mistake worth refusing.
 
 ---
 

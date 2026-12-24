@@ -11,6 +11,13 @@ pub fn only_one() -> bool {
     true
 }
 
+pub fn open_pipe(name: &str, write: bool) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .open(name)
+}
+
 pub fn pipe_server(_pipe: &std::fs::File) -> Option<u32> {
     None
 }

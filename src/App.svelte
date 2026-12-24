@@ -5,12 +5,18 @@
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
   import { applyTheme, isWearable, type Wearable } from "./lib/theme";
-  import { readyPicture } from "./lib/skins";
+  import { checkSkin, readyPicture } from "./lib/skins";
+  import { reasonOf, type Refused, sayRefused, turns } from "./lib/wearing";
   import { alertsStale, issued, readout, type RadarStatus } from "./lib/radar";
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
+  import { handedBack } from "./lib/player";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
+  import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Report } from "./lib/integrity";
+  import { againAsk, againLine, onItsWay } from "./lib/again";
+  import { deleteAsk, deleteTip, listedBelow, removedLine } from "./lib/deleting";
   import { between, placeFor, type Place } from "./lib/rows";
+  import { firstPresses } from "./lib/press";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The library's empty state (#62): the surfer, boombox on his shoulder,
   // riding the warning flag. The art is the one place a literal colour is
@@ -32,6 +38,8 @@
     want_video: boolean;
     playlist_id: number | null;
     playlist_name: string | null;
+    /** The track it is for, when it was asked for from its row (D220). */
+    replaces: number | null;
   };
 
   type MediaRow = {
@@ -100,14 +108,15 @@
   // a double-click an album ago must not outrank the song that was stopped.
   // So a track starting clears it, and a pick of the track already current is
   // no pick, since a double-click's selection can arrive after the play it
-  // caused.
+  // caused. A track Main hands back to be opened again (`player:reopen`) is
+  // not one starting, and leaves the pick as it was (D209).
   let picked: number | null = null;
   let libraryPath = $state("");
   // The theme the app wears (#147), picked in the settings window (#233) and
   // followed here: the library's own colours, and Cone's line.
   let theme = $state<Wearable>("eyewall");
   // The skin the classic windows wear, followed so a skin that will not load
-  // can be put back to Eyewall from here, the window that says why.
+  // can be put back from here, the window that says why.
   let skin = $state("eyewall");
   let wantVideo = $state(false);
   let roots = $state<Root[]>([]);
@@ -136,9 +145,11 @@
   let addMenuFor = $state<number | null>(null);
   // The offers that ride on a notice (#78). Deleting the file is a second,
   // separate step after a removal, never part of it; pruning follows a rescan
-  // that found rows whose files are gone. Each is cleared with the notice.
-  let pendingDelete = $state<Removed[]>([]);
-  let pendingPrune = $state<{ rootId: number; count: number } | null>(null);
+  // that found rows whose files are gone. Each is cleared with the notice,
+  // and each holds the notice it was made with, as the two storage offers
+  // above do: an offer's button is drawn only beside its own line (D211).
+  let pendingDelete = $state<{ files: Removed[]; notice: string } | null>(null);
+  let pendingPrune = $state<{ rootId: number; count: number; notice: string } | null>(null);
   // The checked rows (D84). Removal from the library is a selection and a
   // button, never a one-click glyph: a × beside every row was one slip away
   // from a row vanishing, and the playlist's × sets the expectation that a ×
@@ -148,9 +159,13 @@
   // same message where the row is, with the way out beside it.
   // `drive` names the root when the file is on a drive that is out (D143).
   let missing = $state<{ id: number; title: string; drive?: string | null } | null>(null);
+  // The track that verdict is being asked about. A drive that is going can
+  // take half a minute to say so (D218).
+  let missingAsked: number | null = null;
   // What an integrity check marked, and whether the list is showing only
-  // those rows (#164, D142).
-  type Failed = { id: number; title: string; state: string; note: string | null; path: string; url: string | null };
+  // those rows (#164, D142). `gone`: its file is not there, so there is
+  // nothing to accept and nothing to delete (D220).
+  type Failed = { id: number; title: string; state: string; note: string | null; path: string; url: string | null; gone: boolean };
   let failures = $state<Failed[]>([]);
   let checkOnly = $state(false);
   let checking = $state(false);
@@ -336,8 +351,25 @@
 
   // ---- integrity checking (#164, D142) --------------------------------------
 
+  /**
+   * The marks as the database has them now. A mark is on a row, so it is
+   * read again whenever one may have come or gone (D211): on the events in
+   * `MARKS_READ_ON`, a check marking or clearing a file and the library's
+   * rows changing. The second is how a row removed from Main's strip or the
+   * video window reaches this window at all, and the only one of the two
+   * that follows a download that landed marked. Accept, a removal, a prune
+   * and a download again, which are this window's own, also read them
+   * themselves as they finish. The line above the list counts what was last
+   * read here, and so does the line a check ends on.
+   */
+  const marksTurn = turns();
   async function refreshFailures() {
-    failures = await invoke<Failed[]>("integrity_failures").catch(() => failures);
+    // Whether each file is there is asked of the disk, off the windows'
+    // thread (D218), so two askings can be answered in either order.
+    const latest = marksTurn();
+    const marks = await invoke<Failed[]>("integrity_failures").catch(() => failures);
+    if (!latest()) return;
+    failures = marks;
     if (checkOnly && !failures.length) checkOnly = false;
   }
 
@@ -354,28 +386,54 @@
   }
 
   /**
-   * Fetch a damaged download again (the owner's call): the file is set aside
-   * first, behind D83's dialog with its path, and then the link is queued.
+   * Fetch a damaged download again (the owner's call): the file goes, behind
+   * D83's dialog with its path, and a new one is queued for the same row
+   * (D220). One command, so it does all of it or none, and Rust deletes only
+   * the path the dialog printed. A track with no file left has nothing to be
+   * asked about.
    */
-  async function redownload(f: Failed, kindOf: string) {
+  async function redownload(f: Failed) {
     if (!f.url) return;
-    const yes = await ask(
-      `Delete this file and download it again?\n\n${f.path}\n\nThere is no undo for the file on disk.`,
-      { title: "Download it again", kind: "warning", okLabel: "Delete and download", cancelLabel: "Keep" },
-    );
-    if (!yes) return;
+    if (!f.gone) {
+      const yes = await ask(againAsk(f.path), {
+        title: "Download it again",
+        kind: "warning",
+        okLabel: "Delete and download",
+        cancelLabel: "Keep",
+      });
+      if (!yes) return;
+    }
     try {
-      await invoke("remove_tracks", { ids: [f.id] });
-      await invoke("delete_media_file", { path: f.path });
-      await invoke("enqueue_url", { url: f.url, wantVideo: kindOf === "video" });
-      pendingDelete = [];
-      notice = `Deleted it and queued it again. It lands in the library when it finishes.`;
+      await invoke("download_again", { id: f.id, path: f.gone ? null : f.path });
+      clearNotice();
+      if (missing?.id === f.id) missing = null;
+      notice = againLine(f.gone);
       await refreshFailures();
       await refreshLibrary();
       refreshJobs();
     } catch (e) {
       error = String(e);
+      // What was refused may be what this row said of its file, so it is read
+      // again before it is pressed again.
+      await refreshFailures();
     }
+  }
+
+  /**
+   * The quiet pass could not read a file (D205). Nothing is marked for a
+   * read that failed, so this line is where the first three are named, and
+   * any past them counted. A check a person asked for is not talked over
+   * while it runs, since it says the same itself when it ends, and neither is
+   * an offer that is on the line now; the next launch says it again. An
+   * offer whose line has gone is not on screen, and holds nothing back; nor
+   * does it come back beside this line, which is not the one it was made
+   * with (D211).
+   */
+  function quietDone(r: Report) {
+    const said = quietLine(r);
+    if (!said || checking) return;
+    if (offerShowing(notice, [pendingDelete?.notice, pendingPrune?.notice, pendingAudio?.notice, swapOffer?.notice])) return;
+    notice = said;
   }
 
   /** Check every file now, for the day before a storm. */
@@ -486,7 +544,7 @@
     try {
       const made = await invoke<{ job_id: number; title: string; bytes: number | null }>("audio_from_video", { id: t.id });
       pendingSwap = { jobId: made.job_id, mediaId: t.id, title: made.title, bytes: made.bytes };
-      notice = `Making an MP3 of “${made.title}” from the video already on disk. When it lands, this offers to remove the video.`;
+      notice = `Making an MP3 of “${made.title}”. When it lands, this offers to remove the video.`;
       refreshJobs();
     } catch (e) {
       notice = e instanceof Error ? e.message : String(e);
@@ -511,6 +569,21 @@
     await refreshQueue();
   }
 
+  /**
+   * A skin the classic windows could not wear (#107, D225). They keep the one
+   * they had, or Eyewall at launch; this is the window that can say why, and
+   * the pick is put back to what they wear. All three report the same
+   * failure, so the first to arrive does it and the others name a skin that
+   * is not picked any more.
+   */
+  function skinRefused(r: Refused) {
+    if (r.id !== skin) return;
+    notice = sayRefused(r);
+    if (r.kept === r.id) return;
+    skin = r.kept;
+    invoke("set_skin", { id: r.kept }).catch(() => {});
+  }
+
   onMount(() => {
     applyTheme("eyewall");
     refreshJobs();
@@ -530,6 +603,10 @@
       const ready = await readyPicture(s);
       // The windows opened wearing it before its sheet was given room: again.
       if (ready.redrawn) await invoke("set_skin", { id: s });
+      // Looked at from here as well (D225). The windows are in Eyewall by now
+      // if they could not wear it, but one that said so before this window was
+      // listening was never heard, and the next launch went the same way.
+      await checkSkin(s).catch((e) => skinRefused({ id: s, reason: reasonOf(e), kept: "eyewall" }));
     });
     // The switches as they were left (#115). Tell the playlist window once
     // they are known, since it may already have asked.
@@ -566,24 +643,36 @@
       }),
       listen("library-changed", () => {
         refreshLibrary();
+        // The drive downloads go to may be what came, went or woke (D218).
+        refreshDownloadDir();
         refreshStorage();
       }),
-      // A check marked something, or cleared it (#164).
+      // A check marked something, or cleared it (#164): the rows wear it.
       listen("integrity:changed", () => {
-        refreshFailures();
         refreshLibrary();
       }),
+      // The marks themselves, on whatever can bring one or take one away
+      // (D211): a check, and the rows changing from any window, which is all
+      // this one hears of a row removed in Main or the video window, and the
+      // only one of the two that follows a download that landed marked.
+      // Listened to by name, since the prep window listens for
+      // `library-changed` too and a listener that names no window takes an
+      // emit aimed at another.
+      ...MARKS_READ_ON.map((event) =>
+        listen(event, () => refreshFailures(), { target: { kind: "WebviewWindow", label: "library" } }),
+      ),
       listen<{ looked: number; failed: number }>("integrity:progress", (e) => {
         notice = `Checking\u2026 ${e.payload.looked} looked at, ${e.payload.failed} failed so far.`;
       }),
-      listen<{ looked: number; passed: number; failed: number; missing: number }>("integrity:done", (e) => {
+      listen<Report>("integrity:done", (e) => {
         checking = false;
-        const r = e.payload;
-        notice =
-          r.failed > 0
-            ? `Checked ${r.looked} files: ${r.failed} failed.`
-            : `Checked ${r.looked} files. Everything is as it was.`;
+        // What an earlier check marked is still listed above this line, and
+        // a pass does not look at those files again.
+        notice = doneLine(e.payload, failures.length);
       }),
+      // The quiet pass after launch speaks through its marks, except for a
+      // file it could not read, which has none (D205).
+      listen<Report>("integrity:quiet", (e) => quietDone(e.payload)),
       // A root's watch saw files leave (#111): counted and offered, the way
       // a click on the root offers it, never dropped.
       listen<{ root_id: number; root: string; missing: number }>("library-watched", (e) => watchedGone(e.payload)),
@@ -615,24 +704,37 @@
         // A file on a drive that is out is not gone, and not a row to offer
         // to remove (D143). The roots are listed again too: the drive went
         // since they were last looked at, or this row would not have played.
-        const drive = await invoke<string | null>("track_drive_out", { id: e.payload.id }).catch(() => null);
+        const id = (missingAsked = e.payload.id);
+        const drive = await invoke<string | null>("track_drive_out", { id }).catch(() => null);
+        // By now another track may have been started, or this one removed.
+        if (missingAsked !== id || !tracks.some((t) => t.id === id)) return;
         missing = { ...e.payload, drive };
         if (drive) refreshLibrary();
+      }),
+      // ...and hands a track that failed to open back here when Play is
+      // pressed on it, on Main, the strip, the tray or the pipe (D209). The
+      // row is opened as it is now, not from the path Main was handed before
+      // the failure: its drive may have come back under another letter since
+      // (D143). `play` takes the verdict above with it, and says so instead
+      // of trying when the drive is still out. It also uses up the pick, as
+      // it must for a track beginning, and this is not one: the pick is put
+      // back as it was. A row that has gone from the library has nothing to
+      // open, so Main is told to let go of the track, as `removeTracks` tells
+      // it. The answer is `handedBack`'s, under test.
+      listen<number>("player:reopen", (e) => {
+        const answer = handedBack(e.payload, queue, tracks, picked);
+        if ("letGo" in answer) {
+          emitTo("main", "player:removed", answer.letGo).catch(() => {});
+          return;
+        }
+        play(answer.open);
+        picked = answer.pick;
       }),
       // A drive came back under another letter, and its root moved with it (D143).
       listen<{ label: string; to: string }[]>("library-moved", (e) => {
         notice = e.payload.map((m) => `${m.label} is at ${m.to} now, where its drive came back.`).join(" ");
       }),
-      // A skin that will not load (#107). The classic windows fall back to
-      // Eyewall so they are never bare; this is the window that can say why,
-      // and the one the skin was chosen from. All three report the same
-      // failure, so the first one to arrive sets the picker straight.
-      listen<{ id: string; reason: string }>("skin:failed", (e) => {
-        if (skin === "eyewall") return;
-        notice = `${e.payload.id} could not be worn, so the windows kept Eyewall: ${e.payload.reason}`;
-        skin = "eyewall";
-        invoke("set_skin", { id: "eyewall" }).catch(() => {});
-      }),
+      listen<Refused>("skin:failed", (e) => skinRefused(e.payload)),
       // The classic playlist window mirrors the list showing here. It asks
       // once on mount, in case the first broadcast went out before it had a
       // listener, and sends its clicks back here so the audio/video branch
@@ -788,9 +890,15 @@
 
   async function queueOne(u: string) {
     try {
-      const id = await invoke<number>("enqueue_url", { url: u, wantVideo });
+      const { id, already } = await invoke<{ id: number; already: boolean }>("enqueue_url", { url: u, wantVideo });
       url = "";
       refreshJobs();
+      // Queued before and not finished (D222): the row that is there is the
+      // one, and nothing was added to warn about.
+      if (already) {
+        notice = "That link is already in Downloads.";
+        return;
+      }
       // Its size is not known until it is probed, so the warning is about
       // where the budget stands now. It is queued either way (#162).
       await refreshStorage();
@@ -823,8 +931,21 @@
     }
   }
 
-  /** Make downloads audio only: the way out a warning offers, or a job's own button. */
-  async function makeAudio(ids: number[]) {
+  // A double-click is one press (D215). An action made with `onPress` is
+  // handed the click that asked for it and is run for the first click of a
+  // multi-click and no later one; and once one has run, this window lets no
+  // later click of that multi-click reach anything, whatever has been drawn
+  // under the pointer by then. One for the window: the buttons are under
+  // "stopping downloads" further down.
+  const onPress = firstPresses(window);
+
+  /**
+   * Make downloads audio only: the way out a warning offers, or a job's own
+   * button. Not run for the second click of a double-click (D215, `onPress`):
+   * on a running row that click found the download the first had just paused,
+   * switched it where it stood, and left the first nothing to resume.
+   */
+  const makeAudio = onPress(async (ids: number[]) => {
     type Switched = { id: number; outcome: string; leftovers: { path: string; bytes: number }[] };
     pendingAudio = null;
     try {
@@ -853,7 +974,7 @@
     } catch (e) {
       error = String(e);
     }
-  }
+  });
 
   function editCeiling() {
     ceilingGb = storage?.ceiling ? Math.round(storage.ceiling / 1024 ** 3) : null;
@@ -1057,6 +1178,17 @@
   // Cancel drops the job. An import of a playlist is many jobs, so it also
   // gets one line that does the same to all of them at once: a Pause button
   // that flickers past while each 40-second job runs is not a way to stop 40.
+  //
+  // A double-click is one press (D215). A stop does not wait for the download
+  // to be ended (D210), so the list is redrawn between the two clicks and the
+  // second lands on what the first one drew: the Resume where Pause was, the
+  // Cancel of the row that moved up, or, when the row that went was the last,
+  // the library that rose into its place. Each action here is made with
+  // `onPress`: it is handed the click that asked for it, is not run for the
+  // second or a later click of a multi-click, and once it has run the window
+  // lets no later click of that multi-click reach anything else either.
+  // Clearing a finished row is not one of them: it loses nothing, and Dismiss
+  // pressed quickly down a list of finished rows is how they are cleared.
   /** Clear finished downloads from the list before their five minutes are up. */
   async function dismissJobs(ids: number[]) {
     try {
@@ -1067,14 +1199,16 @@
     }
   }
 
-  async function jobAction(cmd: "pause_job" | "resume_job" | "cancel_job" | "retry_job", id: number) {
+  const downloadAgain = onPress(redownload);
+
+  const jobAction = onPress(async (cmd: "pause_job" | "resume_job" | "cancel_job" | "retry_job", id: number) => {
     try {
       await invoke(cmd, { id });
     } catch (e) {
       error = String(e);
     }
     refreshJobs();
-  }
+  });
 
   type Import = {
     id: number;
@@ -1102,7 +1236,9 @@
     return [...by.values()].filter((g) => g.left > 0 && g.left + g.done >= 2);
   });
 
-  async function importAction(g: Import, action: "pause" | "resume" | "cancel") {
+  // The rule comes before the question, so a double-click on Cancel the rest
+  // asks once.
+  const importAction = onPress(async (g: Import, action: "pause" | "resume" | "cancel") => {
     if (action === "cancel") {
       const yes = await ask(
         `Cancel the ${g.left} unfinished ${g.left === 1 ? "download" : "downloads"} of "${g.name}"?\n\n` +
@@ -1119,7 +1255,7 @@
       error = String(e);
     }
     refreshJobs();
-  }
+  });
 
   async function newList() {
     const name = prompt("Playlist name")?.trim();
@@ -1231,6 +1367,7 @@
     // audio play that worked.
     error = null;
     missing = null;
+    missingAsked = null;
     // A row greyed because its drive is out does not play (D143). Its button
     // is off too; this is for anything else that asks.
     if (!here(t)) {
@@ -1369,7 +1506,7 @@
   function clearNotice() {
     notice = null;
     error = null;
-    pendingDelete = [];
+    pendingDelete = null;
     pendingPrune = null;
     pendingAudio = null;
     swapOffer = null;
@@ -1380,9 +1517,17 @@
    * where, and offers the separate step. Playlist memberships go with the
    * row in Rust. Every window holding the track lets go of it.
    */
-  async function removeTracks(ids: number[]) {
+  let removing: number[] = [];
+  async function removeTracks(asked: number[]) {
+    // A press on Remove while the drive is still being asked about the last
+    // one: those rows are going already.
+    const ids = asked.filter((id) => !removing.includes(id));
     if (!ids.length) return;
+    removing = [...removing, ...ids];
     clearNotice();
+    // A track Download again… left without a file has none to say the place
+    // of or to delete (D220). Its mark knows, and the mark goes with the row.
+    const fileless = new Set(failures.filter((f) => f.gone).map((f) => f.id));
     try {
       const gone = await invoke<Removed[]>("remove_tracks", { ids });
       for (const id of ids) {
@@ -1392,14 +1537,17 @@
         if (missing?.id === id) missing = null;
       }
       selected = selected.filter((id) => !ids.includes(id));
-      pendingDelete = gone;
-      notice =
-        gone.length === 1
-          ? `Removed “${gone[0].title}” from the library. Its file is still at ${gone[0].path}`
-          : `Removed ${gone.length} tracks from the library. Their files are still on disk.`;
+      const kept = gone.filter((r) => !fileless.has(r.id));
+      notice = removedLine(gone, kept.length);
+      // Made with the line that says the files are still there (D211).
+      pendingDelete = kept.length ? { files: kept, notice } : null;
+      // A mark went with each row that had one.
+      await refreshFailures();
       await refreshLibrary();
     } catch (e) {
       error = String(e);
+    } finally {
+      removing = removing.filter((id) => !ids.includes(id));
     }
   }
 
@@ -1456,18 +1604,18 @@
   /**
    * The one destructive action in the app, and it reads like one: a warning
    * dialog that prints the path, with Keep as the safe answer. Rust refuses
-   * anything outside a library root regardless.
+   * anything outside a library root regardless. It deletes only for an offer
+   * that is on its own line (D211), the one that says these files are still
+   * on disk.
    */
   async function deleteFiles() {
-    const rs = pendingDelete;
+    const offer = pendingDelete;
+    if (!offer || !offerShowing(notice, [offer.notice])) return;
+    const rs = offer.files;
     if (!rs.length) return;
-    // Every path, in the dialog, up to a screenful; past that the count
-    // carries it, and the notice above still lists what was removed.
-    const shown = rs.slice(0, 12).map((r) => r.path);
-    const more = rs.length - shown.length;
-    const list = shown.join("\n") + (more > 0 ? `\n…and ${more} more` : "");
-    const head = rs.length === 1 ? "Delete this file from disk?" : `Delete these ${rs.length} files from disk?`;
-    const yes = await ask(`${head}\n\n${list}\n\nThere is no undo.`, {
+    // Every path, in the dialog, up to a screenful; past that the list under
+    // the notice has them all, and has had since the button was offered.
+    const yes = await ask(deleteAsk(rs.map((r) => r.path)), {
       title: rs.length === 1 ? "Delete the file" : `Delete ${rs.length} files`,
       kind: "warning",
       okLabel: "Delete",
@@ -1482,20 +1630,25 @@
         failed.push(String(e));
       }
     }
-    pendingDelete = [];
+    pendingDelete = null;
     const done = rs.length - failed.length;
     notice = rs.length === 1 && !failed.length ? `Deleted ${rs[0].path}` : `Deleted ${done} of ${rs.length} files.`;
     if (failed.length) error = failed.join("\n");
   }
 
-  /** After a rescan found rows whose files are gone: drop them. */
+  /**
+   * After a rescan found rows whose files are gone: drop them. Only for an
+   * offer that is on its own line (D211), the one that counted them.
+   */
   async function pruneMissing() {
     const p = pendingPrune;
-    if (!p) return;
+    if (!p || !offerShowing(notice, [p.notice])) return;
     try {
       const n = await invoke<number>("prune_root", { rootId: p.rootId });
       pendingPrune = null;
       notice = `Removed ${n} row${n === 1 ? "" : "s"} whose file${n === 1 ? " is" : "s are"} gone. The playlists closed up around ${n === 1 ? "it" : "them"}.`;
+      // A mark went with each row that had one.
+      await refreshFailures();
       await refreshLibrary();
     } catch (e) {
       error = String(e);
@@ -1571,20 +1724,24 @@
     // dropped. Dropping them is the offer beside the notice (#78).
     if (r.missing > 0) {
       notice += ` ${r.missing} row${r.missing === 1 ? "" : "s"} in the library point${r.missing === 1 ? "s" : ""} at a file that is gone.`;
-      pendingPrune = { rootId: r.root_id, count: r.missing };
+      // Made with the whole line, so only once the count is on it (D211).
+      pendingPrune = { rootId: r.root_id, count: r.missing, notice };
     }
   }
 
   /**
    * A root's watch counted rows whose files have gone (#111). The same words
-   * and the same offer a rescan gives. Another offer already up (a file to
-   * delete, a skin to keep) is not pushed aside for it: the rows stay
-   * counted, and a click on the root offers them again.
+   * and the same offer a rescan gives. A file to delete that is offered on
+   * the line now is not pushed aside for it: the rows stay counted, and a
+   * click on the root offers them again. It is asked of what is on screen
+   * (D211): an offer to delete whose line has gone is still held, and while
+   * the question was whether one was held, the watch said nothing until
+   * something cleared it.
    */
   function watchedGone(g: { root_id: number; root: string; missing: number }) {
-    if (pendingDelete.length) return;
+    if (offerShowing(notice, [pendingDelete?.notice])) return;
     notice = `${g.missing} row${g.missing === 1 ? "" : "s"} in ${g.root} point${g.missing === 1 ? "s" : ""} at a file that is gone.`;
-    pendingPrune = { rootId: g.root_id, count: g.missing };
+    pendingPrune = { rootId: g.root_id, count: g.missing, notice };
   }
 
   // Cone (#85, D135): what the radar says, on the line under the paste box.
@@ -1596,8 +1753,15 @@
 
   $effect(() => {
     if (theme !== "cone") return;
-    invoke<RadarStatus>("get_radar").then((s) => (radar = s)).catch(() => {});
-    const sub = listen<RadarStatus>("radar:updated", (e) => (radar = e.payload), {
+    // Each status is read against the clock as it is when it arrives: the
+    // tick below only runs under Cone, so `radarNow` may be hours old here,
+    // and frames newer than it would read as a clock gone wrong (D208).
+    const take = (s: RadarStatus) => {
+      radarNow = Date.now();
+      radar = s;
+    };
+    invoke<RadarStatus>("get_radar").then(take).catch(() => {});
+    const sub = listen<RadarStatus>("radar:updated", (e) => take(e.payload), {
       target: { kind: "WebviewWindow", label: "library" },
     });
     const tick = setInterval(() => (radarNow = Date.now()), 20000);
@@ -1798,25 +1962,38 @@
   {#if notice}
     <p class="notice" class:warn={notice === warnNotice}>
       <span>{notice}</span>
-      {#if swapOffer && swapOffer.notice === notice}
+      <!-- Every offer by the one rule (D211): its button only beside the line
+           it was made with, which `offerShowing` decides. -->
+      {#if swapOffer && offerShowing(notice, [swapOffer.notice])}
         <button class="mini" onclick={() => removeTracks([swapOffer!.mediaId])} title="Takes the video's row out of the library; deleting its file is the step after, and asks first">
           Remove the video…
         </button>
       {/if}
-      {#if pendingAudio && pendingAudio.notice === notice}
-        <button class="mini" onclick={() => makeAudio(pendingAudio!.ids)} title="Switch to audio only, even one already downloading">
+      {#if pendingAudio && offerShowing(notice, [pendingAudio.notice])}
+        <button class="mini" onclick={(e) => makeAudio(e, pendingAudio!.ids)} title="Switch to audio only, even one already downloading">
           {pendingAudio.ids.length === 1 ? "Make it audio only" : "Make them audio only"}
         </button>
       {/if}
-      {#if pendingDelete.length}
-        <button class="mini danger" onclick={deleteFiles} title="Asks first, and shows every path">
-          {pendingDelete.length === 1 ? "Delete the file…" : `Delete the ${pendingDelete.length} files…`}
+      {#if pendingDelete && offerShowing(notice, [pendingDelete.notice])}
+        <button class="mini danger" onclick={deleteFiles} title={deleteTip(pendingDelete.files.length)}>
+          {pendingDelete.files.length === 1 ? "Delete the file…" : `Delete the ${pendingDelete.files.length} files…`}
         </button>
       {/if}
-      {#if pendingPrune}
+      {#if pendingPrune && offerShowing(notice, [pendingPrune.notice])}
         <button class="mini" onclick={pruneMissing}>Remove {pendingPrune.count === 1 ? "it" : `those ${pendingPrune.count}`} from the library</button>
       {/if}
     </p>
+    <!-- More files than the delete's dialog can print, so every path is here,
+         for as long as the button is (D84, D220). -->
+    {#if pendingDelete && listedBelow(pendingDelete.files.length) && offerShowing(notice, [pendingDelete.notice])}
+      <section class="listpick" aria-label="The files on disk">
+        <ul>
+          {#each pendingDelete.files as f (f.id)}
+            <li><span class="at">{f.path}</span></li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
   {/if}
 
   {#if error}<p class="error">{error}</p>{/if}
@@ -1862,12 +2039,12 @@
               .join(" · ")}
           </span>
           {#if g.running || g.queued}
-            <button class="mini" onclick={() => importAction(g, "pause")}>Pause all</button>
+            <button class="mini" onclick={(e) => importAction(e, g, "pause")}>Pause all</button>
           {/if}
           {#if g.paused}
-            <button class="mini" onclick={() => importAction(g, "resume")}>Resume all</button>
+            <button class="mini" onclick={(e) => importAction(e, g, "resume")}>Resume all</button>
           {/if}
-          <button class="mini ghost" onclick={() => importAction(g, "cancel")}>Cancel the rest</button>
+          <button class="mini ghost" onclick={(e) => importAction(e, g, "cancel")}>Cancel the rest</button>
         </div>
       {/each}
       {#each jobs as j (j.id)}
@@ -1884,22 +2061,22 @@
               {/if}
             {/if}
             {#if j.want_video && j.status !== "done"}
-              <button class="mini" onclick={() => makeAudio([j.id])} title="Download it as audio only instead: a fraction of the space">Audio only</button>
+              <button class="mini" onclick={(e) => makeAudio(e, [j.id])} title="Download it as audio only instead: a fraction of the space">Audio only</button>
             {/if}
             {#if j.status === "failed"}
-              <button class="mini" onclick={() => jobAction("retry_job", j.id)}>Retry</button>
-              <button class="mini ghost" onclick={() => jobAction("cancel_job", j.id)} title="Take it off the list">Dismiss</button>
+              <button class="mini" onclick={(e) => jobAction(e, "retry_job", j.id)}>Retry</button>
+              <button class="mini ghost" onclick={(e) => jobAction(e, "cancel_job", j.id)} title="Take it off the list">Dismiss</button>
             {/if}
             {#if j.status === "queued" || j.status === "running"}
-              <button class="mini" onclick={() => jobAction("pause_job", j.id)} title="Stop, and keep what has downloaded">Pause</button>
-              <button class="mini ghost" onclick={() => jobAction("cancel_job", j.id)} title="Stop, and take it off the list">Cancel</button>
+              <button class="mini" onclick={(e) => jobAction(e, "pause_job", j.id)} title="Stop, and keep what has downloaded">Pause</button>
+              <button class="mini ghost" onclick={(e) => jobAction(e, "cancel_job", j.id)} title="Stop, and take it off the list">Cancel</button>
             {/if}
             {#if j.status === "done"}
               <button class="mini ghost" onclick={() => dismissJobs([j.id])} title="Clear it from this list; the track stays in the library">Dismiss</button>
             {/if}
             {#if j.status === "paused"}
-              <button class="mini" onclick={() => jobAction("resume_job", j.id)} title="Carry on from where it stopped">Resume</button>
-              <button class="mini ghost" onclick={() => jobAction("cancel_job", j.id)} title="Take it off the list">Cancel</button>
+              <button class="mini" onclick={(e) => jobAction(e, "resume_job", j.id)} title="Carry on from where it stopped">Resume</button>
+              <button class="mini ghost" onclick={(e) => jobAction(e, "cancel_job", j.id)} title="Take it off the list">Cancel</button>
             {/if}
           </div>
           {#if j.status === "running"}
@@ -2180,11 +2357,23 @@
           <span class="title"
             >{t.title}{#if byline(t)}<span class="by">{byline(t)}</span>{/if}</span
           >
-          {#if t.integrity}
-            <span class="tag bad" title={failureOf(t.id)?.note ?? ""}>{t.integrity}</span>
-            <button class="mini" onclick={() => acceptFile(t.id)} title="Take it as it is now and fingerprint it again">Accept</button>
-            {#if failureOf(t.id)?.url}
-              <button class="mini danger" onclick={() => redownload(failureOf(t.id)!, t.kind)} title="Delete this file and download it again">Download again…</button>
+          {#if t.integrity && onItsWay(jobs, t.id)}
+            <!-- Its old file has gone and the new one is not here yet (D220):
+                 nothing to accept, and asked for already. -->
+            <span class="tag bad" title="Its new file is in Downloads, and lands in this row">downloading again</span>
+          {:else if t.integrity}
+            {@const mark = failureOf(t.id)}
+            <span class="tag bad" title={mark?.note ?? ""}>{t.integrity}</span>
+            {#if !mark?.gone}
+              <button class="mini" onclick={() => acceptFile(t.id)} title="Take it as it is now and fingerprint it again">Accept</button>
+            {/if}
+            {#if mark?.url}
+              <button
+                class="mini"
+                class:danger={!mark.gone}
+                onclick={(e) => downloadAgain(e, mark)}
+                title={mark.gone ? "Its file is not there. Download it again, for this row" : "Delete this file and download it again"}
+              >{mark.gone ? "Download again" : "Download again…"}</button>
             {/if}
           {/if}
           <span class="meta">{duration(t.duration_s)} · {mb(t.filesize)}</span>
@@ -2463,6 +2652,8 @@
   .listpick .tag { flex: 0 0 auto; font-size: 9px; letter-spacing: 0.06em; text-transform: uppercase;
                    color: var(--warn); }
   .listpick .dur { flex: 0 0 auto; font-size: 11px; color: color-mix(in srgb, var(--text) 55%, transparent); }
+  /* A path about to be deleted wraps; cut short, it would not be shown. */
+  .listpick .at { min-width: 0; overflow-wrap: anywhere; }
   /* Search, type and sort above the list (D121). */
   .findbar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
   .findbar .find { flex: 1 1 auto; min-width: 0; font: inherit; font-size: 12px; padding: 4px 8px;

@@ -119,6 +119,15 @@ CREATE TABLE media (
   UNIQUE (root_id, relpath)
 );
 
+-- a track a person removed whose file was kept (D213): where the file is and the size
+-- it had, so the folder watch leaves it out. read only where there is no media row
+CREATE TABLE removed (
+  root_id       INTEGER NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+  relpath       TEXT NOT NULL,
+  filesize      INTEGER NOT NULL,
+  PRIMARY KEY (root_id, relpath)
+);
+
 CREATE TABLE playlists (
   id            INTEGER PRIMARY KEY,
   name          TEXT NOT NULL,
@@ -157,7 +166,7 @@ CREATE TABLE jobs (
                 CHECK (stage IN ('probe','download','extract','verify')),
   title         TEXT,                 -- from the probe, so the row reads before it lands
   video_id      TEXT,                 -- the source's id, the [id] in the file name
-  outtmpl       TEXT,                 -- resolved output path, so --continue finds the .part
+  outtmpl       TEXT,                 -- the file this job's own download wrote, once it is whole (D26, D204)
 
   progress      REAL NOT NULL DEFAULT 0,
   bytes_done    INTEGER NOT NULL DEFAULT 0,
@@ -167,7 +176,8 @@ CREATE TABLE jobs (
   playlist_id   INTEGER REFERENCES playlists(id) ON DELETE SET NULL,  -- auto-add on completion
   profile_id    INTEGER NOT NULL DEFAULT 1,
   created_at    INTEGER NOT NULL,
-  updated_at    INTEGER NOT NULL
+  updated_at    INTEGER NOT NULL,
+  replaces      INTEGER REFERENCES media(id) ON DELETE SET NULL  -- Download again…: the row it lands on (D220)
 );
 
 CREATE TABLE play_history (
@@ -230,7 +240,8 @@ that exist purely to avoid a painful retrofit later — `profile_id` (O9), `libr
 
 There is deployed data now (the v0.4 Releases), so a column added since goes through
 `db::migrate`, which runs on every open and adds what an older database lacks:
-`playlists.position` (D116) is the first.
+`playlists.position` (D116) is the first. A table added since needs no step there: the
+`CREATE TABLE IF NOT EXISTS` batch makes it on the next open (`removed`, D213).
 
 The one data fix since is `db::normalize_roots`, run on every open (D83): a root the
 scanner stored in Windows' verbatim form (`\\?\C:\…`) is folded into the plain-path twin
@@ -242,8 +253,9 @@ then on.
 Three verbs, in `library.rs`, kept apart on purpose (D83, #78):
 
 - **Remove** a row: the row goes, its playlist memberships go (the cascade, then each list
-  closes its gap), the file stays. No undo; adding the folder or the URL again brings it
-  back.
+  closes its gap), the file stays. The removal is remembered while the file stays where
+  it is (`removed`), so the folder watch leaves the file out. No undo; adding the folder
+  or the URL again still brings it back (D213).
 - **Delete the file**: a separate call, made after the row is gone, from the notice that
   has already printed the path, behind a warning dialog. Rust refuses any path outside a
   library root. The only destructive action in the app.
@@ -256,6 +268,11 @@ what it lists and what plays, with one line to show them greyed (D143). The watc
 within seconds when a drive goes or comes back. A root that is there remembers its drive by
 the volume's serial number, so a flash drive back under another letter takes its root with
 it (`drives.rs`).
+
+There is one database connection behind one lock, and the thread that serves the windows
+takes it too. So nothing asks or reads a disk with the lock held: read the paths, let go,
+ask, and take it again to write. Whether a root is there is asked on a thread that may
+wait, and whoever may not wait reads what it last answered (`drives::Presence`, D218).
 
 ### Smart playlists
 
@@ -306,16 +323,20 @@ A `DynamicsCompressorNode` as a limiter is the lazier option and it colors the s
 
 On launch: `UPDATE jobs SET status='queued' WHERE status='running'` — recover anything interrupted.
 
-**That means "re-enter the runner," not "start over" (D26).** The row keeps its `stage`, `outtmpl` and `video_id`, and the runner picks the recovery that matches where it died:
+**That means "re-enter the runner," not "start over" (D26).** Every run begins with the probe, whatever the row's `stage` says, and then goes on from what it finds on disk with the video's `[id]` in its name:
 
-| Died in | Recovery |
+| On disk | Recovery |
 |---|---|
-| `probe` | Re-probe. Cheap, no partial state |
-| `download` | Re-invoke yt-dlp with `--continue` against the preserved `.part` |
-| `extract` | Delete the truncated MP3 and re-run ffmpeg. The source video is intact |
-| `verify` | Re-hash |
+| The finished file: the MP3, or the video for a video download | Nothing to fetch. It is recorded, and fingerprinted, or held to the fingerprint it has already (D142, D228) |
+| The source, whole | No download. ffmpeg runs again from the start; a conversion is written to a `.part.mp3` and takes its name when it is whole, so half an MP3 is never taken for one |
+| A `.part` | yt-dlp with `--continue` carries on from the bytes there |
+| Nothing | Fetch from the start |
+
+**So recovering needs a connection, even when only the conversion is left.** The probe is where the title, the artist and the length come from, and the row does not keep them all. Without one the download waits, as any other does (D141, D222), and a source that is whole stays on disk until it is back.
 
 **Never delete `.part` files on startup.** A 2 GB video interrupted at 90% is the case this whole property exists for, and a well-meaning "clean up temp files on launch" pass silently converts resume into restart.
+
+`stage` only drives what the row shows (`pipeline::import_job`). `outtmpl` is the file a job's own download wrote, written as its transfer ends, when it is the only file carrying the id. It is what lets the run after a kill clear that source and its cover away, and what stops a job from deleting a file it only found (D204).
 
 ---
 
@@ -331,7 +352,7 @@ yt-dlp -J --flat-playlist "<url>"
 
 Returns JSON. For a playlist you get the item list without hitting every video. Parse it, show a checklist with estimated sizes, let her deselect. *This is the difference between a good app and a frustrating one* — a 200-video playlist that starts downloading on paste is hostile.
 
-**Built at v0.5** (#137, D114). `probe_playlist` is that one call — the only one that drops `--no-playlist`, so the list expands there and nowhere else. The picker shows every entry with its duration and marks what the library already has, the kept entries queue as one job each, and the list becomes a playlist they are filed into as they finish (`jobs.playlist_id`). A `RD…` mix is refused: YouTube makes those up per person, so there is nothing to snapshot.
+**Built at v0.5** (#137, D114). `probe_playlist` is that one call — the only one that drops `--no-playlist`, so the list expands there and nowhere else. The picker shows every entry with its duration and marks what the library already has, the kept entries queue as one job each, and the list becomes a playlist they are filed into as they finish (`jobs.playlist_id`). A `RD…` mix is refused: YouTube makes those up per person, so there is nothing to snapshot. A job's own probe asks for two entries at most, and an answer that has them is a list and no job: a channel or an album is refused there, before anything is downloaded (D222).
 
 ### Phase 2 — fetch
 
@@ -345,6 +366,7 @@ yt-dlp \
   --write-thumbnail --convert-thumbnails jpg \
   --no-playlist \
   --continue \
+  --playlist-items 1 \
   --newline \
   --progress-template "download:HPPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.speed)s|%(progress.eta)s|%(progress.status)s" \
   --merge-output-format mp4 \
@@ -352,9 +374,11 @@ yt-dlp \
   -- "<url>"
 ```
 
-The arguments that run are in `src-tauri/src/pipeline.rs`. Two differ from the first draft of this page, both found by running them: **no `--embed-thumbnail`**, which hard-errors on the webm/opus intermediate and fails a job after a good download (the cover is attached at the ffmpeg step instead, where the container is MP3), and a **`HPPROG` marker** at the front of the progress template, so a progress line can never be mistaken for anything else yt-dlp prints. The `cookies` arguments below are prepended to all of it when set.
+The arguments that run are in `src-tauri/src/pipeline.rs`. Two differ from the first draft of this page, both found by running them: **no `--embed-thumbnail`**, which hard-errors on the webm/opus intermediate and fails a job after a good download (the cover is attached at the ffmpeg step instead, where the container is MP3), and a **`HPPROG` marker** at the front of the progress template, so a progress line can never be mistaken for anything else yt-dlp prints. The `cookies` arguments below are prepended to all of it when set. Every call, the probe and the cookie read included, starts with **`--ignore-config`** (D206): yt-dlp otherwise also reads a `yt-dlp.conf` from the folder the app was started in, from beside its own exe and from the person's profile, and what is in one would change these arguments without appearing among them. **`--no-plugin-dirs`** follows it, on every call as well: yt-dlp otherwise imports and runs whatever package sits in a `yt-dlp-plugins` folder beside its exe or in the person's own plugin folder, which `--ignore-config` does not stop.
 
 **On the output template (D49):** the `%(uploader)s` level that used to sit between extractor and title is gone. On YouTube the uploader is the channel, not the artist, so it produced roughly one folder per file. It's still stored on `media.uploader`, and the library browser is a DB query (O6) rather than a directory listing.
+
+For a link to a file on no site yt-dlp knows, or a page with a bare player on it, the app writes an id of its own in place of `%(id)s` (D227).
 
 **The trailing `[%(id)s]` is load-bearing, not decoration.** It's how a resumed job finds the file it was part-way through, without parsing yt-dlp's stdout for the name it chose — which is the same class of mistake as screen-scraping the progress bar.
 
@@ -430,12 +454,12 @@ Ship **your own** default skin — don't bundle third-party Winamp skins, those 
 
 **Integrity check.** Hash on import, verify on launch (throttled, background). Surface a "3 files failed verification" banner. Finding out mid-outage that your download truncated is the exact failure this app exists to prevent.
 
-*As built* (#164, D142): a download is hashed as it lands and checked against the length the site gave. The library is read back quietly twenty seconds after launch, never at it, a quarter second between files, four gigabytes a launch, skipping unplugged drives. A file that changed, went short or stopped opening is marked on its row; the library says how many failed, and each row offers Accept or Download again. **Check files** in the footer reads everything now.
+*As built* (#164, D142): a download is hashed as it lands and checked against the length the site gave. The library is read back quietly twenty seconds after launch, never at it, a quarter second between files, four gigabytes a launch, skipping unplugged drives. A file that changed, went short or stopped opening is marked on its row; the library says how many failed, and each row offers Accept or Download again, which deletes the file and lands the new one on the same row (D220). **Check files** in the footer reads everything now. What the check will not say (D205): a container the tag reader has no reader for (`.mkv`, `.webm`, `.mov`, `.avi`, `.wma`, `.oga`, `.alac`) is fingerprinted and held to its bytes, never called unreadable; bytes that still match their fingerprint pass, so an Accept holds; and a read that failed, a drive pulled part way, marks nothing and is tried again; if the file is still there it is counted on screen, and the first three a pass meets are named with the system's reason.
 
 **Zero-network guarantee.** A tested property, not an aspiration — **D29** pins the mechanism:
 
 - The **webview CSP forbids remote origins outright.** `connect-src`, `img-src`, `font-src`, and `script-src` allow only `self` and Tauri's `asset:` scheme. No CDN font, no remote thumbnail, no analytics can be added later by accident — it fails at load, loudly, in development
-- **All egress lives in Rust**, behind a single allowlisted command for the Cone radar fetch (D19). *As built* (#85, D135), that is `egress::get` in `src-tauri/src/egress.rs`, to `mapservices.weather.noaa.gov` and `api.weather.gov` over https only. There is exactly one function in the codebase that opens a socket to the internet, and it's greppable
+- **All egress lives in Rust**, behind a single allowlisted command for the Cone radar fetch (D19). *As built* (#85, D135), that is `egress::get` in `src-tauri/src/egress.rs`, to `mapservices.weather.noaa.gov` and `api.weather.gov` over https only, every redirect included (D208). There is exactly one function in the codebase that opens a socket to the internet, and it's greppable
 - **A test runs the app with the interface down** and asserts no connection is attempted. *That test is not written yet*; the CSP (`src-tauri/tauri.conf.json`) is what enforces the property today
 
 Anything that needs the network degrades silently, not spins. The CSP is doing the real work here: it turns "we intend not to make requests" into "requests cannot be made," which is the difference between a guarantee and a habit.

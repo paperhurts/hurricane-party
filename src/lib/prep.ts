@@ -231,3 +231,31 @@ export function remaining(text: string, leftOver: number[]): string {
     .filter((_, i) => keep.has(i + 1))
     .join("\n");
 }
+
+/**
+ * The reads to let go of: every one whose link no line holds any more. A
+ * read is kept only while its link is in the box, so one taken out and put
+ * back is read again rather than answered from before, which is how a list
+ * that failed stayed failed, one that was waiting for a connection stopped
+ * being tried, and one that had read kept what the library held back then.
+ * Not one under way: its answer is let go of when it lands.
+ */
+export function unheld(reads: ReadonlyMap<string, ReadState>, lines: readonly Line[]): string[] {
+  const held = new Set(lines.filter((l) => l.kind === "list" && l.url != null).map((l) => l.url!));
+  return [...reads].filter(([url, read]) => read !== "reading" && !held.has(url)).map(([url]) => url);
+}
+
+/**
+ * The reads to ask for again because their link was just pasted again: the
+ * ones that did not read, failed or waiting for a connection. Pasting a link
+ * over itself changes no line, and a line that did not change is not read
+ * again; but the paste is a person asking, after signing in, say. A list
+ * that read is kept, and one under way is under way.
+ */
+export function askAgain(reads: ReadonlyMap<string, ReadState>, pasted: readonly Line[]): string[] {
+  const urls = new Set(pasted.filter((l) => l.kind === "list" && l.url != null).map((l) => l.url!));
+  return [...urls].filter((url) => {
+    const read = reads.get(url);
+    return read != null && read !== "reading" && read.status !== "ok";
+  });
+}

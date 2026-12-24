@@ -419,6 +419,23 @@ fn player_window(pid: u32, (x, y, w, h): (i32, i32, i32, i32)) -> Option<HWND> {
     hunt.best.map(|(_, hwnd)| hwnd)
 }
 
+/// Open one of the player's pipes. Its server may learn who he is and no
+/// more (D217): a pipe's name is whoever's made it first, and left to its
+/// defaults Windows lets a server that is allowed to act as another person act
+/// as whoever connects to it.
+pub fn open_pipe(name: &str, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // `winbase.h`'s, here because the `windows` crate keeps them with the
+    // whole of the file API, which nothing else in him uses.
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .open(name)
+}
+
 /// The player's process id, from its end of the control pipe.
 pub fn pipe_server(pipe: &std::fs::File) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;

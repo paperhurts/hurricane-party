@@ -83,6 +83,13 @@ export class AudioGraph {
       node = next;
     }
     node.connect(this.ctx.destination);
+
+    // Emptied with its track removed, the element drops the `pause` it was
+    // about to send, so Main never hears that it went quiet (#88). One
+    // emptied to take the next track has a source by the time it says so.
+    el.addEventListener("emptied", () => {
+      if (!el.hasAttribute("src")) this.idle();
+    });
   }
 
   /**

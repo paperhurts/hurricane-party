@@ -2,12 +2,13 @@
   import type { Snippet } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { emitTo, listen } from "@tauri-apps/api/event";
-  import { applyTheme, colorsWorn, isWearable, ownsColours, type ThemeName } from "../lib/theme";
+  import { applyTheme, colorsWorn, ownsColours, type ThemeName } from "../lib/theme";
   import { readout, type Readout, type RadarStatus } from "../lib/radar";
   import RadarBackdrop from "./RadarBackdrop.svelte";
   import { elementsOf, TOKENS, type Element, type Skin } from "../lib/skin";
-  import { loadSkin, type LoadedSkin } from "../lib/skinsheet";
-  import { currentSkin, EYEWALL, eyewallFile, windowNameOf } from "../lib/skins";
+  import type { LoadedSkin } from "../lib/skinsheet";
+  import { windowNameOf } from "../lib/skins";
+  import { dresser } from "../lib/wearing";
   import Sprite from "./Sprite.svelte";
 
   // Shared shell for the three classic 275px windows. They differ only in what
@@ -116,44 +117,25 @@
   // The skin (#3, D73). Every window loads it itself, like the theme: three
   // documents, a few small sheets each. Until it arrives the window is its
   // `void` ground and nothing else; a skin that fails validation is refused
-  // whole and logged, never half-drawn (skin-manifest.md).
+  // whole and logged, never half-drawn (skin-manifest.md), and the window
+  // keeps the one it has (D225).
   let skin = $state<LoadedSkin | null>(null);
   let win = $derived(windowNameOf(label));
-  function reloadSkin() {
-    const asked = invoke<string>("get_theme").catch(() => "eyewall");
-    Promise.all([currentSkin(), asked]).then(([w, t]) => {
-      theme = isWearable(t) ? t : "eyewall";
-      if (w.instead) sayItCannotBeWorn(w.instead.id, w.instead.reason);
-      paintFrom(w.skin);
-      onskin?.(w.skin, theme);
-      loadSkin(w.skin, w.resolve, window.devicePixelRatio).then(
-        (s) => (skin = s),
-        (e) => {
-          console.error(e);
-          // A skin that will not load used to fall back to Eyewall in
-          // silence, which looks exactly like nothing happening (#107). Say
-          // so where a person is looking, and wear the one that always works.
-          sayItCannotBeWorn(w.id, e instanceof Error ? e.message : String(e));
-          if (w.id !== "eyewall") {
-            paintFrom(EYEWALL);
-            onskin?.(EYEWALL, theme);
-            loadSkin(EYEWALL, eyewallFile, window.devicePixelRatio).then(
-              (s) => (skin = s),
-              (e2) => console.error(e2),
-            );
-          }
-        },
-      );
-    });
-  }
-
-  /** The library is the window with a line to say it in, and it is the window
-   * the person chose the skin from. Three windows report the same failure;
-   * it shows one notice. */
-  function sayItCannotBeWorn(id: string, reason: string) {
-    if (id === "eyewall") return;
-    emitTo("library", "skin:failed", { id, reason }).catch(() => {});
-  }
+  const reloadSkin = dresser({
+    paint: (s, t) => {
+      theme = t;
+      paintFrom(s);
+      onskin?.(s, t);
+    },
+    wear: (s) => (skin = s),
+    // A skin that will not load used to fall back in silence, which looks
+    // exactly like nothing happening (#107). The library is the window with a
+    // line to say it in. Three windows report the same failure; it shows one
+    // notice.
+    refused: (r) => {
+      if (r.id !== "eyewall") emitTo("library", "skin:failed", r).catch(() => {});
+    },
+  });
   reloadSkin();
   // The sheet is chosen for the screen's pixel ratio, and that changes under
   // the window: the 2x toggle re-zooms the webview (D76) and a drag across a
@@ -263,11 +245,16 @@
   let now = $state(Date.now());
   $effect(() => {
     if (!cone) return;
-    invoke<RadarStatus>("get_radar").then(
-      (s) => (radar = s),
-      () => {},
-    );
-    const sub = listen<RadarStatus>("radar:updated", (e) => (radar = e.payload), {
+    // Each status is read against the clock as it is when it arrives. The
+    // tick below only runs under Cone and stops while the machine sleeps, so
+    // `now` may be hours old here, and frames newer than it would read as a
+    // clock gone wrong (D208).
+    const take = (s: RadarStatus) => {
+      now = Date.now();
+      radar = s;
+    };
+    invoke<RadarStatus>("get_radar").then(take, () => {});
+    const sub = listen<RadarStatus>("radar:updated", (e) => take(e.payload), {
       target: { kind: "WebviewWindow", label },
     });
     // The age in the words moves on its own, fetch or no fetch.
@@ -634,7 +621,7 @@
       {:else if el.type === "slider"}
         <Sprite {...common} onslide={(f) => el.bind && onslide?.(el.bind, f)} />
       {:else}
-        <Sprite {...common} slot={slots[el.name]} />
+        <Sprite {...common} slot={Object.hasOwn(slots, el.name) ? slots[el.name] : undefined} />
       {/if}
     {/each}
   {/if}

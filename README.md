@@ -85,6 +85,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\sheet.ps1 -In frames -
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\chrome-sheet.ps1   # redraw skins/eyewall/*.png from its manifest (docs/skin-manifest.md)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\purricane-sheet.ps1   # redraw skins/purricane/*.png the same way (D132)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-test-wsz.ps1  # a synthetic classic .wsz with every sprite labelled, for testing the importer
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-odd-imports.ps1  # the odd skins and companions an importer must refuse or take, into .sid/, and what each should do (D207)
 pnpm tauri build --no-bundle                                # release binary, no installer
 
 cargo test --manifest-path src-tauri/Cargo.toml --lib               # app tests
@@ -140,7 +141,8 @@ the two remaining Claude Code commands, are in `CLAUDE.md`.
 | `.sid/` | Scratch screenshots, gitignored |
 
 Data lives in `%APPDATA%\dev.paperhurts.hurricane-party\` — `hurricane-party.db`,
-`library/`, `skins/` (every skin imported or made), and `cookies.txt` once you have
+the `.lock` beside it that keeps a second player off it (D217), `library/`,
+`skins/` (every skin imported or made), and `cookies.txt` once you have
 exported one from a browser (D113). Deleting that directory is a clean reset.
 
 ## Where the project is

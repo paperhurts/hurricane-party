@@ -4,9 +4,21 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { applyTheme, isWearable } from "./lib/theme";
-  import { headline, plan, remaining, type Line, type Picks, type Read, type ReadState } from "./lib/prep";
+  import {
+    askAgain,
+    headline,
+    plan,
+    remaining,
+    unheld,
+    type Line,
+    type Picks,
+    type Read,
+    type ReadState,
+  } from "./lib/prep";
   import { pressure, sayPressure, size, used, type StorageStatus } from "./lib/storage";
+  import { firstPresses } from "./lib/press";
   import type { RadarSite, RadarStatus } from "./lib/radar";
+  import { flight, saving, type Pressed } from "./lib/preprun";
   import pockets from "./assets/capybara-seagull-pockets.png";
 
   // Hurricane Party Planning (#163, D140). Not a wizard (O5): paste, look,
@@ -48,14 +60,19 @@
   let hidden = $state<number | null>(null);
   let busy = $state(false);
   let error = $state<string | null>(null);
-  let said = $state<string | null>(null);
+  /** The last press that queued, which the line under the button is said of. */
+  let pressed = $state<Pressed | null>(null);
 
   let p = $derived(plan(lines, reads, picks, wantVideo, storage));
   let chosen = $derived(wantVideo ? p.video : p.audio);
   let press = $derived(storage && chosen.bytes > 0 ? pressure(storage, chosen.bytes) : null);
   let states = $derived([...new Set(sites.map((s) => s.state))].sort());
   let showProgress = $derived(progress != null && progress.id !== hidden);
-  let inFlight = $derived(progress != null && progress.running + progress.queued + progress.offline > 0);
+  let inFlight = $derived(flight(progress) > 0);
+  // The press's answer is shown only while it is true of the run as it is
+  // now (`saving`, D212). It used to be written once and kept for as long as
+  // the window was open, over a run paused whole or cancelled.
+  let said = $derived(saving(pressed, progress, hidden));
 
   // The pasted text is kept as it is typed, and sorted into lines a moment
   // after the typing stops.
@@ -68,6 +85,27 @@
     const now = text;
     invoke("set_prep_draft", { text: now }).catch(() => {});
     lines = await invoke<Line[]>("prep_lines", { text: now });
+    letGo();
+    readWhatIsNew();
+  }
+
+  // A read is kept only while a line holds its link (`unheld`). `reads` used
+  // to keep every answer for as long as the window lived, so a list that
+  // failed stayed "could not be read" however often its link was taken out
+  // and pasted back, until the window was closed and opened again.
+  function letGo() {
+    for (const url of unheld(reads, lines)) reads.delete(url);
+  }
+
+  // A link pasted again is a person asking again, as Settings' steps for
+  // signing in end ("Now paste the song again"). Pasted over itself it
+  // changes no line, so the sort that follows would find nothing new: the
+  // lists in the paste that did not read are let go of here, and read again.
+  async function pasted(e: ClipboardEvent) {
+    const clip = e.clipboardData?.getData("text/plain") ?? "";
+    if (!clip.trim()) return;
+    const again = await invoke<Line[]>("prep_lines", { text: clip }).catch(() => [] as Line[]);
+    for (const url of askAgain(reads, again)) reads.delete(url);
     readWhatIsNew();
   }
 
@@ -91,10 +129,17 @@
     }
     reads.set(url, got);
     readingNow--;
+    // Its line may have left the box while it was being read.
+    letGo();
     if (got.status === "offline") {
       // Held and read again until it goes through (the owner's call on #163).
+      // Only while this answer is still the one on the books: a line taken
+      // out and put back has been read afresh and has a wait of its own, and
+      // one that is out when the wait ends is read when it returns. The wait
+      // used to give up in that case and leave the old answer behind, so the
+      // list said "reading it again in a moment" and never was.
       setTimeout(() => {
-        if (lines.some((l) => l.url === url) && reads.get(url) !== "reading") {
+        if (reads.get(url) === got) {
           reads.delete(url);
           readWhatIsNew();
         }
@@ -119,9 +164,12 @@
     busy = true;
     error = null;
     const left = remaining(text, p.leftOver);
+    // How many this press queues, read with what it sends: a list that
+    // finishes reading during the wait is no part of this run.
+    const count = p.count;
     try {
-      await invoke<number>("prep_go", { run: { ...p.go, remaining: left } });
-      said = `Saving ${p.count}. Closing this window stops nothing: they carry on in the library's Downloads.`;
+      const batch = await invoke<number>("prep_go", { run: { ...p.go, remaining: left } });
+      pressed = { batch, count };
       text = left;
       picks = {};
       hidden = null;
@@ -134,7 +182,17 @@
     }
   }
 
-  async function act(action: "pause" | "resume" | "retry") {
+  // A double-click is one press (D215): an action made with `onPress` is run
+  // for the first click of a multi-click and no later one, and once it has
+  // run this window lets no later click of that multi-click reach anything.
+  const onPress = firstPresses(window);
+
+  /**
+   * Pause, resume or retry the run's downloads. Not run for the second click
+   * of a double-click (D215, `onPress`): the Pause does not wait for the
+   * downloads to be ended (D210), so by then Resume is drawn where Pause was.
+   */
+  const act = onPress(async (action: "pause" | "resume" | "retry") => {
     if (!progress) return;
     try {
       await invoke<number>("prep_act", { batchId: progress.id, action });
@@ -142,7 +200,7 @@
     } catch (e) {
       error = String(e);
     }
-  }
+  });
 
   function hide() {
     if (!progress) return;
@@ -218,6 +276,7 @@
   <textarea
     bind:value={text}
     oninput={edited}
+    onpaste={pasted}
     placeholder="Paste every link you want to keep, one per line: videos and playlists."
     spellcheck="false"
   ></textarea>
@@ -371,17 +430,17 @@
              pushed either way, and the counts say these are two actions
              rather than one toggle (the owner's call, 2026-09-16). -->
         {#if progress.running + progress.queued + progress.offline}
-          <button class="mini" onclick={() => act("pause")} title="Stop these, and keep what has downloaded">
+          <button class="mini" onclick={(e) => act(e, "pause")} title="Stop these, and keep what has downloaded">
             Pause {progress.running + progress.queued + progress.offline}
           </button>
         {/if}
         {#if progress.paused}
-          <button class="mini" onclick={() => act("resume")} title="Carry on from where they stopped">
+          <button class="mini" onclick={(e) => act(e, "resume")} title="Carry on from where they stopped">
             Resume {progress.paused}
           </button>
         {/if}
         {#if progress.failed}
-          <button class="mini" onclick={() => act("retry")} title="Try the ones that failed again">
+          <button class="mini" onclick={(e) => act(e, "retry")} title="Try the ones that failed again">
             Retry {progress.failed} failed
           </button>
         {/if}

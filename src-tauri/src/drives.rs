@@ -18,12 +18,391 @@
 //! The asking is split from the writing so the watcher can ask Windows with
 //! the database lock let go: `known` reads, the platform answers, `mark` and
 //! `follow` write.
+//!
+//! **Asking whether a root is there can take a long time** (D218). A folder
+//! on a server that has gone answers in twenty to forty seconds, every time
+//! it is asked, and a drive asleep in the time it takes to wake. So `here`,
+//! the one place that asks, is called with the database let go and never on
+//! the thread that serves the windows, and what a root last answered is kept
+//! (`Presence`) for whoever cannot wait: the lists the windows draw, the
+//! pipe, and a download looking for a folder to start in.
 
-use crate::db::{self, DbError};
+use crate::db::{self, Db, DbError};
+use crate::localimport;
+use crate::pipeline;
 use crate::platform::Volume;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Row};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// How long a round of asking waits for the roots to answer before it goes
+/// on without the ones that have not: the launch before it shows a window,
+/// and the watcher before it gets on with the roots that did. A drive that
+/// is awake answers in well under a millisecond.
+pub const ANSWER: Duration = Duration::from_secs(1);
+
+/// How long an answer that came after its round had gone on is good for. The
+/// watcher and the queue come round every ten seconds, so the next round
+/// finds it; one that has lain longer, with nothing asked meanwhile, says
+/// nothing about now.
+const LATE: Duration = Duration::from_secs(30);
+
+/// Whether a root is there now, asked of the disk. **It may wait**, for
+/// longer than a person would: never with the database held, and never on the
+/// thread that serves the windows (D218).
+///
+/// The one place that asks, so what counts as there is decided once: its
+/// folder, on the drive it was marked with (`platform::root_here`). Where a
+/// drive letter goes with its drive (Windows) the folder is enough. On Linux
+/// a mount point is a folder that can outlive its drive, empty or as a dead
+/// mount, and #275 found a root held "there" by one: its tracks all missing,
+/// and its drive, mounted again somewhere else, never followed.
+pub fn here(path: &str, volume: Option<&str>) -> bool {
+    #[cfg(test)]
+    if let Some(there) = during::asked(path, volume) {
+        return there;
+    }
+    crate::platform::platform().root_here(Path::new(path), volume)
+}
+
+/// What a test does while a root is being asked about: look whether the
+/// database is free, or change something, as the rest of the app may while a
+/// drive takes its time. For the thread that asks, and gone after.
+#[cfg(test)]
+pub mod during {
+    use std::cell::RefCell;
+
+    type Doing = Box<dyn FnMut(usize)>;
+    thread_local!(static DOING: RefCell<Option<(usize, Doing)>> = const { RefCell::new(None) });
+
+    /// Run `work`, with `doing` called at each asking in it, by its number
+    /// from 1. Returns what `work` did and how often a root was asked.
+    pub fn asks<T>(doing: impl FnMut(usize) + 'static, work: impl FnOnce() -> T) -> (T, usize) {
+        DOING.with(|d| *d.borrow_mut() = Some((0, Box::new(doing))));
+        let out = work();
+        let asked = DOING.with(|d| d.borrow_mut().take()).map_or(0, |d| d.0);
+        (out, asked)
+    }
+
+    type Judge = Box<dyn Fn(&str, Option<&str>) -> bool>;
+    thread_local!(static JUDGE: RefCell<Option<Judge>> = const { RefCell::new(None) });
+
+    /// Run `work` with every root on the drive `id`, wherever its folder is:
+    /// what a system that can tell the two apart says of a mount point (#275).
+    pub fn on_drive<T>(id: &'static str, work: impl FnOnce() -> T) -> T {
+        let judge = move |_: &str, volume: Option<&str>| volume.is_none_or(|v| v == id);
+        JUDGE.with(|j| *j.borrow_mut() = Some(Box::new(judge)));
+        let out = work();
+        JUDGE.with(|j| j.borrow_mut().take());
+        out
+    }
+
+    pub(super) fn asked(path: &str, volume: Option<&str>) -> Option<bool> {
+        DOING.with(|d| {
+            if let Some((n, doing)) = d.borrow_mut().as_mut() {
+                *n += 1;
+                doing(*n);
+            }
+        });
+        JUDGE.with(|j| j.borrow().as_ref().map(|judge| judge(path, volume)))
+    }
+}
+
+/// What each root last answered, by its path. The watcher asks every ten
+/// seconds, so an answer is about that old at most, and older only while a
+/// root takes long to answer or a look keeps the watcher (`watch::run`).
+#[derive(Default)]
+pub struct Presence {
+    last: Mutex<HashMap<String, Answer>>,
+    /// How many questions have been put, whoever put them.
+    questions: AtomicU64,
+}
+
+struct Answer {
+    /// `None` for a root that is still to answer for the first time.
+    there: Option<bool>,
+    /// The number of the question, in the order they were put.
+    question: u64,
+}
+
+impl Presence {
+    /// Whether what is on the root at `path` can be offered: it was there
+    /// when it was last asked. One that has never been asked counts as there,
+    /// as it does in the library window (`src/lib/drives.ts`): it was only
+    /// just made, or its folder just picked.
+    pub fn there(&self, path: &str) -> bool {
+        let last = self.last.lock().unwrap();
+        last.get(path).is_none_or(|a| a.there == Some(true))
+    }
+
+    /// Whether the root at `path` has said that it is not there, for whoever
+    /// is about to tell a person so. A drive still waking after the launch is
+    /// not offered from, and it is not missing either.
+    pub fn out(&self, path: &str) -> bool {
+        let last = self.last.lock().unwrap();
+        last.get(path).is_some_and(|a| a.there == Some(false))
+    }
+
+    /// The root at `path` is about to be asked for the first time, and
+    /// nothing on it is offered before it has answered.
+    pub fn expect(&self, path: &str) {
+        let (there, question) = (None, self.question());
+        let mut last = self.last.lock().unwrap();
+        last.insert(path.to_string(), Answer { there, question });
+    }
+
+    /// The number of a question that is being put now.
+    fn question(&self) -> u64 {
+        self.questions.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Keep the answer to a question. What the root says now, and whether
+    /// that is news.
+    ///
+    /// Several ask, each for itself, and the answers do not come in the order
+    /// of the questions: one put while a server was gone is answered half a
+    /// minute later, after one put since the server came back. The answer to
+    /// the later question stands.
+    fn answer(&self, path: &str, question: u64, there: bool) -> (bool, bool) {
+        let mut last = self.last.lock().unwrap();
+        // One never asked counted as there.
+        let mut said = Some(true);
+        if let Some(a) = last.get(path) {
+            said = a.there;
+            if let (Some(now), true) = (said, a.question > question) {
+                return (now, false);
+            }
+        }
+        let answer = Answer {
+            there: Some(there),
+            question,
+        };
+        last.insert(path.to_string(), answer);
+        (there, said != Some(there))
+    }
+
+    /// An answer to a question put just now, for a test to have one.
+    #[cfg(test)]
+    pub fn note(&self, path: &str, there: bool) -> bool {
+        self.answer(path, self.question(), there).1
+    }
+}
+
+/// The questions whoever holds this has put, and what has been answered. A
+/// root that has not answered is still being asked, so a server that has gone
+/// is asked by one thread, and not by one more every time round.
+pub struct Asking<T>(Mutex<Questions<T>>);
+
+struct Questions<T> {
+    /// Who is waiting to hear from which root, by its path.
+    waiting: HashMap<String, JoinHandle<()>>,
+    said: Sender<Said<T>>,
+    heard: Receiver<Said<T>>,
+}
+
+/// What asking the root at `path` gave, and when.
+struct Said<T> {
+    path: String,
+    answer: T,
+    at: Instant,
+}
+
+impl<T> Default for Asking<T> {
+    fn default() -> Self {
+        let (said, heard) = channel();
+        Asking(Mutex::new(Questions {
+            waiting: HashMap::new(),
+            said,
+            heard,
+        }))
+    }
+}
+
+impl<T: Send + 'static> Asking<T> {
+    /// Ask every root at once, each on a thread of its own, and return what
+    /// was answered within `wait`. One root that does not answer costs the
+    /// others nothing, and its own thread goes on waiting: whatever `ask`
+    /// does with the answer is done when it comes. A root still being asked
+    /// from an earlier round is not asked again.
+    ///
+    /// An answer that comes after its round has gone on is the next round's,
+    /// unless the root has a newer one by then. Without that, a folder that
+    /// always takes longer than `wait` has always been asked and never heard.
+    fn all(
+        &self,
+        roots: Vec<Known>,
+        wait: Duration,
+        ask: impl Fn(&Known) -> T + Send + Sync + 'static,
+    ) -> Vec<(Known, T)> {
+        let ask = Arc::new(ask);
+        let mut asking = self.0.lock().unwrap();
+        let Questions {
+            waiting,
+            said,
+            heard,
+        } = &mut *asking;
+
+        let mut answers = HashMap::new();
+        for late in heard.try_iter() {
+            waiting.remove(&late.path);
+            if late.at.elapsed() < LATE {
+                answers.insert(late.path, late.answer);
+            }
+        }
+        // One that ended without an answer is no longer asking.
+        waiting.retain(|_, thread| !thread.is_finished());
+
+        let mut put = HashSet::new();
+        for k in &roots {
+            if waiting.contains_key(&k.path) {
+                continue;
+            }
+            let (k, ask, said) = (k.clone(), ask.clone(), said.clone());
+            let path = k.path.clone();
+            let spawned = std::thread::Builder::new()
+                .name("hp-ask-root".into())
+                .spawn(move || {
+                    let answer = ask(&k);
+                    // Whoever asked may have gone, and that is fine.
+                    let _ = said.send(Said {
+                        path: k.path,
+                        answer,
+                        at: Instant::now(),
+                    });
+                });
+            match spawned {
+                Ok(thread) => {
+                    put.insert(path.clone());
+                    waiting.insert(path, thread);
+                }
+                Err(e) => eprintln!("couldn't ask whether {path} is there: {e}"),
+            }
+        }
+
+        let until = Instant::now() + wait;
+        while !put.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            let Ok(a) = heard.recv_timeout(left) else {
+                break;
+            };
+            put.remove(&a.path);
+            waiting.remove(&a.path);
+            answers.insert(a.path, a.answer);
+        }
+        roots
+            .into_iter()
+            .filter_map(|k| answers.remove(&k.path).map(|a| (k, a)))
+            .collect()
+    }
+}
+
+/// Ask whether a root is there, and act on the answer: let its files play,
+/// keep the answer, and have the library drawn again when it is news. Whether
+/// it is there, by the latest anybody has heard. It may wait, as `here` may.
+pub fn check(app: &AppHandle, path: &str, volume: Option<&str>) -> bool {
+    let (there, news) = settle(
+        &app.state::<Presence>(),
+        path,
+        || here(path, volume),
+        || localimport::allow_root(app, Path::new(path)),
+    );
+    if news {
+        let _ = app.emit("library-changed", ());
+    }
+    there
+}
+
+/// The order `check` works in. A root is let into the asset scope before
+/// anybody is told that it is there, so a track the library offers is one
+/// that will open (D218). One that is not there is not let in: the scope
+/// resolves a path as it is granted, and holds up every file that is playing
+/// while it does, and on Windows a path granted while it cannot be resolved
+/// does not match the files that turn up under it later.
+fn settle(
+    memory: &Presence,
+    path: &str,
+    ask: impl FnOnce() -> bool,
+    grant: impl FnOnce(),
+) -> (bool, bool) {
+    let question = memory.question();
+    let there = ask();
+    if there {
+        grant();
+    }
+    memory.answer(path, question, there)
+}
+
+/// Ask all of these at once, waiting at most `ANSWER`: the ones that
+/// answered, whether they are there, and what `also` made of each. `also`
+/// runs on the root's own thread, for the rest of what its disk has to say.
+pub fn check_all<T: Send + 'static>(
+    app: &AppHandle,
+    asking: &Asking<T>,
+    roots: Vec<Known>,
+    also: impl Fn(&Known, bool) -> T + Send + Sync + 'static,
+) -> Vec<(Known, bool, T)> {
+    let asker = app.clone();
+    let answered = asking.all(roots, ANSWER, move |k| {
+        let there = check(&asker, &k.path, k.volume.as_deref());
+        also(k, there)
+    });
+    // What each says now, not what it said then: an answer can be the last
+    // round's, and somebody else may have heard from the root since.
+    let presence = app.state::<Presence>();
+    answered
+        .into_iter()
+        .map(|(k, more)| {
+            let there = presence.there(&k.path);
+            (k, there, more)
+        })
+        .collect()
+}
+
+/// Every folder the app plays from or writes to: the library roots, and the
+/// folder downloads go to, which is no root until the first one lands in it
+/// (D136) and has to be let in before that.
+pub fn places(app: &AppHandle) -> Vec<Known> {
+    let chosen = pipeline::chosen_root(app);
+    let db = app.state::<Db>();
+    let conn = db.0.lock().unwrap();
+    let roots = known(&conn).unwrap_or_else(|e| {
+        eprintln!("couldn't list the library roots: {e}");
+        Vec::new()
+    });
+    with_downloads(roots, chosen.map(|d| d.to_string_lossy().to_string()))
+}
+
+fn with_downloads(mut roots: Vec<Known>, chosen: Option<String>) -> Vec<Known> {
+    if let Some(dir) = chosen {
+        if !roots.iter().any(|k| k.path == dir) {
+            roots.push(Known::folder(&dir));
+        }
+    }
+    roots
+}
+
+/// At launch, before a window is up: let every root that is there play. What
+/// the asset scope allows is the run's own and does not survive a restart, as
+/// the `library_roots` rows do.
+///
+/// Nothing is offered from a root until it has answered, which is when its
+/// files can be opened. One that is slow, a drive asleep or a server that has
+/// gone, holds up the windows for `ANSWER` and no longer: it goes on being
+/// asked, and the library is drawn again when it answers.
+pub fn at_launch(app: &AppHandle) {
+    let places = places(app);
+    for k in &places {
+        app.state::<Presence>().expect(&k.path);
+    }
+    check_all(app, &Asking::default(), places, |_, _| ());
+}
 
 /// A root as this module needs it.
 #[derive(Debug, Clone)]
@@ -33,24 +412,41 @@ pub struct Known {
     pub path: String,
     pub volume: Option<String>,
     pub volume_rel: Option<String>,
-    pub present: bool,
 }
 
-/// Every root, whether it is there, and what it remembers of its drive.
+impl Known {
+    /// A folder that is no root of the library, by the id no row has.
+    fn folder(path: &str) -> Known {
+        Known {
+            id: 0,
+            label: String::new(),
+            path: path.to_string(),
+            volume: None,
+            volume_rel: None,
+        }
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.id != 0
+    }
+}
+
+fn row(r: &Row) -> rusqlite::Result<Known> {
+    Ok(Known {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        path: r.get(2)?,
+        volume: r.get(3)?,
+        volume_rel: r.get(4)?,
+    })
+}
+
+/// Every root, and what it remembers of its drive. Whether it is there is
+/// asked afterwards, with the database let go (`here`).
 pub fn known(conn: &Connection) -> Result<Vec<Known>, DbError> {
     let mut st =
         conn.prepare("SELECT id, label, path, volume, volume_rel FROM library_roots ORDER BY id")?;
-    let rows = st.query_map([], |r| {
-        let path: String = r.get(2)?;
-        Ok(Known {
-            id: r.get(0)?,
-            label: r.get(1)?,
-            present: Path::new(&path).is_dir(),
-            path,
-            volume: r.get(3)?,
-            volume_rel: r.get(4)?,
-        })
-    })?;
+    let rows = st.query_map([], row)?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
@@ -77,21 +473,41 @@ pub fn mark(conn: &Connection, root: &Known, volume: &Volume) -> Result<bool, Db
     Ok(true)
 }
 
-/// The name of the root a track is under, when that root is not there: a
-/// track that will not open because its drive is out, which is not a track to
-/// offer to remove. `None` for a track whose root is there, or no such track.
-pub fn out_for(conn: &Connection, media_id: i64) -> Result<Option<String>, DbError> {
-    let root: Option<(String, String)> = conn
+/// The folder at `path`, as the root it is when it is one.
+pub fn at(conn: &Connection, path: &str) -> Result<Known, DbError> {
+    let root = conn
         .query_row(
-            "SELECT r.label, r.path FROM media m JOIN library_roots r ON r.id = m.root_id
-             WHERE m.id = ?1",
-            [media_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT id, label, path, volume, volume_rel FROM library_roots WHERE path = ?1",
+            [path],
+            row,
         )
         .optional()?;
-    Ok(root
-        .filter(|(_, path)| !Path::new(path).is_dir())
-        .map(|(label, _)| label))
+    Ok(root.unwrap_or_else(|| Known::folder(path)))
+}
+
+/// The root a track is under.
+pub fn root_of(conn: &Connection, media_id: i64) -> Result<Option<Known>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT r.id, r.label, r.path, r.volume, r.volume_rel
+             FROM media m JOIN library_roots r ON r.id = m.root_id WHERE m.id = ?1",
+            [media_id],
+            row,
+        )
+        .optional()?)
+}
+
+/// The name of the root a track is under, when that root was not there the
+/// last time it was asked: a track that will not play because its drive is
+/// out. `None` for a track whose root is there, or no such track.
+pub fn out_for(
+    conn: &Connection,
+    presence: &Presence,
+    media_id: i64,
+) -> Result<Option<String>, DbError> {
+    Ok(root_of(conn, media_id)?
+        .filter(|r| !presence.there(&r.path))
+        .map(|r| r.label))
 }
 
 /// A root that moved to where its drive is now.
@@ -104,13 +520,10 @@ pub struct Moved {
 }
 
 /// Where a root that is not there has gone, given the mounts its drive is at
-/// now (`platform::mounts_of`). `None` when it is nowhere, or when two drives
-/// carry its serial with the folder on both, which is a cloned stick and not
-/// a guess worth making.
+/// now (`platform::mounts_of`). `None` when it is nowhere, when it is where
+/// it always was, or when two drives carry its serial with the folder on
+/// both, which is a cloned stick and not a guess worth making.
 pub fn whereabouts(root: &Known, mounts: &[PathBuf]) -> Option<String> {
-    if root.present {
-        return None;
-    }
     let rel = root.volume_rel.as_deref()?;
     // A root at the top of its drive has an empty `rel`, and joining "" adds
     // a separator: `/mnt/stick/` on Linux, which is not the `/mnt/stick` a
@@ -160,9 +573,112 @@ pub fn follow(conn: &mut Connection, root: &Known, to: &str) -> Result<Moved, Db
     })
 }
 
+/// A root met again is a folder being scanned or downloaded into, so it is
+/// there. If the drive it was marked with says it is not, the mark is wrong:
+/// it is forgotten, and the watcher marks the drive it is on now (#275).
+/// Otherwise a stick formatted afresh, a new id at the old mount point, would
+/// be judged not there for good. A mark that still fits is kept: a stick
+/// pulled out before the watcher came round again would have none to be found
+/// by at its next letter (D143).
+///
+/// The disk is asked with the database let go (D218), and only the mark it
+/// was asked about is forgotten, not one the watcher wrote meanwhile.
+pub fn drop_wrong_mark(db: &Db, path: &str) -> Result<(), DbError> {
+    let mark: Option<String> = {
+        let conn = db.0.lock().unwrap();
+        conn.query_row(
+            "SELECT volume FROM library_roots WHERE path = ?1",
+            [path],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten()
+    };
+    let Some(mark) = mark.filter(|m| !here(path, Some(m))) else {
+        return Ok(());
+    };
+    db.0.lock().unwrap().execute(
+        "UPDATE library_roots SET volume = NULL, volume_rel = NULL
+         WHERE path = ?1 AND volume = ?2",
+        [path, &mark],
+    )?;
+    Ok(())
+}
+
+/// What every root in a test's library answers now, as a round of the
+/// watcher's leaves it.
+#[cfg(test)]
+pub fn asked(conn: &Connection) -> Presence {
+    let presence = Presence::default();
+    for k in known(conn).unwrap() {
+        presence.note(&k.path, here(&k.path, k.volume.as_deref()));
+    }
+    presence
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #275: a folder its drive has left is there and the drive is not, so
+    /// the track is away and not gone (D143), as the library's own list of
+    /// roots has it.
+    #[test]
+    fn a_track_whose_drive_left_its_folder_behind_is_away() {
+        let dir = scratch("left-behind");
+        let conn = library();
+        root(&conn, 1, &dir.to_string_lossy());
+        conn.execute("UPDATE library_roots SET volume = 'USB-1'", [])
+            .unwrap();
+        let id = track(&conn, 1, "a.mp3");
+        let away = |drive| {
+            let presence = during::on_drive(drive, || asked(&conn));
+            out_for(&conn, &presence, id).unwrap()
+        };
+        assert_eq!(away("USB-2").as_deref(), Some("hp"));
+        assert_eq!(away("USB-1"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #275, D143: a root scanned or downloaded into while it is on the drive
+    /// it was marked with keeps the mark, so a stick pulled out in the middle
+    /// of a rescan is still found at its next letter. On another drive the
+    /// mark goes, and it is asked with the database free (D218), so a mark
+    /// the watcher writes meanwhile stays.
+    #[test]
+    fn a_root_met_again_keeps_only_a_mark_that_fits() {
+        let conn = library();
+        root(&conn, 1, "/mnt/stick");
+        let db = Arc::new(Db(Mutex::new(conn)));
+        let mark = |to: &str| {
+            let set = "UPDATE library_roots SET volume = ?1, volume_rel = 'hp'";
+            db.0.lock().unwrap().execute(set, [to]).unwrap();
+        };
+        let marks = || -> (Option<String>, Option<String>) {
+            let get = "SELECT volume, volume_rel FROM library_roots";
+            let conn = db.0.lock().unwrap();
+            conn.query_row(get, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let met = || during::on_drive("USB-1", || drop_wrong_mark(&db, "/mnt/stick").unwrap());
+
+        mark("USB-1");
+        met();
+        assert_eq!(marks(), (Some("USB-1".into()), Some("hp".into())));
+        mark("OLD-0001");
+        met();
+        assert_eq!(marks(), (None, None));
+
+        mark("OLD-0001");
+        let watcher = db.clone();
+        let meanwhile = move |_| {
+            let conn = watcher.0.try_lock().expect("asked with the database held");
+            conn.execute("UPDATE library_roots SET volume = 'USB-1'", [])
+                .unwrap();
+        };
+        during::asks(meanwhile, met);
+        assert_eq!(marks(), (Some("USB-1".into()), Some("hp".into())));
+    }
 
     fn library() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -229,7 +745,7 @@ mod tests {
         // Unplugged: E is gone, and the stick is nowhere.
         std::fs::remove_dir_all(&e).unwrap();
         let lost = one(&conn, 1);
-        assert!(!lost.present);
+        assert!(!here(&lost.path, None));
         assert_eq!(whereabouts(&lost, &[]), None);
 
         // Back as F.
@@ -240,7 +756,7 @@ mod tests {
         assert!(moved.to.ends_with("hp"), "{}", moved.to);
 
         let now = one(&conn, 1);
-        assert!(now.present);
+        assert!(here(&now.path, None));
         let rows = crate::playlist::items(&conn, pid).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -262,8 +778,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let here = one(&conn, 1);
-        assert_eq!(whereabouts(&here, &[base.join("E")]), None);
+        assert_eq!(whereabouts(&one(&conn, 1), &[base.join("E")]), None);
 
         // Lost, and the drive with its serial has no `hp` on it.
         conn.execute(
@@ -363,5 +878,201 @@ mod tests {
         let to = whereabouts(&one(&conn, 1), &[base.join("F")]).unwrap();
         assert_eq!(to, db::plain_path(&base.join("F").to_string_lossy()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// D218: a server that has gone takes half a minute to say so. The roots
+    /// that are there are heard from meanwhile, the round goes on without the
+    /// one that is not, it is not asked a second time while the first is
+    /// still waiting, and its answer counts whenever it comes. The slow root
+    /// here is held until the test lets it go.
+    #[test]
+    fn a_root_that_does_not_answer_holds_up_no_other() {
+        let presence = Arc::new(Presence::default());
+        let asking = Asking::default();
+        let (release, held) = channel::<()>();
+        let held = Mutex::new(held);
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let ask = {
+            let (presence, asked) = (presence.clone(), asked.clone());
+            Arc::new(move |k: &Known| {
+                asked.lock().unwrap().push(k.path.clone());
+                if k.path == "server" {
+                    let _ = held.lock().unwrap().recv();
+                }
+                presence.note(&k.path, true)
+            })
+        };
+        let round = |who: &[&str], wait: Duration| -> Vec<String> {
+            let ask = ask.clone();
+            let roots = who.iter().map(|p| Known::folder(p)).collect();
+            let answered = asking.all(roots, wait, move |k| ask(k));
+            answered.into_iter().map(|(k, _)| k.path).collect()
+        };
+        let times = |p: &str| asked.lock().unwrap().iter().filter(|a| *a == p).count();
+        for p in ["server", "disk"] {
+            presence.note(p, false);
+        }
+
+        // Long enough that a busy machine still hears the one that answers.
+        let answered = round(&["server", "disk"], Duration::from_secs(2));
+        assert_eq!(answered, ["disk"]);
+        assert!(presence.there("disk") && !presence.there("server"));
+
+        // The next round, with the first question still out: it is waited on
+        // by the thread it was, and by no other.
+        let waits = || asking.0.lock().unwrap().waiting["server"].thread().id();
+        let first = waits();
+        assert!(round(&["server"], Duration::ZERO).is_empty());
+        assert_eq!(waits(), first);
+        assert_eq!(times("server"), 1);
+
+        // It answers after all, with nobody waiting.
+        release.send(()).unwrap();
+        let waiting = asking.0.lock().unwrap().waiting.remove("server");
+        waiting.unwrap().join().unwrap();
+        assert!(presence.there("server"));
+
+        // And is asked again from then on.
+        drop(release);
+        assert_eq!(round(&["server"], Duration::from_secs(5)), ["server"]);
+        assert_eq!(times("server"), 2);
+    }
+
+    /// D218: a folder that takes longer to answer than a round waits, every
+    /// time, has answered. Asked anew each round and heard in none, it never
+    /// got its downloads and was never watched, and nothing said why. Its
+    /// answer is the next round's, once, and not when it has lain about.
+    #[test]
+    fn an_answer_that_came_late_is_the_next_rounds() {
+        let asking = Asking::default();
+        let (release, held) = channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let round = || {
+            let held = held.clone();
+            let slow = move |_: &Known| {
+                let _ = held.lock().unwrap().recv();
+            };
+            asking
+                .all(vec![Known::folder("slow")], Duration::ZERO, slow)
+                .len()
+        };
+        assert_eq!(round(), 0);
+        release.send(()).unwrap();
+        let waiting = asking.0.lock().unwrap().waiting.remove("slow");
+        waiting.unwrap().join().unwrap();
+
+        assert_eq!(round(), 1);
+        assert_eq!(round(), 0);
+        let lain = Said {
+            path: "slow".to_string(),
+            answer: (),
+            at: Instant::now() - LATE,
+        };
+        asking.0.lock().unwrap().said.send(lain).unwrap();
+        assert_eq!(round(), 0);
+    }
+
+    /// D218: a server came back, and a question put since says so. The one
+    /// put while it was gone is answered after that, and is out of date: it
+    /// hid the root again until the next round. Whoever put it is told what
+    /// the root says now.
+    #[test]
+    fn a_late_answer_does_not_take_back_a_newer_one() {
+        let presence = Presence::default();
+        presence.note("server", false);
+        let put_while_gone = || {
+            let since = settle(&presence, "server", || true, || {});
+            assert_eq!(since, (true, true));
+            false
+        };
+        let late = settle(&presence, "server", put_while_gone, || {});
+        assert_eq!(late, (true, false));
+        assert!(presence.there("server") && !presence.out("server"));
+        // And the next question is answered as any is.
+        assert_eq!(settle(&presence, "server", || false, || {}), (false, true));
+    }
+
+    /// D218: a drive that is only waking at launch is not offered from, and
+    /// is not called missing, which is what the library's footer and a queued
+    /// download would have said of it. Whichever it turns out to be, the
+    /// windows are told, since each of the two said something else until then.
+    #[test]
+    fn a_root_that_has_not_answered_is_neither_there_nor_out() {
+        let presence = Presence::default();
+        for there in [true, false] {
+            presence.expect("E:/hp");
+            assert!(!presence.there("E:/hp") && !presence.out("E:/hp"));
+            assert!(presence.note("E:/hp", there));
+            assert_eq!(presence.there("E:/hp"), there);
+            assert_eq!(presence.out("E:/hp"), !there);
+        }
+        // One nobody has asked about was only just made or picked.
+        assert!(presence.there("F:/new") && !presence.out("F:/new"));
+    }
+
+    /// D218: a track is offered only once it will open, so a root is let in
+    /// before it is written down as there, a root that is not there is not
+    /// let in at all, and one that comes back is let in then. That last is
+    /// the drive that was out at launch: it was granted once, unresolved, and
+    /// its tracks did not play until the app was started again.
+    #[test]
+    fn a_root_is_let_in_before_it_counts_as_there_and_when_it_comes_back() {
+        let presence = Presence::default();
+        presence.note("E:/hp", false);
+
+        let grants = std::cell::Cell::new(0);
+        let grant = || {
+            assert!(!presence.there("E:/hp"), "told before it could play");
+            grants.set(grants.get() + 1);
+        };
+        assert_eq!(settle(&presence, "E:/hp", || false, grant), (false, false));
+        assert_eq!(grants.get(), 0);
+        assert!(!presence.there("E:/hp"));
+
+        // The drive is back: let in, and the library has something to draw.
+        assert_eq!(settle(&presence, "E:/hp", || true, grant), (true, true));
+        assert_eq!(grants.get(), 1);
+        assert!(presence.there("E:/hp"));
+        // Asked again with nothing changed, nobody is told.
+        let (there, news) = settle(&presence, "E:/hp", || true, || {});
+        assert!(there && !news);
+        assert_eq!(settle(&presence, "E:/hp", || false, || {}), (false, true));
+    }
+
+    /// A folder just made a root has not been asked yet, and it is not out.
+    #[test]
+    fn a_track_is_out_only_on_what_its_root_last_said() {
+        let conn = library();
+        root(&conn, 1, "E:/hp");
+        let song = track(&conn, 1, "At Port.mp3");
+        let presence = Presence::default();
+        assert_eq!(out_for(&conn, &presence, song).unwrap(), None);
+        presence.note("E:/hp", false);
+        assert_eq!(
+            out_for(&conn, &presence, song).unwrap().as_deref(),
+            Some("hp")
+        );
+        assert_eq!(out_for(&conn, &presence, 99).unwrap(), None);
+    }
+
+    /// D218, D136: the folder downloads go to is let in with the roots, before
+    /// a download has made it one. It was let in when it was picked and not
+    /// again, so after a restart what landed in it did not play until the
+    /// next. One that is a root already is asked once, as the root it is.
+    #[test]
+    fn the_folder_downloads_go_to_is_asked_with_the_roots() {
+        let conn = library();
+        root(&conn, 1, "E:/hp");
+        let asked = |chosen: Option<&str>| -> Vec<(String, bool)> {
+            with_downloads(known(&conn).unwrap(), chosen.map(str::to_string))
+                .into_iter()
+                .map(|k| (k.path.clone(), k.is_root()))
+                .collect()
+        };
+        let hp = || ("E:/hp".to_string(), true);
+        assert_eq!(asked(None), [hp()]);
+        assert_eq!(asked(Some("E:/hp")), [hp()]);
+        let new = ("F:/new".to_string(), false);
+        assert_eq!(asked(Some("F:/new")), [hp(), new]);
     }
 }

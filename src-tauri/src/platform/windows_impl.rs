@@ -1,9 +1,10 @@
 //! The Windows implementation of [`WindowPlatform`]. Six calls, D44 + D57.
 //!
 //! Every `unsafe` block in the window engine is in this file. The folder
-//! watch (#111) is in `tree`, beside it.
+//! watch (#111) is in `tree`, beside it, and what ends a download (D221) is
+//! in `job`.
 
-use super::{DiskSpace, NativeWindow, TreeEvent, TreeWatch, Volume, WindowPlatform};
+use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::HiDpi::{
@@ -12,12 +13,14 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsIconic, PeekMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
-    PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DPICHANGED,
+    DispatchMessageW, FlashWindowEx, GetCursorPos, GetWindowLongPtrW, IsIconic, PeekMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, FLASHWINFO, FLASHW_TRAY,
+    GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, WM_DPICHANGED,
 };
 
+mod job;
 mod tree;
 
 pub struct Win32Platform;
@@ -214,23 +217,17 @@ impl WindowPlatform for Win32Platform {
         }
     }
 
+    fn own_pages(&self) -> &'static str {
+        "http://tauri.localhost"
+    }
+
     fn is_minimized(&self, w: NativeWindow) -> bool {
         // SAFETY: a state query on a window handle; no message is sent.
         unsafe { IsIconic(hwnd(w)) }.as_bool()
     }
 
-    fn kill_tree(&self, pid: u32) {
-        use std::os::windows::process::CommandExt;
-        // `taskkill /T` walks the tree the way the process table records it,
-        // which is the thing `CommandChild::kill` does not do. No window: a
-        // console flashing up on every Pause would be a bug of its own.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {
+        Box::new(job::JobTree::new(pid))
     }
 
     fn spawn_quiet(
@@ -437,6 +434,67 @@ impl WindowPlatform for Win32Platform {
         }
     }
 
+    fn activate(&self, w: NativeWindow) -> bool {
+        // Its answer is the truth, and at once, for a minimised window too:
+        // that one is given the front and left in the taskbar. Then
+        // SW_RESTORE, not `restore_no_activate`, which leaves a window that
+        // has the front already without the keyboard (each measured).
+        //
+        // Refused, the taskbar button is flashed outright. Windows does that
+        // by itself for an ordinary window and not for this one, minimised or
+        // only covered (seen by hand, 2026-12-23). A few times, and then it
+        // stays lit until the person comes to it.
+        // SAFETY: see D54 — caller must not hold the state lock. The struct
+        // is on the stack and outlives the call.
+        unsafe {
+            if !SetForegroundWindow(hwnd(w)).as_bool() {
+                let _ = FlashWindowEx(&FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd: hwnd(w),
+                    dwFlags: FLASHW_TRAY,
+                    uCount: 3,
+                    dwTimeout: 0,
+                });
+                return false;
+            }
+            if IsIconic(hwnd(w)).as_bool() {
+                let _ = ShowWindow(hwnd(w), SW_RESTORE);
+            }
+        }
+        true
+    }
+
+    fn open_lock(&self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        // Rust's own sharing has FILE_SHARE_DELETE in it as well.
+        super::lock_options()
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(path)
+    }
+
+    fn message_box(&self, text: &str, wrong: bool) {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+        };
+        let icon = if wrong {
+            MB_ICONERROR
+        } else {
+            MB_ICONINFORMATION
+        };
+        // SAFETY: both strings are NUL-terminated and outlive the call, which
+        // has no owner window and returns when the box is closed.
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(text),
+                w!("hurricane-party"),
+                MB_OK | icon | MB_SETFOREGROUND,
+            );
+        }
+    }
+
     fn show_minimized_no_activate(&self, w: NativeWindow) {
         // SW_SHOWMINNOACTIVE: shown straight into the taskbar, and the window
         // that had focus keeps it (#191).
@@ -450,6 +508,50 @@ impl WindowPlatform for Win32Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    /// D228: Windows keeps a disk mounted on a folder as it keeps a junction.
+    /// One that has a letter as well is where its letter says, so the folder
+    /// is a link to it. The kind with no letter takes an administrator to
+    /// make: what is asked of it here is asked of an ordinary folder.
+    #[test]
+    fn a_folder_that_leads_to_a_disk_with_a_letter_is_a_link() {
+        let dir = std::env::temp_dir().join("hp-228-volume");
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(real.join("in")).unwrap();
+        let there = real.canonicalize().unwrap();
+        let there = there.to_string_lossy();
+        let there = there.trim_start_matches(r"\\?\");
+        let (letter, below) = there.split_at(3);
+        let volume = std::process::Command::new("mountvol")
+            .args([letter, "/L"])
+            .output()
+            .unwrap();
+        let volume = String::from_utf8_lossy(&volume.stdout).trim().to_string();
+        assert!(volume.starts_with(r"\\?\Volume{"), "{volume}");
+
+        let (mounted, junction) = (dir.join("mounted"), dir.join("junction"));
+        crate::platform::link_folder(Path::new(&format!("{volume}{below}")), &mounted);
+        crate::platform::link_folder(&real, &junction);
+        let to = std::fs::read_link(&mounted).unwrap();
+        assert!(to.to_string_lossy().starts_with(&volume), "{to:?}");
+        let link = |at: &Path| {
+            let kind = std::fs::symlink_metadata(at).unwrap().file_type();
+            crate::localimport::is_link(kind, at)
+        };
+        assert!(link(&mounted) && link(&junction));
+        assert!(!link(&real) && !link(&junction.join("in")));
+
+        use crate::localimport::at_its_own_path;
+        assert!(at_its_own_path(&real) && at_its_own_path(&junction.join("in")));
+        assert!(!at_its_own_path(&mounted) && !at_its_own_path(&junction));
+
+        for link in [&mounted, &junction] {
+            std::fs::remove_dir(link).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // Only the refusal is testable without a window opening on the desk.
     #[test]
@@ -459,6 +561,35 @@ mod tests {
         assert!(why.contains("not a folder"), "{why}");
         let file = std::env::current_exe().unwrap();
         assert!(Win32Platform.open_folder(&file).is_err());
+    }
+
+    /// D217: a refusal is said, since what is in the taskbar stays there on
+    /// the word of it. No window at all is the one thing Windows can be asked
+    /// to bring forward here without taking the desk's keyboard.
+    #[test]
+    fn a_window_that_was_not_brought_forward_is_not_said_to_be() {
+        assert!(!Win32Platform.activate(NativeWindow::NONE));
+    }
+
+    /// D217: with its file deleted a held lock would stop nobody. The next
+    /// start still opens it, and finds it held.
+    #[test]
+    fn a_lock_that_is_held_cannot_be_deleted() {
+        let dir = std::env::temp_dir().join(format!("hp-lock-217-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        let held = Win32Platform.open_lock(&path).unwrap();
+        held.try_lock().unwrap();
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(std::fs::rename(&path, dir.join("away")).is_err());
+        assert!(matches!(
+            Win32Platform.open_lock(&path).unwrap().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #162: a real folder has a drive with room on it, and a folder that
