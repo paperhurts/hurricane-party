@@ -509,6 +509,50 @@ pub fn hold_size(w: &tauri::WebviewWindow, width: u32, height: u32) {
 #[cfg(not(target_os = "linux"))]
 pub fn hold_size(_w: &tauri::WebviewWindow, _width: u32, _height: u32) {}
 
+/// D202: on X11 a window both moved and resized by one push is asked for the
+/// whole rect once more, in one request, once the main loop is idle: after
+/// tao's move and resize and GTK's layout pass, and on GTK's own connection,
+/// so it reaches X after them. tao's move goes out at the old size, and
+/// Mutter confines each request on its own (D182), so a playlist moved down
+/// as it shrank was clamped up over the EQ and the resize after kept it
+/// there. `gdk_window_move_resize` is one request, judged where it lands.
+///
+/// `now` gives the rect (x, y, width, height) when the request is made, not
+/// when it is asked for: a later push goes out ahead of the idle loop, and a
+/// rect kept from before it would put the window back.
+#[cfg(target_os = "linux")]
+pub fn settle(
+    w: &tauri::WebviewWindow,
+    now: impl FnOnce() -> Option<(i32, i32, u32, u32)> + Send + 'static,
+) {
+    use gtk::prelude::WidgetExt;
+    let win = w.clone();
+    let _ = w.run_on_main_thread(move || {
+        gtk::glib::idle_add_local_once(move || {
+            let Some((x, y, width, height)) = now() else {
+                return;
+            };
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let logical = |px: f64| (px / scale).round() as i32;
+            if let Some(g) = win.gtk_window().ok().and_then(|g| g.window()) {
+                g.move_resize(
+                    logical(x as f64),
+                    logical(y as f64),
+                    logical(width as f64),
+                    logical(height as f64),
+                );
+            }
+        });
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn settle(
+    _w: &tauri::WebviewWindow,
+    _now: impl FnOnce() -> Option<(i32, i32, u32, u32)> + Send + 'static,
+) {
+}
+
 /// A classic window's own rect, in physical pixels: where `set_position` puts
 /// it and what `set_size` makes it.
 ///

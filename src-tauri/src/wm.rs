@@ -1242,14 +1242,36 @@ fn apply_ownership_on<P: OwnerOps + ?Sized>(p: &P, plan: &OwnPlan) {
 /// boundary makes Windows send `WM_DPICHANGED`, and tao responds by rescaling
 /// the window to preserve its *logical* size — so doing it the other way round
 /// leaves the window 1.5x too big on the far side of the seam.
+///
+/// D202: a window both moved and resized is then asked for the whole rect
+/// once more, as one request, where the platform needs it (`settle`, X11):
+/// there the move goes out at the old size, Mutter confines each request on
+/// its own (D182), and a playlist moved down as it shrank was clamped up
+/// over the EQ. A drag only moves, so it never needs it, and where nothing
+/// confines windows nothing is read either.
 pub fn push_to_os(app: &AppHandle, layout: &Layout, ids: &[WindowId]) {
+    let confined = platform::platform().confines_to_work_area();
     for id in ids {
         let (Some(r), Some(win)) = (layout.get(id), app.get_webview_window(label_of(*id))) else {
             continue;
         };
+        let was = confined.then(|| platform::rect_of(&win)).flatten();
         let _ = win.set_position(PhysicalPosition::new(r.x, r.y));
         platform::hold_size(&win, r.w as u32, r.h as u32);
         let _ = win.set_size(PhysicalSize::new(r.w as u32, r.h as u32));
+        if let Some((pos, size)) = was {
+            let moved = (pos.x, pos.y) != (r.x, r.y);
+            let resized = (size.width as Px, size.height as Px) != (r.w, r.h);
+            if moved && resized {
+                // Where the layout has it by then (D54: the lock is held for
+                // the read alone).
+                let (app, id) = (app.clone(), *id);
+                platform::settle(&win, move || {
+                    let r = *app.state::<Wm>().0.lock().unwrap().layout.get(&id)?;
+                    Some((r.x, r.y, r.w as u32, r.h as u32))
+                });
+            }
+        }
     }
 }
 
@@ -2586,6 +2608,20 @@ fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>
 
     // Everything in the component may have moved, plus the window itself.
     let moved = s.graph.component(id);
+    // D202: an unshade that makes the group taller than the work area takes
+    // it out of the playlist, where windows are confined.
+    if confine && !shaded {
+        let scale = playlist_scale(s);
+        fit_playlist(
+            &mut layout,
+            &graph,
+            &moved,
+            &s.shaded,
+            &s.monitors,
+            s.zoom(),
+            scale,
+        );
+    }
     let (dx, dy) = shade_clamp(
         &s.layout,
         &layout,
@@ -4033,6 +4069,80 @@ pub fn reach_layout(
     zoom: f64,
 ) -> Layout {
     keep_layout_in_reach(layout, graph, monitors, zoom, false)
+}
+
+/// D202, #265: where the window manager confines windows, a group taller
+/// than its work area cannot be clamped inside it whole, and Mutter then
+/// pushes one window up over another, leaving the layout and the screen
+/// apart. So an expanded playlist in the group gives up height, in its
+/// steps (D30) and never below its minimum, until the group fits, and the
+/// windows bonded below it come up with it (`apply_shade`'s walk). A
+/// shrink is kept only if the group got shorter, so a playlist beside a
+/// taller stack keeps its size, and only if it opens no bond: a window
+/// docked beside the foot of the playlist does not move with it, and would
+/// be left bonded to a part no longer there. A shaded playlist has no height
+/// to give. Whatever is still too tall is left to `confine_clamp`, as
+/// before, and the work area is the one it judges by (D224). `scale` is the
+/// one the playlist's size is in. True when the playlist was shrunk.
+pub fn fit_playlist(
+    layout: &mut Layout,
+    graph: &WindowGraph,
+    group: &[WindowId],
+    shaded: &BTreeSet<WindowId>,
+    monitors: &[MonitorInfo],
+    zoom: f64,
+    scale: f64,
+) -> bool {
+    if !group.contains(&PLAYLIST) || shaded.contains(&PLAYLIST) {
+        return false;
+    }
+    let (Some(bounds), Some(r)) = (bond::bounds(layout, group), layout.get(&PLAYLIST).copied())
+    else {
+        return false;
+    };
+    let Some(m) = dpi_monitor(monitors, bounds) else {
+        return false;
+    };
+    let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
+    let excess = bounds.h - merged_rect_for(&works, m.work, bounds).h;
+    if excess <= 0 {
+        return false;
+    }
+    let (base, step) = (CHROME_H * zoom, PLAYLIST_STEP_H * zoom);
+    let mut n = (((r.h as f64 / scale) - base) / step).round().max(0.0) as i32;
+    while n > 0 && bond::d40::stepped(base, step, n, scale) > r.h - excess {
+        n -= 1;
+    }
+    let h = bond::d40::stepped(base, step, n, scale);
+    if h >= r.h {
+        return false;
+    }
+    let mut fitted = layout.clone();
+    apply_shade(&mut fitted, graph, PLAYLIST, h);
+    let open = |l: &Layout| -> Vec<Bond> {
+        bond::violations(graph, l)
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect()
+    };
+    let before = open(layout);
+    let shorter = bond::bounds(&fitted, group).is_some_and(|after| after.h < bounds.h);
+    if !shorter || open(&fitted).iter().any(|b| !before.contains(b)) {
+        return false;
+    }
+    *layout = fitted;
+    true
+}
+
+/// The scale the playlist's size is in, as `height_for` reads it.
+fn playlist_scale(s: &WmState) -> f64 {
+    let corner = s
+        .layout
+        .get(&PLAYLIST)
+        .and_then(|r| monitor_at(&s.monitors, r.x, r.y))
+        .map(|m| m.scale)
+        .unwrap_or(s.scale);
+    derived_scale(s, PLAYLIST, corner)
 }
 
 /// D182: the rigid translation that keeps every member of a group wholly
@@ -6205,6 +6315,176 @@ mod tests {
         assert!(CLASSIC.iter().all(|id| out[id].x == 67));
         assert!(bond::violations(&s.graph, &out).is_empty());
         assert_eq!(keep_layout_in_reach(&l, &s.graph, &ms, 1.0, false), l);
+    }
+
+    /// #265's desk: the 2x stack with its playlist 10 steps tall (812 px),
+    /// its top on the work area's, 1276 px against a work area 1048 tall.
+    fn too_tall() -> WmState {
+        let (mut layout, graph) = initial_layout(1.0, 2.0);
+        let pl = layout[&PLAYLIST];
+        layout.insert(PLAYLIST, Rect { h: 812, ..pl });
+        let (dx, dy) = (1370 - layout[&MAIN].x, 32 - layout[&MAIN].y);
+        bond::translate_group(&mut layout, &CLASSIC, dx, dy);
+        WmState {
+            layout,
+            graph,
+            monitors: gnome(),
+            scale: 1.0,
+            double: true,
+            ..Default::default()
+        }
+    }
+
+    /// D202, #265: the playlist gives up whole steps until the group fits,
+    /// and nothing it was bonded to opens.
+    #[test]
+    fn a_group_too_tall_for_the_work_area_takes_it_out_of_the_playlist() {
+        let s = too_tall();
+        let mut l = s.layout.clone();
+        assert!(fit_playlist(
+            &mut l,
+            &s.graph,
+            &CLASSIC,
+            &s.shaded,
+            &s.monitors,
+            2.0,
+            1.0
+        ));
+        // 1276 - 1048 = 228 over; 812 - 228 = 584, and the step at 2x is 58
+        // from 232, so 232 + 6 * 58 = 580 is the tallest that fits.
+        assert_eq!(l[&PLAYLIST].h, 580);
+        assert_eq!(l[&PLAYLIST].y, s.layout[&PLAYLIST].y);
+        let b = bond::bounds(&l, &CLASSIC).unwrap();
+        assert!(b.bottom() <= 1080, "{b:?}");
+        assert!(bond::violations(&s.graph, &l).is_empty());
+        // Fitting again changes nothing.
+        let again = l.clone();
+        assert!(!fit_playlist(
+            &mut l,
+            &s.graph,
+            &CLASSIC,
+            &s.shaded,
+            &s.monitors,
+            2.0,
+            1.0
+        ));
+        assert_eq!(l, again);
+    }
+
+    /// A window docked beside the foot of a long playlist stays where it is
+    /// as the playlist shrinks. So a fit that would leave it bonded to a
+    /// part no longer there is not made, on either side of the unshade.
+    #[test]
+    fn a_window_docked_beside_the_foot_of_the_playlist_is_not_left_behind() {
+        let side = |eq: Rect, pl: Rect, main: Rect, graph: WindowGraph| {
+            let mut layout = Layout::new();
+            layout.insert(MAIN, main);
+            layout.insert(EQ, eq);
+            layout.insert(PLAYLIST, pl);
+            assert!(bond::violations(&graph, &layout).is_empty());
+            WmState {
+                layout,
+                graph,
+                monitors: gnome(),
+                scale: 1.0,
+                double: true,
+                shaded: [EQ].into(),
+                unshaded_h: [(EQ, 232)].into(),
+                ..Default::default()
+            }
+        };
+        // The EQ's strip under the playlist, Main beside its foot.
+        let mut graph = WindowGraph::new();
+        graph.insert(Bond::new(PLAYLIST, EQ, Edge::Bottom, (300, 850)));
+        graph.insert(Bond::new(PLAYLIST, MAIN, Edge::Right, (848, 1018)));
+        let under = side(
+            Rect::new(300, 1018, 550, 28),
+            Rect::new(300, 32, 600, 986),
+            Rect::new(900, 848, 550, 232),
+            graph,
+        );
+        // The EQ's strip on top, Main beside the playlist's foot.
+        let mut graph = WindowGraph::new();
+        graph.insert(Bond::new(EQ, PLAYLIST, Edge::Bottom, (300, 850)));
+        graph.insert(Bond::new(PLAYLIST, MAIN, Edge::Right, (848, 1046)));
+        let over = side(
+            Rect::new(300, 32, 550, 28),
+            Rect::new(300, 60, 600, 986),
+            Rect::new(900, 848, 550, 232),
+            graph,
+        );
+        for mut s in [under, over] {
+            let (layout, _, _) = shade(&mut s, EQ, true);
+            assert_eq!(layout[&EQ].h, 232);
+            assert_eq!(layout[&PLAYLIST].h, 986, "the playlist keeps its size");
+            let open = bond::violations(&s.graph, &layout);
+            assert!(open.is_empty(), "{open:?}");
+        }
+    }
+
+    #[test]
+    fn a_shaded_playlist_or_a_group_that_fits_is_left_alone() {
+        let s = too_tall();
+        let mut shaded = BTreeSet::new();
+        shaded.insert(PLAYLIST);
+        let mut l = s.layout.clone();
+        assert!(!fit_playlist(
+            &mut l,
+            &s.graph,
+            &CLASSIC,
+            &shaded,
+            &s.monitors,
+            2.0,
+            1.0
+        ));
+        assert_eq!(l, s.layout);
+        // Without the playlist in the group, nothing to give.
+        assert!(!fit_playlist(
+            &mut l,
+            &s.graph,
+            &[MAIN, EQ],
+            &s.shaded,
+            &s.monitors,
+            2.0,
+            1.0
+        ));
+        // A playlist of 290 fits: 232 + 232 + 290.
+        let pl = l[&PLAYLIST];
+        l.insert(PLAYLIST, Rect { h: 290, ..pl });
+        let fits = l.clone();
+        assert!(!fit_playlist(
+            &mut l,
+            &s.graph,
+            &CLASSIC,
+            &s.shaded,
+            &s.monitors,
+            2.0,
+            1.0
+        ));
+        assert_eq!(l, fits);
+    }
+
+    /// The hand test of #265: Main shaded with the stack at the foot of the
+    /// work area, then expanded. Where windows are confined, the stack comes
+    /// up inside whole with the playlist shorter, where Mutter had pushed
+    /// the playlist over the EQ.
+    #[test]
+    fn an_unshade_that_would_be_too_tall_comes_inside_with_a_shorter_playlist() {
+        let mut s = too_tall();
+        shade(&mut s, MAIN, true);
+        let b = bond::bounds(&s.layout, &CLASSIC).unwrap();
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, 1080 - b.bottom());
+        let (layout, _, _) = shade(&mut s, MAIN, true);
+        let b = bond::bounds(&layout, &CLASSIC).unwrap();
+        assert!(b.y >= 32 && b.bottom() <= 1080, "{b:?}");
+        assert_eq!(layout[&PLAYLIST].h, 580);
+        assert!(bond::violations(&s.graph, &layout).is_empty());
+        // Where windows are not confined (Windows), the unshade leaves the
+        // playlist its size, as D198 has it.
+        let mut w = too_tall();
+        shade(&mut w, MAIN, false);
+        let (layout, _, _) = shade(&mut w, MAIN, false);
+        assert_eq!(layout[&PLAYLIST].h, 812);
     }
 
     #[test]
