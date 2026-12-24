@@ -1247,13 +1247,15 @@ fn apply_ownership_on<P: OwnerOps + ?Sized>(p: &P, plan: &OwnPlan) {
 /// once more, as one request, where the platform needs it (`settle`, X11):
 /// there the move goes out at the old size, Mutter confines each request on
 /// its own (D182), and a playlist moved down as it shrank was clamped up
-/// over the EQ. A drag only moves, so it never needs it.
+/// over the EQ. A drag only moves, so it never needs it, and where nothing
+/// confines windows nothing is read either.
 pub fn push_to_os(app: &AppHandle, layout: &Layout, ids: &[WindowId]) {
+    let confined = platform::platform().confines_to_work_area();
     for id in ids {
         let (Some(r), Some(win)) = (layout.get(id), app.get_webview_window(label_of(*id))) else {
             continue;
         };
-        let was = platform::rect_of(&win);
+        let was = confined.then(|| platform::rect_of(&win)).flatten();
         let _ = win.set_position(PhysicalPosition::new(r.x, r.y));
         platform::hold_size(&win, r.w as u32, r.h as u32);
         let _ = win.set_size(PhysicalSize::new(r.w as u32, r.h as u32));
@@ -1261,7 +1263,13 @@ pub fn push_to_os(app: &AppHandle, layout: &Layout, ids: &[WindowId]) {
             let moved = (pos.x, pos.y) != (r.x, r.y);
             let resized = (size.width as Px, size.height as Px) != (r.w, r.h);
             if moved && resized {
-                platform::settle(&win, r.x, r.y, r.w as u32, r.h as u32);
+                // Where the layout has it by then (D54: the lock is held for
+                // the read alone).
+                let (app, id) = (app.clone(), *id);
+                platform::settle(&win, move || {
+                    let r = *app.state::<Wm>().0.lock().unwrap().layout.get(&id)?;
+                    Some((r.x, r.y, r.w as u32, r.h as u32))
+                });
             }
         }
     }
@@ -4069,10 +4077,13 @@ pub fn reach_layout(
 /// apart. So an expanded playlist in the group gives up height, in its
 /// steps (D30) and never below its minimum, until the group fits, and the
 /// windows bonded below it come up with it (`apply_shade`'s walk). A
-/// shrink is kept only if the group got shorter: a playlist beside a taller
-/// stack keeps its size. A shaded playlist has no height to give. Whatever
-/// is still too tall is left to `confine_clamp`, as before, and the work area
-/// is the one it judges by (D224). True when the playlist was shrunk. `scale` is the one the playlist's size is in.
+/// shrink is kept only if the group got shorter, so a playlist beside a
+/// taller stack keeps its size, and only if it opens no bond: a window
+/// docked beside the foot of the playlist does not move with it, and would
+/// be left bonded to a part no longer there. A shaded playlist has no height
+/// to give. Whatever is still too tall is left to `confine_clamp`, as
+/// before, and the work area is the one it judges by (D224). `scale` is the
+/// one the playlist's size is in. True when the playlist was shrunk.
 pub fn fit_playlist(
     layout: &mut Layout,
     graph: &WindowGraph,
@@ -4108,13 +4119,19 @@ pub fn fit_playlist(
     }
     let mut fitted = layout.clone();
     apply_shade(&mut fitted, graph, PLAYLIST, h);
-    match bond::bounds(&fitted, group) {
-        Some(after) if after.h < bounds.h => {
-            *layout = fitted;
-            true
-        }
-        _ => false,
+    let open = |l: &Layout| -> Vec<Bond> {
+        bond::violations(graph, l)
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect()
+    };
+    let before = open(layout);
+    let shorter = bond::bounds(&fitted, group).is_some_and(|after| after.h < bounds.h);
+    if !shorter || open(&fitted).iter().any(|b| !before.contains(b)) {
+        return false;
     }
+    *layout = fitted;
+    true
 }
 
 /// The scale the playlist's size is in, as `height_for` reads it.
@@ -6352,6 +6369,57 @@ mod tests {
             1.0
         ));
         assert_eq!(l, again);
+    }
+
+    /// A window docked beside the foot of a long playlist stays where it is
+    /// as the playlist shrinks. So a fit that would leave it bonded to a
+    /// part no longer there is not made, on either side of the unshade.
+    #[test]
+    fn a_window_docked_beside_the_foot_of_the_playlist_is_not_left_behind() {
+        let side = |eq: Rect, pl: Rect, main: Rect, graph: WindowGraph| {
+            let mut layout = Layout::new();
+            layout.insert(MAIN, main);
+            layout.insert(EQ, eq);
+            layout.insert(PLAYLIST, pl);
+            assert!(bond::violations(&graph, &layout).is_empty());
+            WmState {
+                layout,
+                graph,
+                monitors: gnome(),
+                scale: 1.0,
+                double: true,
+                shaded: [EQ].into(),
+                unshaded_h: [(EQ, 232)].into(),
+                ..Default::default()
+            }
+        };
+        // The EQ's strip under the playlist, Main beside its foot.
+        let mut graph = WindowGraph::new();
+        graph.insert(Bond::new(PLAYLIST, EQ, Edge::Bottom, (300, 850)));
+        graph.insert(Bond::new(PLAYLIST, MAIN, Edge::Right, (848, 1018)));
+        let under = side(
+            Rect::new(300, 1018, 550, 28),
+            Rect::new(300, 32, 600, 986),
+            Rect::new(900, 848, 550, 232),
+            graph,
+        );
+        // The EQ's strip on top, Main beside the playlist's foot.
+        let mut graph = WindowGraph::new();
+        graph.insert(Bond::new(EQ, PLAYLIST, Edge::Bottom, (300, 850)));
+        graph.insert(Bond::new(PLAYLIST, MAIN, Edge::Right, (848, 1046)));
+        let over = side(
+            Rect::new(300, 32, 550, 28),
+            Rect::new(300, 60, 600, 986),
+            Rect::new(900, 848, 550, 232),
+            graph,
+        );
+        for mut s in [under, over] {
+            let (layout, _, _) = shade(&mut s, EQ, true);
+            assert_eq!(layout[&EQ].h, 232);
+            assert_eq!(layout[&PLAYLIST].h, 986, "the playlist keeps its size");
+            let open = bond::violations(&s.graph, &layout);
+            assert!(open.is_empty(), "{open:?}");
+        }
     }
 
     #[test]
