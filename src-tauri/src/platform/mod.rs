@@ -86,6 +86,8 @@ pub trait WindowPlatform: Send + Sync {
     /// are owned by a hidden root and not by each other (D41), so topmost does
     /// not propagate along ownership the way a raise does. Lifting only the
     /// shaded Main window would leave its bonded neighbours behind other apps.
+    /// Applied through the ownership plan on every apply, after the owners and
+    /// before the raise, and again to a window shown again (D196).
     fn set_topmost(&self, w: NativeWindow, on: bool);
 
     /// D57: is this window minimized?
@@ -102,6 +104,33 @@ pub trait WindowPlatform: Send + Sync {
     /// minimized is unrecoverable by the user, and the classic windows are
     /// undecorated by design, so the constraint is permanent.
     fn restore_no_activate(&self, w: NativeWindow);
+
+    /// D217: bring a window to the front with the keyboard, out of the taskbar
+    /// if it is there, for a person who started the app again. False when the
+    /// window system will not have it, and then the window is where it was:
+    /// on Windows its taskbar button flashes instead, and that is the right
+    /// answer, because any program can ask for this over the pipe. The
+    /// toolkit's `set_focus` is not it: on Windows tao presses Alt when it is
+    /// refused, to be let through all the same, and a minimised window is one
+    /// it does nothing for. On the main thread.
+    fn activate(&self, _w: NativeWindow) -> bool {
+        false
+    }
+
+    /// D217: open the file a player keeps its lock on, making it if it is not
+    /// there. Where the system can refuse it, it cannot be deleted or renamed
+    /// while it is open: the next start would make another, and lock that.
+    fn open_lock(&self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        lock_options().open(path)
+    }
+
+    /// D217: say something in a box of the system's own and wait for it to be
+    /// closed, for when the app cannot start: there is no window of ours to
+    /// say it in yet, and the dialog plugin's box is not one to wait for on
+    /// the main thread, by its own account. On the main thread, before the
+    /// event loop runs. `wrong`: something failed, and it is not only news.
+    /// Where there is no box, the log has had it already.
+    fn message_box(&self, _text: &str, _wrong: bool) {}
 
     /// #191: show a window that has never been shown, minimised and without
     /// focus: into the taskbar and nowhere else. A video that comes up in the
@@ -177,7 +206,15 @@ pub trait WindowPlatform: Send + Sync {
         false
     }
 
-    /// D117: end a process **and every process it started**.
+    /// D219: the address the webview is given for the app's own pages.
+    /// WebView2 has no schemes of an app's own, so there Tauri answers for a
+    /// host that exists nowhere; elsewhere it has a scheme.
+    fn own_pages(&self) -> &'static str {
+        "tauri://localhost"
+    }
+
+    /// D117, D221: hold a program the app has just started, so that it
+    /// **and every process it starts** can be ended together.
     ///
     /// The one call here that is not about a window, and it is here for the
     /// same reason the others are: the portable answer is wrong on Windows.
@@ -187,11 +224,14 @@ pub trait WindowPlatform: Send + Sync {
     /// keeps writing the `.part` file — and a Resume then starts a second
     /// writer on the same file. Measured on the real binary before this
     /// existed: Pause ended one of the two processes and not the other.
-    fn kill_tree(&self, pid: u32);
+    ///
+    /// Asked at once after the start, by a caller that keeps its own handle
+    /// to the child for as long as it keeps the answer.
+    fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree>;
 
     /// Start a program of our own with no console window and nothing on its
     /// standard streams (#192, D157: Cap'n Capy). Here for the reason
-    /// `kill_tree` is: without the flag, a console program started from a GUI
+    /// `hold_tree` is: without the flag, a console program started from a GUI
     /// app flashes a console window up, and the flag is Windows-only.
     fn spawn_quiet(
         &self,
@@ -218,8 +258,32 @@ pub trait WindowPlatform: Send + Sync {
         args: &[&std::ffi::OsStr],
     ) -> std::io::Result<std::process::Output>;
 
+    /// D231: the system's media controls for this app, in the name of `w`,
+    /// with `pressed` called for each key, on any thread. `None` where the
+    /// engine keeps them, as WebKitGTK does on Linux. On the main thread.
+    fn take_media_controls(
+        &self,
+        _w: NativeWindow,
+        _pressed: Box<dyn Fn(MediaKey) + Send + Sync>,
+    ) -> Option<Box<dyn MediaControls>> {
+        None
+    }
+
+    /// D232: which program the engine behind this window is, by its number,
+    /// told to `found` where the system lists the app's sound under the
+    /// engine's name. Never told on Linux.
+    fn engine_process(&self, _w: &tauri::WebviewWindow, _found: Box<dyn FnOnce(u32) + Send>) {}
+
+    /// D232: give the engine's sound this name in the system's volume list,
+    /// and the app's icon. Whether there was a sound, and it has the name
+    /// now. Asks the system about every sound there is: not on the main
+    /// thread.
+    fn name_sound(&self, _engine: u32, _name: &str) -> bool {
+        true
+    }
+
     /// Open a folder in the OS file manager (#155). Not about a window
-    /// either, and here for the same reason as `kill_tree`: there is no
+    /// either, and here for the same reason as `hold_tree`: there is no
     /// portable call, and the shell's own "open" is the one that gets a path
     /// with spaces or commas right, where handing it to `explorer.exe` on a
     /// command line does not. The caller decides which folder; nothing from
@@ -261,6 +325,67 @@ pub trait WindowPlatform: Send + Sync {
     /// and optical drives are not asked, since asking a mapped drive whose
     /// server has gone can take a long time and a disc is not a root.
     fn mounts_of(&self, id: &str) -> Vec<std::path::PathBuf>;
+
+    /// #275: is a root's folder there, on the drive it was marked with
+    /// (`volume`, the id `volume_of` gave)? Where a drive's folder goes with
+    /// the drive (a Windows drive letter), the folder being there is enough.
+    fn root_here(&self, path: &std::path::Path, volume: Option<&str>) -> bool {
+        let _ = volume;
+        path.is_dir()
+    }
+
+    /// Do these two paths lead to one file, or one folder, there now (D228)?
+    /// In other capitals, through a link, or by a mapped drive's letter and
+    /// its server's name. Where the system gives a path back as the disk
+    /// spells it, that answer is compared. It asks the disk, twice.
+    fn same_file(&self, a: &std::path::Path, b: &std::path::Path) -> bool {
+        match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Does the disk spell a file's path under `root` as it is written here
+    /// (D228)? A walk has every name from the disk. A path the watch was told
+    /// of can be the name a file had before it was renamed, which still opens
+    /// it where a disk takes two names that differ in capitals for one.
+    fn as_spelled(&self, root: &std::path::Path, rel: &std::path::Path) -> bool {
+        root.join(rel)
+            .canonicalize()
+            .is_ok_and(|real| real.ends_with(rel))
+    }
+}
+
+/// A key of the system's media controls (D231).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKey {
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+}
+
+/// What the system's media controls say is on (D231).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlaying {
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+}
+
+/// The system's media controls, taken for this app until it ends (D231).
+pub trait MediaControls: Send + Sync {
+    /// Show this, or with `None` leave them, and the keys, to others. May
+    /// wait on the system: not on the main thread.
+    fn show(&self, now: Option<&NowPlaying>);
+}
+
+/// How the lock file is opened everywhere (D217): made once, never emptied.
+fn lock_options() -> std::fs::OpenOptions {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    o
 }
 
 /// A drive, by the id that follows it between letters (D143).
@@ -295,6 +420,18 @@ pub enum TreeEvent {
     /// The watch stopped on its own: the folder went away, or reading it
     /// failed.
     Ended,
+}
+
+/// A program the app started and every process that program starts (D117,
+/// D221), held from the moment it was started.
+///
+/// On Windows, letting go of this ends whatever is left of it, so that no
+/// download outlives the app however the app ends. So it is kept for as long
+/// as the program is wanted, also where nothing will ever ask for its end.
+#[must_use = "on Windows the program is ended when this is dropped"]
+pub trait ProcessTree: Send {
+    /// End all of it now. A program that has already gone is no error.
+    fn end(&self);
 }
 
 /// A running watch. Dropping it stops the watch, and returns once it has.
@@ -411,4 +548,21 @@ pub fn platform() -> &'static dyn WindowPlatform {
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn platform() -> &'static dyn WindowPlatform {
     &stub::StubPlatform
+}
+
+/// A link to a folder, made as anybody can make one (D227): a junction on
+/// Windows, which takes no rights, and a symlink anywhere else.
+#[cfg(all(test, windows))]
+pub fn link_folder(to: &std::path::Path, at: &std::path::Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([at, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+#[cfg(all(test, not(windows)))]
+pub fn link_folder(to: &std::path::Path, at: &std::path::Path) {
+    std::os::unix::fs::symlink(to, at).unwrap();
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { headline, plan, remaining, type Line, type ListItem, type ReadState } from "./prep";
+import { askAgain, headline, plan, remaining, unheld, type Line, type ListItem, type ReadState } from "./prep";
 import type { StorageStatus } from "./storage";
 
 const none = { audio: false, video: false };
@@ -128,5 +128,71 @@ describe("the paste box after a press keeps what was not queued (#163)", () => {
   it("keeps those lines, by number, and drops the rest", () => {
     expect(remaining("a\r\n\r\nb\nc", [3, 4])).toBe("b\nc");
     expect(remaining("a\nb", [])).toBe("");
+  });
+});
+
+describe("a list's read is kept only while its link is in the box", () => {
+  const failed: ReadState = { status: "failed", list: null, message: "Sign in to see this playlist." };
+  const offline: ReadState = { status: "offline", list: null, message: "No connection." };
+  const url = (id: string) => `https://www.youtube.com/playlist?list=${id}`;
+
+  it("lets go of a read whose line has left, whatever it came to", () => {
+    const reads = new Map<string, ReadState>([
+      [url("PL1"), failed],
+      [url("PL2"), offline],
+      [url("PL3"), ok("Storm songs", [item("a1")])],
+      [url("PL4"), failed],
+    ]);
+    // Only PL4's line is still there.
+    expect(unheld(reads, [video(1, "aaaaaaaaaaa"), list(2, "PL4")])).toEqual([url("PL1"), url("PL2"), url("PL3")]);
+    expect(unheld(reads, [])).toEqual([url("PL1"), url("PL2"), url("PL3"), url("PL4")]);
+  });
+
+  it("keeps a read whose line is there, so an edit elsewhere reads nothing again", () => {
+    const reads = new Map<string, ReadState>([
+      [url("PL1"), failed],
+      [url("PL2"), ok("Storm songs", [item("a1")])],
+    ]);
+    expect(unheld(reads, [list(1, "PL1"), list(2, "PL2"), video(3, "aaaaaaaaaaa")])).toEqual([]);
+  });
+
+  it("leaves one under way alone: its answer is let go of when it lands", () => {
+    const reads = new Map<string, ReadState>([[url("PL1"), "reading"]]);
+    expect(unheld(reads, [])).toEqual([]);
+  });
+
+  it("is not held by a single video's line that happens to carry the same link", () => {
+    const reads = new Map<string, ReadState>([[url("PL1"), failed]]);
+    const asVideo: Line = { ...list(1, "PL1"), kind: "video" };
+    expect(unheld(reads, [asVideo])).toEqual([url("PL1")]);
+  });
+});
+
+describe("a link pasted again is asked for again", () => {
+  const failed: ReadState = { status: "failed", list: null, message: "Sign in to see this playlist." };
+  const offline: ReadState = { status: "offline", list: null, message: "No connection." };
+  const url = (id: string) => `https://www.youtube.com/playlist?list=${id}`;
+
+  it("asks again for the pasted lists that did not read", () => {
+    const reads = new Map<string, ReadState>([
+      [url("PL1"), failed],
+      [url("PL2"), offline],
+      [url("PL3"), failed],
+    ]);
+    // PL3 is in the box, failed, and was not in this paste: it stays as it is.
+    expect(askAgain(reads, [list(1, "PL1"), video(2, "aaaaaaaaaaa"), list(3, "PL2")])).toEqual([url("PL1"), url("PL2")]);
+  });
+
+  it("asks once for a list pasted twice", () => {
+    const reads = new Map<string, ReadState>([[url("PL1"), failed]]);
+    expect(askAgain(reads, [list(1, "PL1"), list(2, "PL1")])).toEqual([url("PL1")]);
+  });
+
+  it("keeps a list that read, leaves one under way, and has nothing to say of one never read", () => {
+    const reads = new Map<string, ReadState>([
+      [url("PL1"), ok("Storm songs", [item("a1")])],
+      [url("PL2"), "reading"],
+    ]);
+    expect(askAgain(reads, [list(1, "PL1"), list(2, "PL2"), list(3, "PL9")])).toEqual([]);
   });
 });

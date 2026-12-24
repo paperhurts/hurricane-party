@@ -3,7 +3,7 @@
 //! A storm has a name and there are hours. A person pastes every link they
 //! want, one per line, sees what it comes to against the drive, and presses
 //! one button. Everything goes into the queue that already survives a power
-//! cut (D10), through the same `jobs::enqueue` the library uses; a list still
+//! cut (D10), through the same `jobs::queue` the library uses; a list still
 //! becomes its own playlist (D114). One press is one batch, so its progress
 //! can be shown as one thing and outlasts a restart like the jobs do.
 //!
@@ -150,51 +150,57 @@ pub fn go(app: &AppHandle, run: &Go) -> Result<i64, String> {
     let root = pipeline::library_root(app)
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    let (batch_id, playlists) = {
+    let batch_id = {
         let state = app.state::<Db>();
-        let conn = state.0.lock().unwrap();
-        conn.execute(
-            "INSERT INTO batches (want_video, created_at) VALUES (?1, ?2)",
-            params![run.want_video as i64, db::now()],
-        )
-        .map_err(|e| e.to_string())?;
-        let batch_id = conn.last_insert_rowid();
-        let mut playlists = Vec::new();
-        for list in &run.lists {
-            let name = list.name.trim();
-            let name = if name.is_empty() { "Playlist" } else { name };
-            playlists.push(crate::playlist::create(&conn, name).map_err(|e| e.to_string())?);
-        }
-        db::set_setting(&conn, DRAFT_SETTING, &run.remaining).map_err(|e| e.to_string())?;
-        (batch_id, playlists)
+        let mut conn = state.0.lock().unwrap();
+        write(&mut conn, run, root.as_deref()).map_err(|e| e.to_string())?
     };
-    let queue = |one: &GoOne, playlist_id: Option<i64>| {
-        jobs::enqueue_with(
-            app,
-            NewJob {
-                url: one.url.trim(),
-                want_video: run.want_video,
-                playlist_id,
-                root: root.clone(),
-                batch_id: Some(batch_id),
-                estimate_bytes: one.estimate_bytes,
-            },
-        )
-        .map_err(|e| e.to_string())
-    };
-    for one in &run.singles {
-        queue(one, None)?;
-    }
-    for (list, playlist_id) in run.lists.iter().zip(playlists) {
-        for one in &list.entries {
-            queue(one, Some(playlist_id))?;
-        }
-    }
+    jobs::tell_queued(app);
     if !run.lists.is_empty() {
         let _ = app.emit("library-changed", ());
     }
     // The radar loop fills beside the downloads, whatever the theme (D140).
     crate::radar::wake(app);
+    Ok(batch_id)
+}
+
+/// Write a whole press down: the batch, the playlists, every download and
+/// the draft that is left, all of it or nothing (D222). One at a time, a
+/// kill or a refused row between two of them left the box emptied of links
+/// that were in no queue either.
+fn write(conn: &mut Connection, run: &Go, root: Option<&str>) -> Result<i64, DbError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO batches (want_video, created_at) VALUES (?1, ?2)",
+        params![run.want_video as i64, db::now()],
+    )?;
+    let batch_id = tx.last_insert_rowid();
+    let queue = |one: &GoOne, playlist_id: Option<i64>| {
+        jobs::queue(
+            &tx,
+            &NewJob {
+                url: one.url.trim(),
+                want_video: run.want_video,
+                playlist_id,
+                root: root.map(str::to_string),
+                batch_id: Some(batch_id),
+                estimate_bytes: one.estimate_bytes,
+            },
+        )
+    };
+    for one in &run.singles {
+        queue(one, None)?;
+    }
+    for list in &run.lists {
+        let name = list.name.trim();
+        let name = if name.is_empty() { "Playlist" } else { name };
+        let playlist_id = crate::playlist::create(&tx, name)?;
+        for one in &list.entries {
+            queue(one, Some(playlist_id))?;
+        }
+    }
+    db::set_setting(&tx, DRAFT_SETTING, &run.remaining)?;
+    tx.commit()?;
     Ok(batch_id)
 }
 
@@ -231,7 +237,15 @@ pub struct Progress {
     pub failures: Vec<Failure>,
 }
 
-/// The progress of the latest prep run, if there has been one.
+/// The progress of the latest prep run, if there is one with anything left
+/// of it.
+///
+/// A run is its downloads, so the newest batch with no job left is no run to
+/// show (D212). Cancel drops a job's row (D117) and nothing drops a batch, so
+/// a run cancelled whole is a batch no job points at, and it used to be
+/// tallied as "0 of 0 saved". The run before it is not shown in its place,
+/// still downloading or not: that is one the person had moved past, and it
+/// was not shown from the moment of the newer press.
 pub fn latest(conn: &Connection) -> Result<Option<Progress>, DbError> {
     let batch: Option<(i64, bool, i64)> = conn
         .query_row(
@@ -327,6 +341,11 @@ pub fn latest(conn: &Connection) -> Result<Option<Progress>, DbError> {
             _ => p.unknown += 1,
         }
     }
+    // Judged by the rows themselves, as counted above: what a run has saved
+    // or written says nothing about whether any of it is left.
+    if p.total == 0 {
+        return Ok(None);
+    }
     Ok(Some(p))
 }
 
@@ -346,7 +365,12 @@ pub fn precaching(conn: &Connection) -> bool {
 /// list actions work on an import (D117). Returns how many jobs it changed.
 pub fn act(app: &AppHandle, batch_id: i64, action: &str) -> Result<usize, String> {
     let statuses = match action {
-        "pause" => "('queued', 'running')",
+        // Every row at once, and then the children (D206): paused one at a
+        // time, each download the run still had queued was started first.
+        "pause" => {
+            return jobs::stop_many(app, jobs::Many::Batch(batch_id), jobs::ListAction::Pause)
+                .map_err(|e| e.to_string())
+        }
         "resume" => "('paused')",
         "retry" => "('failed')",
         other => return Err(format!("{other} is not something a prep run does")),
@@ -366,7 +390,6 @@ pub fn act(app: &AppHandle, batch_id: i64, action: &str) -> Result<usize, String
     };
     for id in &ids {
         match action {
-            "pause" => jobs::pause(app, *id),
             "resume" => jobs::resume(app, *id),
             _ => jobs::retry(app, *id),
         }
@@ -446,6 +469,85 @@ mod tests {
         .unwrap();
     }
 
+    /// D140, D222: a press is one write. When any part of it is refused, the
+    /// draft is still what it was and there is no batch, no playlist and no
+    /// download of it; when none is, the box holds what was left over and
+    /// every link is in the queue, each list's in its own playlist.
+    #[test]
+    fn a_press_is_written_whole_or_not_at_all() {
+        let mut conn = conn();
+        db::set_setting(&conn, DRAFT_SETTING, "everything pasted").unwrap();
+        let one = |url: &str| GoOne {
+            url: url.into(),
+            estimate_bytes: Some(5),
+        };
+        let run = Go {
+            want_video: false,
+            singles: vec![one("https://youtu.be/a"), one("https://youtu.be/b")],
+            lists: vec![
+                GoList {
+                    name: "Storm songs".into(),
+                    entries: vec![one("https://youtu.be/c")],
+                },
+                GoList {
+                    name: " ".into(),
+                    entries: vec![one("https://youtu.be/d"), one("https://youtu.be/last")],
+                },
+            ],
+            remaining: "not a link".into(),
+        };
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // The last row of the press is refused, as a full disk would.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER full BEFORE INSERT ON jobs WHEN new.url LIKE '%last'
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+        assert!(write(&mut conn, &run, Some("D:/Music")).is_err());
+        assert_eq!(
+            db::get_setting(&conn, DRAFT_SETTING).as_deref(),
+            Some("everything pasted")
+        );
+        for table in ["batches", "playlists", "jobs"] {
+            assert_eq!(count(&conn, table), 0, "{table}");
+        }
+
+        conn.execute_batch("DROP TRIGGER full;").unwrap();
+        let batch = write(&mut conn, &run, Some("D:/Music")).unwrap();
+        assert_eq!(
+            db::get_setting(&conn, DRAFT_SETTING).as_deref(),
+            Some("not a link")
+        );
+        let rows: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT j.url, p.name FROM jobs j LEFT JOIN playlists p ON p.id = j.playlist_id
+                 WHERE j.batch_id = ?1 AND j.status = 'queued' AND j.download_root = 'D:/Music'
+                   AND j.estimate_bytes = 5
+                 ORDER BY j.id",
+            )
+            .unwrap()
+            .query_map([batch], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let list = |s: &str| Some(s.to_string());
+        assert_eq!(
+            rows,
+            [
+                ("https://youtu.be/a".to_string(), None),
+                ("https://youtu.be/b".to_string(), None),
+                ("https://youtu.be/c".to_string(), list("Storm songs")),
+                ("https://youtu.be/d".to_string(), list("Playlist")),
+                ("https://youtu.be/last".to_string(), list("Playlist")),
+            ]
+        );
+        assert_eq!(latest(&conn).unwrap().unwrap().total, 5);
+    }
+
     /// One press is one thing: how many are saved, what has been written, what
     /// the whole comes to as it firms up, and what failed with its reason.
     #[test]
@@ -489,5 +591,75 @@ mod tests {
         )
         .unwrap();
         assert!(!precaching(&conn));
+    }
+
+    /// A run with nothing left of it is not a run to show, and the run before
+    /// it does not come back in its place (D212). Cancel drops a job's row
+    /// unless it finished (D117) and nothing drops a batch: cancelled in
+    /// part, a run is what is left of it; cancelled whole, it is a batch no
+    /// job points at, which used to read "0 of 0 saved".
+    #[test]
+    fn a_run_cancelled_whole_is_not_a_run_to_show() {
+        let conn = conn();
+        let press = |batch: i64, jobs: &[(i64, &str)]| {
+            conn.execute(
+                "INSERT INTO batches (id, want_video, created_at) VALUES (?1, 0, 42)",
+                [batch],
+            )
+            .unwrap();
+            for (id, status) in jobs {
+                job(&conn, *id, status, (0, None), Some(1_000));
+                conn.execute("UPDATE jobs SET batch_id = ?1 WHERE id = ?2", [batch, *id])
+                    .unwrap();
+            }
+        };
+        // What `jobs::cancel` does to a row.
+        let cancel = |id: i64| {
+            conn.execute("DELETE FROM jobs WHERE id = ?1 AND status != 'done'", [id])
+                .unwrap();
+        };
+        let shown = || latest(&conn).unwrap().map(|p| (p.id, p.total, p.done));
+
+        // An earlier run that is still downloading, and a run with one saved
+        // so far.
+        press(1, &[(1, "done"), (10, "queued")]);
+        press(2, &[(2, "done"), (3, "running"), (4, "paused")]);
+        assert_eq!(shown(), Some((2, 3, 1)));
+
+        // Cancelled in part: what finished is still its run, and all of it.
+        for id in [2, 3, 4] {
+            cancel(id);
+        }
+        assert_eq!(shown(), Some((2, 1, 1)));
+
+        // Cancelled whole, whatever each download was doing: no run, and not
+        // one from before it. Not the last, which still has what it saved,
+        // and not the first, which is still downloading: neither was shown
+        // from the moment of the newer press.
+        press(
+            3,
+            &[(5, "running"), (6, "queued"), (7, "paused"), (8, "failed")],
+        );
+        assert_eq!(shown(), Some((3, 4, 0)));
+        for id in [5, 6, 7] {
+            cancel(id);
+        }
+        assert_eq!(shown(), Some((3, 1, 0)));
+        cancel(8);
+        assert_eq!(latest(&conn).unwrap(), None);
+        let rows = |batch: i64| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM jobs WHERE batch_id = ?1",
+                [batch],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!((rows(1), rows(2), rows(3)), (2, 1, 0));
+        assert!(precaching(&conn), "the first run is still downloading");
+
+        // The next press is a run again.
+        press(4, &[(9, "queued")]);
+        assert_eq!(shown(), Some((4, 1, 0)));
     }
 }

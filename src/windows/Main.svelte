@@ -5,6 +5,20 @@
   // is playing. Transport arriving from the control pipe lands here too.
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "../lib/media";
+  import {
+    askSays,
+    looked,
+    playAsks,
+    playRefusal,
+    playStep,
+    stripSays,
+    toggleStep,
+    trackSays,
+    trackShows,
+    type Handed,
+    type PlayState,
+    type Shown,
+  } from "../lib/player";
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import Classic from "./Classic.svelte";
   import SpectrumBars from "./SpectrumBars.svelte";
@@ -85,10 +99,19 @@
   }
 
   let track = $state<Track | null>(null);
-  // `playing` follows the element; `stopped` is the transport's own state,
-  // because a paused track and a stopped one both have the element paused.
-  let playing = $state(false);
+  // `shown` is what this window's display reads of the track: what the track
+  // last said of itself (`show`, D214), so it follows the element once it
+  // has begun to play the track, not when it is asked to, and holds what it
+  // read while the element opens one. `stopped` is the transport's own state,
+  // because a paused track and a stopped one both have the element paused; it
+  // is set at the ask, where the display is not.
+  let shown = $state<Shown>("none");
+  let playing = $derived(shown === "playing");
   let stopped = $state(true);
+  // The track whose file the element was last handed, and whether the
+  // element has begun to play it (`looked`). Not `track`: between taking a
+  // track and handing its file over, the element still holds the last one.
+  let handed: Handed | null = null;
   let pos = $state(0);
   let dur = $state(0);
   let vol = $state(1);
@@ -125,13 +148,18 @@
   // element's otherwise. Everything below the fold reads these, never the raw
   // audio state directly.
   let uiPlaying = $derived(remote ? remote.state === "playing" : playing);
-  let uiPaused = $derived(remote ? remote.state === "paused" : !!track && !stopped && !playing);
-  let uiStopped = $derived(remote ? remote.state === "stopped" : !!track && stopped);
+  let uiPaused = $derived(remote ? remote.state === "paused" : shown === "paused");
+  let uiStopped = $derived(remote ? remote.state === "stopped" : shown === "stopped");
   let uiPos = $derived(remote ? (remote.pos_s ?? 0) : pos);
   let uiDur = $derived(remote ? (remote.duration_s ?? 0) : dur);
   let uiVol = $derived(remote ? remote.volume : vol);
   let elapsed = $derived(mmss(uiPos));
   let title = $derived(remote ? nameOf(remote) : nameOf(track));
+  // What the strip says is wrong, said only of what has the channel (D214).
+  // `error` is this window's track's or its engine's, and waits while a
+  // video is the transport: the strip, the mini-player's line and the
+  // picture beside them read this, never `error` itself.
+  let wrong = $derived(stripSays(error, !!remote));
   // Scroll only when there is something to scroll and something happening.
   // The shade's line is narrower: three buttons and the clock share it.
   let shadeMarquee = $derived(uiPlaying && title.length > 28);
@@ -162,8 +190,10 @@
     error = null;
     missing = false;
     // Re-clicking the track already loaded is "play", not "start over" (the
-    // same rule the video window keeps, D68).
-    if (track?.id === t.id && !stopped) {
+    // same rule the video window keeps, D68). One that failed to open is not
+    // loaded: asked for again it is opened again, from the row as it is now,
+    // since its file may have moved with its drive (D143).
+    if (playStep(track?.id === t.id, stopped, !!audio.error) === "resume") {
       await play();
       return;
     }
@@ -178,6 +208,8 @@
     if (t.raise) invoke("wm_raise", { label: "main" }).catch(() => {});
     ensureGraph();
     audio.src = await mediaSrc(t.path);
+    // The element holds this track's file from here, and has not begun it.
+    handed = { id: t.id, begun: false };
     // One transport (D69): starting a track pauses a video that is playing.
     // Nothing resumes it; the video window stays on its paused frame.
     emitTo("video", "hp://pause").catch(() => {});
@@ -192,20 +224,49 @@
     // when nothing was picked. Stopped used to replay the loaded track here,
     // so a row clicked after Stop was never heard from. Main is the one
     // transport (D81), so its Play, the strip's and the pipe's all reach this.
-    if (!track || stopped) {
-      emitTo("library", "player:start", track?.id ?? null).catch(() => {});
+    //
+    // A track that failed to open is the library's call too. Play here, the
+    // strip's, the pipe's and the toggle from its row all used to be refused
+    // by the element without a word. The element cannot be asked to read its
+    // source again: that is the path Main was handed before the failure, and
+    // the file is somewhere else once its drive is back under another letter
+    // (D143). The library holds the row as it is now, and answers one of
+    // three ways (D209): with a load; or by saying the drive is still out,
+    // sending nothing; or, when the row has gone from the library since,
+    // with `player:removed`, on which this window lets go of the track as it
+    // does for a removal, and the next Play is a standing start.
+    const ask = playAsks(playStep(!!track, stopped, !!audio.error));
+    if (ask) {
+      emitTo("library", ask, track?.id ?? null).catch(() => {});
+      // What the strip says was true when the open failed. The drive may
+      // have gone since, and then it is the drive to name, with no remove.
+      if (ask === "player:reopen" && track) nameDrive(track.id);
       return;
     }
     stopped = false;
+    // The element holds no error here, so what the strip says is the
+    // engine's, or a refusal's, from an earlier press. This press is the
+    // retry: if it fails too, it says so again. Left standing, "Click Play in
+    // this window once" outlived the click.
+    error = null;
     ensureGraph();
+    // A track that has not begun takes the channel from a video here, at the
+    // ask, read as paused until it plays (`askSays`, D214).
+    handed = looked(handed, audio.readyState);
+    const started = askSays(track?.id ?? null, handed);
+    if (started) report(started, true);
     try {
       await audio.play();
     } catch (e) {
       // The element's own verdict (onError: "moved or deleted?") is the
       // specific one, and it is racing this rejection for the same strip. When
       // the element holds an error, it has said or is about to say what went
-      // wrong; this generic line is for the refusals that never reach it.
-      if (!audio.error) error = `Couldn't play: ${(e as Error).message}`;
+      // wrong; this generic line is for the refusals that never reach it. And
+      // a play() that a newer load or a pause overtook is no refusal at all:
+      // said here, it landed after that load had cleared the strip and sat
+      // over the next track for as long as it played.
+      const said = playRefusal(e, !!audio.error);
+      if (said) error = said;
     }
     push();
   }
@@ -215,11 +276,27 @@
     push();
   }
 
+  /**
+   * Play / Pause as one press: the mini-player's button, the track's own
+   * row in the library, the tray's and the pipe's `toggle`. It goes by what
+   * the track reads after a look at the element (`toggleStep`, D214), the
+   * word the mini-player's button and the row's are labelled from, and not
+   * by the element's `paused`, which is false from the moment a track is
+   * asked to play: while one opened under a button that said Play, the
+   * press paused it, and it never sounded.
+   */
+  function toggle() {
+    show();
+    if (toggleStep(shown) === "pause") pause();
+    else play();
+  }
+
   function stop() {
     audio.pause();
     audio.currentTime = 0;
     pos = 0;
     stopped = true;
+    show();
     push();
   }
 
@@ -253,22 +330,78 @@
   }
   const uiPlay = () => (remote ? remoteCmd("play") : play());
   const uiPause = () => (remote ? remoteCmd("pause") : pause());
-  const uiToggle = () => (remote ? remoteCmd("toggle") : audio.paused ? play() : pause());
+  const uiToggle = () => (remote ? remoteCmd("toggle") : toggle());
   const uiStop = () => (remote ? remoteCmd("stop") : stop());
   const uiSeek = (frac: number) =>
     remote ? remoteCmd("seek", frac * (remote.duration_s ?? 0)) : seekTo(frac);
   const uiVolume = (frac: number) => (remote ? remoteCmd("volume", frac) : setVol(frac));
 
-  /** Tell every window what is playing, so the library's and the playlist's rows can light up. */
-  function tell() {
-    emit("player:now", { id: track?.id ?? null, playing }).catch(() => {});
+  /**
+   * What Main says of its track right now, or null while the element is
+   * still opening it (`trackSays`, D214). Everything Main says of playing,
+   * to the channel (`push`), to the other windows (`tell`) and on its own
+   * display (`show`), is this, so none of them says a track is playing
+   * before its element has begun to play it.
+   */
+  function says(): PlayState | null {
+    handed = looked(handed, audio.readyState);
+    return trackSays(track?.id ?? null, stopped, audio.paused, !!audio.error, handed);
   }
 
-  /** Mirror into Rust so the control channel answers `status` truthfully. */
+  /**
+   * The display takes the track's word as it stands now, and keeps what it
+   * read while the track has none (`trackShows`). Called wherever the track
+   * may have something new to say; taking a track is not one of them, so
+   * the tags stay as they were until its element answers.
+   */
+  function show() {
+    shown = trackShows(track?.id ?? null, says(), shown);
+  }
+
+  /**
+   * The element has something to say about playing: it was asked to, it
+   * can, it is. Take its word as it stands now, show it and pass it on. A
+   * track resumed has begun, and is playing the moment it is asked; one just
+   * handed over is playing when the element has opened it. Until then the
+   * display stays as it was, and so does the channel while the track has it,
+   * so one that will not open is never playing, and from one track to the
+   * next there is no pause on the way in.
+   */
+  function heard() {
+    show();
+    push();
+    tell();
+  }
+
+  /**
+   * Tell every window which track Main holds, and whether it is playing, so
+   * the library's and the playlist's rows can light up. The track is told at
+   * once, playing or not: the EQ window brings that track's own EQ (#121),
+   * and should have it before the sound starts.
+   */
+  function tell() {
+    emit("player:now", { id: track?.id ?? null, playing: says() === "playing" }).catch(() => {});
+  }
+
+  /**
+   * Mirror into Rust so the control channel answers `status` truthfully.
+   * Nothing is said while the element is still opening the track.
+   */
   function push() {
+    const state = says();
+    if (state) report(state);
+  }
+
+  /**
+   * The report itself. `started` goes with the one made as a track that has
+   * not begun is asked to play (`askSays`): on it the mirror gives the track
+   * the channel a video has, and hears nothing if the track has it already
+   * (D214).
+   */
+  function report(state: PlayState, started = false) {
     invoke("report_state", {
       state: {
-        state: !track || stopped ? "stopped" : audio.paused ? "paused" : "playing",
+        state,
         kind: "audio",
         media_id: track?.id ?? null,
         title: track?.title ?? null,
@@ -277,6 +410,7 @@
         pos_s: pos,
         volume: vol,
       },
+      started,
     }).catch(() => {});
   }
 
@@ -291,24 +425,42 @@
     error = missing
       ? "Can't open this file. Moved or deleted?"
       : `Playback failed (${audio.error?.message || code || "unknown"})`;
-    playing = false;
-    push();
-    tell();
+    // An element that failed is paused here, not left to the engine. Nothing
+    // in the spec pauses it: Edge does, for an element in the document, a
+    // moment after this event, and one outside a document stays `paused ===
+    // false` for good. The toggle read `paused` when this was written, and
+    // left as it was a failed track toggled to a silent pause where it
+    // should be tried again. It goes by what the track says now
+    // (`toggleStep`, D214), which is paused for a failed element either way;
+    // the element is paused all the same, so that `paused` is true of a
+    // track that makes no sound for whatever else reads it, and its `pause`
+    // event tells the graph to let go of the device (#88).
+    audio.pause();
+    // Paused, with whatever the channel is: a track that failed before it
+    // began took it when it was started (`askSays`, D214), so Play is the
+    // retry (D209); one the person has left for a video since takes nothing
+    // back by failing late.
+    heard();
     // The library is where the click came from and where the row is; it
     // shows the same words with the way out beside them (#78).
     if (missing) {
-      const id = track.id;
-      emitTo("library", "player:missing", { id, title: track.title }).catch(() => {});
-      // A file on a drive that is out is away, not gone (D143): say where,
-      // and take back the offer to remove it.
-      invoke<string | null>("track_drive_out", { id })
-        .then((drive) => {
-          if (!drive || track?.id !== id) return;
-          missing = false;
-          error = `On ${drive}, which isn't plugged in`;
-        })
-        .catch(() => {});
+      emitTo("library", "player:missing", { id: track.id, title: track.title }).catch(() => {});
+      nameDrive(track.id);
     }
+  }
+
+  /**
+   * A file on a drive that is out is away, not gone (D143): say where, and
+   * take back the offer to remove it.
+   */
+  function nameDrive(id: number) {
+    invoke<string | null>("track_drive_out", { id })
+      .then((drive) => {
+        if (!drive || track?.id !== id) return;
+        missing = false;
+        error = `On ${drive}, which isn't plugged in`;
+      })
+      .catch(() => {});
   }
 
   /** Let go of the track: the library removed it (#78), here or from its own window. */
@@ -316,22 +468,24 @@
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
+    handed = null;
     track = null;
     error = null;
     missing = false;
     stopped = true;
-    playing = false;
     pos = 0;
     dur = 0;
-    push();
-    tell();
+    heard();
   }
 
   function removeMissing() {
     if (!track) return;
-    invoke("remove_from_library", { id: track.id })
-      .then(unload)
-      .catch((e) => (error = String(e)));
+    const id = track.id;
+    // The drive is asked first, and another track may be on by the time it
+    // has answered (D218): that one is not let go of.
+    invoke("remove_from_library", { id })
+      .then(() => track?.id === id && unload())
+      .catch((e) => track?.id === id && (error = String(e)));
   }
 
   $effect(() => {
@@ -354,13 +508,14 @@
         target: { kind: "WebviewWindow", label: "main" },
       }),
       listen<Track>("player:load", (e) => load(e.payload)),
-      // The library removed a row (#78); if it is the one loaded here, let go.
+      // The library removed a row (#78), or was handed back a track whose row
+      // had already gone (D209); if it is the one loaded here, let go.
       listen<number>("player:removed", (e) => {
         if (track?.id === e.payload) unload();
       }, { target: { kind: "WebviewWindow", label: "main" } }),
       // The library opened a video (D69), or clicked the row that is playing.
       listen("player:pause", () => pause()),
-      listen("player:toggle", () => (audio.paused ? play() : pause())),
+      listen("player:toggle", () => toggle()),
       listen<EqState>("eq:set", (e) => {
         eq = e.payload;
         graph?.applyEq(eq);
@@ -381,7 +536,7 @@
           const { cmd, arg } = e.payload;
           if (cmd === "play") play();
           else if (cmd === "pause") pause();
-          else if (cmd === "toggle") audio.paused ? play() : pause();
+          else if (cmd === "toggle") toggle();
           else if (cmd === "stop") stop();
           else if (cmd === "next") step(1);
           else if (cmd === "prev") step(-1);
@@ -490,7 +645,7 @@
     elapsedMinutes: String(Math.floor(uiPos / 60)).padStart(2, " "),
     elapsedSeconds: String(Math.floor(uiPos % 60)).padStart(2, "0"),
     // The strip is the one line the window has, so the error takes it (#43).
-    trackTitle: error ?? title,
+    trackTitle: wrong ?? title,
     position: uiDur > 0 ? uiPos / uiDur : 0,
     volume: uiVol,
     volumePercent: Math.round(uiVol * 100),
@@ -562,9 +717,9 @@
     >
     <button class="sb" onpointerdown={eat} onclick={() => step(1)} title="Next">▶▶</button>
     <span class="sep"></span>
-    <span class="stext" class:err={!!error}>
-      {#if error}
-        {error}
+    <span class="stext" class:err={!!wrong}>
+      {#if wrong}
+        {wrong}
       {:else if shadeMarquee}
         <span class="scroll" style:animation-duration="{title.length * 0.35}s">
           {title}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;{title}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;
@@ -604,7 +759,7 @@
         ? "Scope. Click for off"
         : `Off. Click for ${component === "kaleidoscope" ? "kaleidoscope" : "spectrum"}`}
   >
-    {#if error}
+    {#if wrong}
       <img class="oops" src={cooler} alt="" draggable="false" />
     {:else if visMode === "bars" && component === "kaleidoscope"}
       <Kaleidoscope
@@ -631,7 +786,7 @@
   <!-- The whole message on hover: the strip is one line and most errors are
        longer than it. The CSS strip always offered this; it came back with
        the error's move into the skin's slot. -->
-  <span class="errline" title={error}>{error}</span>
+  <span class="errline" title={wrong}>{wrong}</span>
   {#if missing && track}
     <button class="act" onpointerdown={eat} onclick={removeMissing} title="Remove from the library">
       remove
@@ -644,7 +799,7 @@
   title="MAIN"
   {shade}
   {binds}
-  slots={error ? { vis, trackTitle: strip } : { vis }}
+  slots={wrong ? { vis, trackTitle: strip } : { vis }}
   onaction={action}
   onslide={slide}
   onradar={(r) => (radarSaid = r)}
@@ -673,22 +828,33 @@
   crossorigin="anonymous"
   hidden
   onplay={() => {
-    playing = true;
     // One transport (D69), on the element's own event so it holds for
     // every way of starting: this window's button, the pipe, a key. The
     // library's row click already did this; this window's play did not,
     // and a video kept running under a resumed track.
     emitTo("video", "hp://pause").catch(() => {});
-    push();
-    tell();
+    // Where the engine has the media keys (Linux, D231), a key starts the
+    // element itself, and `ensureGraph` is never asked. The pause before it
+    // had set the graph to let go of the device (#88): two seconds after
+    // that pause the sound and the clock stood still, with Main saying that
+    // it plays.
+    graph?.resume().catch(() => {});
+    // Such a key can start a stopped track too, which then plays, and says so.
+    // Not on a `play` that a Stop has overtaken: the element is paused by then.
+    if (track && !audio.paused) stopped = false;
+    // `play` is the asking, and comes before a file just handed over has
+    // been opened. Whether the track is playing is the element's to say.
+    heard();
   }}
+  onplaying={heard}
+  oncanplay={heard}
   onpause={() => {
-    playing = false;
     // Pause, stop, ended, unload: every way of going quiet ends here, so
-    // this is where the graph is told to let go of the device (#88).
+    // this is where the graph is told to let go of the device (#88). Only an
+    // unload may not: emptying the element drops its `pause`, and the graph
+    // listens for that itself.
     graph?.idle();
-    push();
-    tell();
+    heard();
   }}
   onended={() => {
     // Not step(1): an ending is not a press of Next, and only an ending
@@ -697,7 +863,10 @@
   }}
   ontimeupdate={() => {
     pos = audio.currentTime;
-    push();
+    // A tick of the clock while nothing has said playing may be the first
+    // the element says of it: an engine owes no order to its events.
+    if (playing) push();
+    else heard();
   }}
   ondurationchange={() => {
     if (Number.isFinite(audio.duration)) dur = audio.duration;

@@ -108,6 +108,13 @@ export class AudioGraph {
       node = next;
     }
     node.connect(this.ctx.destination);
+
+    // Emptied with its track removed, the element drops the `pause` it was
+    // about to send, so Main never hears that it went quiet (#88). One
+    // emptied to take the next track has a source by the time it says so.
+    el.addEventListener("emptied", () => {
+      if (!el.hasAttribute("src")) this.idle();
+    });
   }
 
   /**
@@ -148,9 +155,20 @@ export class AudioGraph {
     }
   }
 
-  /** The slider's 0..1, ramped like the EQ so a drag does not zipper. */
+  /**
+   * The slider's 0..1, ramped like the EQ so a drag does not zipper. Once an
+   * idle has suspended the context (#88) its clock stands still: a ramp would
+   * wait for the next play and begin it at the old loudness. Nothing is heard
+   * then, so the gain is set at once.
+   */
   setVolume(v: number): void {
-    this.volume.gain.setTargetAtTime(clampVolume(v), this.ctx.currentTime, RAMP_S);
+    const { gain } = this.volume;
+    if (this.ctx.state === "running" && !this.suspending) {
+      gain.setTargetAtTime(clampVolume(v), this.ctx.currentTime, RAMP_S);
+      return;
+    }
+    gain.cancelScheduledValues(0);
+    gain.value = clampVolume(v);
   }
 
   /** Push an EQ state into the chain. Off means every stage at unity. */

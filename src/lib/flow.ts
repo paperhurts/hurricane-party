@@ -4,7 +4,7 @@
 // played a moment ago streams outward in trails. Drawn on the GPU in the
 // skin's analyser ramp (D36), so it wears what Main wears.
 
-import { compile, drawFull, FULL_VS, fullTriangle, glOf, type Visual } from "./gl";
+import { compile, drawFull, FULL_VS, fullTriangle, glOf, within, type Visual } from "./gl";
 import { autoGain, bassOf, Pulse, rgbOf, type VisualsFrame } from "./visualsframe";
 
 // The last frame drawn back in: zoomed, turned, swirled, softened and
@@ -16,7 +16,7 @@ in vec2 uv;
 uniform sampler2D prev;
 uniform float zoom;
 uniform float rot;
-uniform float t;
+uniform vec2 sway;
 uniform float decay;
 uniform float swirl;
 uniform vec2 aspect;
@@ -26,7 +26,7 @@ void main() {
   vec2 p = (uv - 0.5) * aspect;
   float c = cos(rot), s = sin(rot);
   p = mat2(c, s, -s, c) * p / zoom;
-  p += swirl * vec2(sin(p.y * 5.0 + t * 0.6), cos(p.x * 5.0 - t * 0.45));
+  p += swirl * vec2(sin(p.y * 5.0 + sway.x), cos(p.x * 5.0 - sway.y));
   vec2 q = p / aspect + 0.5;
   if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) {
     color = vec4(0.0, 0.0, 0.0, 1.0);
@@ -184,7 +184,7 @@ export class Flow implements Visual {
     gl.uniform1i(u("prev"), 0);
     gl.uniform1f(u("zoom"), Math.pow(zoom, k));
     gl.uniform1f(u("rot"), rot * k);
-    gl.uniform1f(u("t"), t);
+    gl.uniform2f(u("sway"), within(t * 0.6, Math.PI * 2), within(t * 0.45, Math.PI * 2));
     gl.uniform1f(u("decay"), Math.pow(decay, k));
     gl.uniform1f(u("swirl"), (this.calm ? 0.0005 : 0.0015 + 0.002 * energy) * k);
     gl.uniform2f(u("aspect"), aspect[0], aspect[1]);

@@ -337,6 +337,22 @@ pub struct Imported {
     pub cut_short: Vec<String>,
 }
 
+/// A file that was picked, by its path, and what reading it gave.
+pub type PickedFile = (String, Result<(Vec<FilePreset>, usize), EqfError>);
+
+/// Read and parse every file, for `import`. Apart from it, because the files
+/// can be on any drive and the database is held while presets are saved
+/// (D218).
+pub fn read_all(paths: Vec<String>) -> Vec<PickedFile> {
+    paths
+        .into_iter()
+        .map(|p| {
+            let got = read(Path::new(&p));
+            (p, got)
+        })
+        .collect()
+}
+
 /// Import every preset in every file. A file that fails is reported and the
 /// rest go on; a preset with no name takes the file's.
 ///
@@ -345,17 +361,17 @@ pub struct Imported {
 /// already, so a preset with a shipped name and the same values is left out;
 /// one with a shipped name and different values keeps its file's name
 /// beside its own, `Rock (winamp)`, so both can be told apart.
-pub fn import(conn: &Connection, paths: &[String], shipped: &[Shipped]) -> Imported {
+pub fn import(conn: &Connection, files: &[PickedFile], shipped: &[Shipped]) -> Imported {
     let mut out = Imported::default();
-    for p in paths {
+    for (p, got) in files {
         let path = Path::new(p);
         let file = path
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_else(|| p.clone());
-        match read(path) {
+        match got {
             Ok((presets, partial)) => {
-                if partial > 0 {
+                if *partial > 0 {
                     out.cut_short.push(file.clone());
                 }
                 let stem = path
@@ -398,6 +414,10 @@ pub fn import(conn: &Connection, paths: &[String], shipped: &[Shipped]) -> Impor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn import(conn: &Connection, paths: &[String], shipped: &[Shipped]) -> Imported {
+        super::import(conn, &read_all(paths.to_vec()), shipped)
+    }
 
     fn record(name: &str, values: [u8; 11]) -> Vec<u8> {
         let mut r = vec![0u8; NAME_LEN];

@@ -29,6 +29,13 @@ use crate::pack::Pack;
 use crate::perch::{self, Ledge};
 use hp_control::{LayoutInfo, WindowRect};
 
+/// A moment on his clock, in seconds since he started. `f64`, because he is
+/// left running for weeks: seconds in an `f32` go in steps of 1/16 past six
+/// days, so a 30 Hz tick runs his clock at nearly twice the speed, and at twelve
+/// days a tick adds nothing and his clock stops, with everything he was
+/// waiting for. A length of time is a few seconds and stays an `f32`.
+type Moment = f64;
+
 /// Nothing playing for this long and he curls up.
 pub const SLEEP_AFTER: f32 = 30.0;
 /// How long he stands between walks, at random within.
@@ -75,13 +82,13 @@ pub const UNDERFOOT: i32 = 2;
 /// its left edge, which is where he comes back when it does (D166).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
-    Idle { until: f32 },
+    Idle { until: Moment },
     Walk { to: f32 },
     Dance,
     Sleep,
     Air { vy: f32, floor: bool },
-    Landing { until: f32 },
-    Pet { until: f32 },
+    Landing { until: Moment },
+    Pet { until: Moment },
     Carry,
     Minimised { along: i32 },
 }
@@ -163,21 +170,21 @@ pub struct Brain {
     feet: (f32, f32),
     left: bool,
     mode: Mode,
-    since: f32,
-    clock: f32,
-    quiet_since: Option<f32>,
+    since: Moment,
+    clock: Moment,
+    quiet_since: Option<Moment>,
     /// Steps danced, which is the dance frame; when the last was taken; when
     /// the player last found a beat; the gaps between its latest beats.
     steps: u32,
-    last_step: f32,
-    last_beat: f32,
+    last_step: Moment,
+    last_beat: Moment,
     gaps: Vec<f32>,
     /// `None` on a floor or in the air.
     under: Option<Under>,
     placed: bool,
     grab: Option<Grab>,
     /// When the OS first said something was in front of his window.
-    covered_since: Option<f32>,
+    covered_since: Option<Moment>,
     rng: u64,
 }
 
@@ -201,7 +208,7 @@ impl Brain {
             quiet_since: Some(0.0),
             steps: 0,
             last_step: 0.0,
-            last_beat: f32::NEG_INFINITY,
+            last_beat: Moment::NEG_INFINITY,
             gaps: Vec::new(),
             under: None,
             placed: false,
@@ -256,7 +263,7 @@ impl Brain {
                 Some(_) if !matches!(self.mode, Mode::Air { .. }) => {
                     self.wake();
                     self.set(Mode::Pet {
-                        until: self.clock + PET_FOR,
+                        until: self.after(PET_FOR),
                     });
                 }
                 _ => {}
@@ -318,8 +325,18 @@ impl Brain {
         (self.feet.0.round() as i32, self.feet.1.round() as i32)
     }
 
+    /// The moment `secs` from now.
+    fn after(&self, secs: f32) -> Moment {
+        self.clock + Moment::from(secs)
+    }
+
+    /// How long ago `t` was.
+    fn ago(&self, t: Moment) -> f32 {
+        (self.clock - t) as f32
+    }
+
     pub fn step(&mut self, dt: f32, w: &World) {
-        self.clock += dt;
+        self.clock += Moment::from(dt);
         if w.beat {
             self.heard_beat();
         }
@@ -369,7 +386,7 @@ impl Brain {
         } else if grounded && self.under.is_some() && w.seen.covered {
             // Another window in front of his: he is standing on nothing.
             let since = *self.covered_since.get_or_insert(self.clock);
-            if self.clock - since >= COVERED_FOR {
+            if self.ago(since) >= COVERED_FOR {
                 self.startle(w, true);
             }
         } else {
@@ -399,7 +416,7 @@ impl Brain {
             }
             Mode::Sleep => {}
             Mode::Idle { until } => {
-                let quiet = self.quiet_since.map(|t| self.clock - t).unwrap_or(0.0);
+                let quiet = self.quiet_since.map(|t| self.ago(t)).unwrap_or(0.0);
                 if quiet >= SLEEP_AFTER {
                     self.set(Mode::Sleep);
                 } else if self.clock >= until {
@@ -458,7 +475,7 @@ impl Brain {
     /// A beat from the player: a step, unless he has just taken this one on
     /// his own, and a gap for the groove.
     fn heard_beat(&mut self) {
-        let gap = self.clock - self.last_beat;
+        let gap = self.ago(self.last_beat);
         if (GAP_RANGE.0..=GAP_RANGE.1).contains(&gap) {
             if self.gaps.len() == GAPS {
                 self.gaps.remove(0);
@@ -466,7 +483,7 @@ impl Brain {
             self.gaps.push(gap);
         }
         self.last_beat = self.clock;
-        if self.clock - self.last_step >= SAME_BEAT {
+        if self.ago(self.last_step) >= SAME_BEAT {
             self.steps = self.steps.wrapping_add(1);
         }
         self.last_step = self.clock;
@@ -477,10 +494,10 @@ impl Brain {
     /// so the groove does not drift.
     fn keep_groove(&mut self) {
         let every = self.groove();
-        if self.clock - self.last_step >= every {
+        if self.ago(self.last_step) >= every {
             self.steps = self.steps.wrapping_add(1);
-            self.last_step += every;
-            if self.clock - self.last_step >= every {
+            self.last_step += Moment::from(every);
+            if self.ago(self.last_step) >= every {
                 self.last_step = self.clock;
             }
         }
@@ -504,8 +521,9 @@ impl Brain {
         t
     }
 
-    fn rest(&mut self) -> f32 {
-        self.clock + IDLE_FOR.0 + self.rand() * (IDLE_FOR.1 - IDLE_FOR.0)
+    fn rest(&mut self) -> Moment {
+        let secs = IDLE_FOR.0 + self.rand() * (IDLE_FOR.1 - IDLE_FOR.0);
+        self.after(secs)
     }
 
     /// xorshift64*: enough to pick a moment and a place, and seedable in tests.
@@ -632,7 +650,7 @@ impl Brain {
                 self.feet.1 = l.y as f32;
                 self.under = self.window_under(w);
                 self.set(Mode::Landing {
-                    until: self.clock + LANDING,
+                    until: self.after(LANDING),
                 });
                 return;
             }
@@ -646,7 +664,7 @@ impl Brain {
                     self.feet = (x.clamp(f.x0, f.x1 - 1) as f32, f.y as f32);
                     self.under = None;
                     self.set(Mode::Landing {
-                        until: self.clock + LANDING,
+                        until: self.after(LANDING),
                     });
                     return;
                 }
@@ -665,9 +683,9 @@ fn last(pack: &Pack, state: &str) -> u32 {
     *pack.state(state).frames.last().expect("a state has frames")
 }
 
-fn timed(pack: &Pack, state: &str, t: f32) -> u32 {
+fn timed(pack: &Pack, state: &str, t: Moment) -> u32 {
     let s = pack.state(state);
-    let n = (t.max(0.0) * s.fps.unwrap_or(4.0)) as usize;
+    let n = (t.max(0.0) * Moment::from(s.fps.unwrap_or(4.0))) as usize;
     if s.looping {
         s.frames[n % s.frames.len()]
     } else {
@@ -1316,5 +1334,102 @@ mod tests {
         s.brain.hand(Hand::Down(583, 500), HANG);
         s.brain.hand(Hand::Move(583, 520), HANG);
         assert_eq!(s.brain.state(), "carry", "caught");
+    }
+
+    /// Two times to look at him: at a week a clock of `f32` seconds runs at nearly
+    /// twice the speed, and at six weeks it has long stopped.
+    const DAYS_IN: [u32; 2] = [7, 42];
+
+    /// Him with `days` on his clock already, awake and just gone quiet.
+    fn days_in(days: u32, layout: LayoutInfo) -> Sim {
+        let mut s = Sim::new(layout);
+        s.brain.clock = days as Moment * 86_400.0;
+        s.brain.quiet_since = Some(s.brain.clock);
+        s
+    }
+
+    #[test]
+    fn weeks_in_he_still_walks_and_falls_asleep_when_he_should() {
+        for days in DAYS_IN {
+            let mut s = days_in(days, one_window());
+            let mut walked = false;
+            for _ in 0..SLEEP_AFTER as u32 - 1 {
+                s.run(1.0, None);
+                walked |= s.brain.state() == "walk";
+                assert_ne!(s.brain.state(), "sleep", "day {days}: too soon");
+            }
+            assert!(walked, "day {days}: a walk within the first half minute");
+            s.run(20.0, None);
+            assert_eq!(s.brain.state(), "sleep", "day {days}");
+        }
+    }
+
+    #[test]
+    fn weeks_in_a_landing_and_a_pet_still_end_when_they_should() {
+        for days in DAYS_IN {
+            let mut s = days_in(days, one_window());
+            s.run(0.1, None);
+            s.layout = layout(vec![win("main", 540, 400, 275, 116)]);
+            s.run(0.05, None);
+            assert_eq!(s.brain.state(), "startle", "day {days}: a nudge");
+            s.run(1.0 + LANDING, None);
+            assert_eq!(s.brain.state(), "idle", "day {days}: landed, standing");
+            assert_eq!(s.brain.feet(), (583, 400));
+
+            s.brain.hand(Hand::Down(583, 370), HANG);
+            s.brain.hand(Hand::Up(583, 370), HANG);
+            s.run(PET_FOR - 0.2, None);
+            assert_eq!(s.brain.state(), "pet", "day {days}: not over yet");
+            s.run(0.4, None);
+            assert_eq!(s.brain.state(), "idle", "day {days}: over");
+        }
+    }
+
+    #[test]
+    fn weeks_in_he_still_dances_on_the_beat_and_keeps_the_groove_between() {
+        for days in DAYS_IN {
+            let mut s = days_in(days, one_window());
+            s.playing = true;
+            s.run(10.0, Some(0.5));
+            let got = s.brain.steps;
+            assert!((19..=21).contains(&got), "day {days}: 20 beats, {got}");
+            s.run(5.0, None);
+            let own = s.brain.steps - got;
+            assert!((9..=11).contains(&own), "day {days}: 5 s, {own} steps");
+        }
+    }
+
+    #[test]
+    fn weeks_in_a_window_in_front_of_his_still_lets_him_down() {
+        for days in DAYS_IN {
+            let mut s = days_in(days, main_over_the_library());
+            s.run(0.1, None);
+            s.seen.covered = true;
+            s.run(COVERED_FOR - 0.1, None);
+            assert_eq!(s.brain.state(), "idle", "day {days}: it may be passing");
+            s.run(0.2, None);
+            assert_eq!(s.brain.state(), "startle", "day {days}");
+            s.seen.covered = false;
+            s.run(2.0 + LANDING, None);
+            assert_eq!(s.brain.feet(), (583, 1032), "day {days}: on the floor");
+            assert_eq!(s.brain.state(), "idle", "day {days}");
+        }
+    }
+
+    #[test]
+    fn weeks_in_his_frames_still_turn() {
+        let pack = captain();
+        for days in DAYS_IN {
+            let mut s = days_in(days, one_window());
+            s.run(0.1, None);
+            s.brain.set(Mode::Sleep);
+            let mut cells = std::collections::HashSet::new();
+            for _ in 0..40 {
+                s.run(0.1, None);
+                cells.insert(s.brain.pose(&pack).cell);
+            }
+            let all = &pack.state("sleep").frames;
+            assert_eq!(cells.len(), all.len(), "day {days}: {cells:?}");
+        }
     }
 }

@@ -14,9 +14,7 @@ use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
-use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 use crate::bond::{self, Bond, Edge, Layout, Px, Rect, WindowGraph, WindowId};
 use crate::platform::{self, NativeWindow};
@@ -100,6 +98,15 @@ pub fn edge_from_str(name: &str) -> Option<Edge> {
 /// touch it are live splitters. Everywhere else the seam is a move handle.
 pub fn is_resizable(id: WindowId) -> bool {
     id == PLAYLIST
+}
+
+/// D199: a window that can resize right now. A shaded one cannot: its strip
+/// is the height the shade gave it, as the corner grip already holds
+/// (`resize_start`), so a seam beside it is a move handle (D35). A splitter
+/// there used to hold the strip to the playlist's minimum on its first frame,
+/// growing it up and pushing everything above it off the top of the screen.
+fn can_resize(state: &WmState, id: WindowId) -> bool {
+    is_resizable(id) && !state.shaded.contains(&id)
 }
 
 // ---- monitors ---------------------------------------------------------------
@@ -273,10 +280,26 @@ pub struct WmState {
     pub reconciles: BTreeMap<WindowId, Vec<std::time::Instant>>,
     /// Set for the duration of a corner-grip resize of the playlist.
     pub resize: Option<ResizeState>,
-    /// #86: the group is in the taskbar because Main's minimise put it there.
-    /// The display watchdog (D57) reads "minimised" as "display lost" and
-    /// would restore it two seconds later; this is how it tells the two apart.
+    /// #86: the group is in the taskbar because the person put it there, with
+    /// Main's minimise or by minimising Main any other way (D224). The display
+    /// watchdog (D57) reads "minimised" as "display lost" and would restore it
+    /// two seconds later; this is how it tells the two apart.
     pub minimized: bool,
+    /// D224: when the displays were last found changed. Windows minimises what
+    /// was on a display it lost, and may do it after the change is seen.
+    pub displays_changed: Option<std::time::Instant>,
+    /// D224: Main has been seen up since then. Until it has, what is down is
+    /// down for the change.
+    pub up_since: bool,
+    /// D224: when the watchdog took Main being minimised for the person's
+    /// doing. A display found gone a moment later says otherwise.
+    pub taken_down: Option<std::time::Instant>,
+    /// D224: windows off on their own that went down with the group, Win+M
+    /// being for every window there is. They stay down with it too.
+    pub down_too: BTreeSet<WindowId>,
+    /// D182: the satellites a minimise hid, where it could not minimise them.
+    /// Those it shows again, and not one the person had hidden (D109).
+    pub put_away: BTreeSet<WindowId>,
 }
 
 /// A title-bar drag in flight.
@@ -597,29 +620,28 @@ pub fn build_classic_windows(app: &AppHandle) -> tauri::Result<()> {
     let p = platform::platform();
 
     for id in CLASSIC.iter() {
-        let win =
-            WebviewWindowBuilder::new(app, label_of(*id), WebviewUrl::App(entry_of(*id).into()))
-                .title(format!("hurricane-party — {}", label_of(*id)))
-                .decorations(false)
-                .shadow(false)
-                // D43: EVERY classic window is resizable(false), the playlist
-                // included, even though the app does resize it. An undecorated
-                // resizable window gets an invisible TAURI_DRAG_RESIZE_WINDOW
-                // helper ~8 physical px wide that hit-tests ABOVE the webview —
-                // sitting exactly on top of the bond seam, which is precisely
-                // where D35 puts the splitter. It ate every click in the spike
-                // and nearly cost us the signature interaction. set_size() still
-                // works, which is how the playlist resizes at all.
-                .resizable(false)
-                // D59: skipTaskbar + undecorated + minimized is unrecoverable,
-                // and these windows are undecorated permanently. Main keeps its
-                // taskbar button as the OS-level escape hatch; the other two are
-                // satellites and follow it. Deliberate deviation from the spike,
-                // which skipped the taskbar for all three and had no way back.
-                .skip_taskbar(*id != MAIN)
-                .disable_drag_drop_handler()
-                .visible(false)
-                .build()?;
+        let win = crate::webview::window(app, label_of(*id), entry_of(*id))
+            .title(format!("hurricane-party — {}", label_of(*id)))
+            .decorations(false)
+            .shadow(false)
+            // D43: EVERY classic window is resizable(false), the playlist
+            // included, even though the app does resize it. An undecorated
+            // resizable window gets an invisible TAURI_DRAG_RESIZE_WINDOW
+            // helper ~8 physical px wide that hit-tests ABOVE the webview —
+            // sitting exactly on top of the bond seam, which is precisely
+            // where D35 puts the splitter. It ate every click in the spike
+            // and nearly cost us the signature interaction. set_size() still
+            // works, which is how the playlist resizes at all.
+            .resizable(false)
+            // D59: skipTaskbar + undecorated + minimized is unrecoverable,
+            // and these windows are undecorated permanently. Main keeps its
+            // taskbar button as the OS-level escape hatch; the other two are
+            // satellites and follow it. Deliberate deviation from the spike,
+            // which skipped the taskbar for all three and had no way back.
+            .skip_taskbar(*id != MAIN)
+            .disable_drag_drop_handler()
+            .visible(false)
+            .build()?;
 
         let r = seeded[id];
         // D192: where each display has its own scale, Windows is to judge the
@@ -671,7 +693,7 @@ pub fn build_classic_windows(app: &AppHandle) -> tauri::Result<()> {
         // whole classic window in it costs a webview for nothing -- and every
         // one of them would also try to listen for events it has no capability
         // to receive.
-        WebviewWindowBuilder::new(app, label, WebviewUrl::App("root.html".into()))
+        crate::webview::window(app, label, "root.html")
             .title(label)
             .decorations(false)
             .shadow(false)
@@ -728,6 +750,9 @@ fn own_built(app: &AppHandle) {
                 .iter()
                 .filter_map(|id| Some((handle(*id), *s.drawn_at.get(id)?)))
                 .collect(),
+            // The launch float is `register`'s and `confirm_layout`'s, once
+            // D58 has dropped the bonds the OS disagrees with (D196).
+            topmost: Vec::new(),
         }
     }; // D54: the lock is gone before any window call.
     apply_ownership(&plan);
@@ -786,6 +811,10 @@ pub fn show_classic_windows(app: &AppHandle) -> tauri::Result<()> {
             win.show()?;
         }
     }
+    // D196: shown, floated again. `register` floated a shaded Main's group
+    // while the windows were hidden, and the show rewrites their extended
+    // style. On X11 the handles are not read yet; `confirm_layout` floats.
+    refloat(app);
     // D58 needs the OS's answer, and on X11 there is none until the windows
     // are mapped, which is now, and asynchronously (D182). `register` left
     // the check for this moment; it runs off the main thread, which has to
@@ -854,23 +883,28 @@ fn confirm_layout(app: &AppHandle) {
             }
             s.layout.insert(*id, *got);
         }
-        let stale: Vec<(WindowId, WindowId)> = bond::violations(&s.graph, &s.layout)
-            .into_iter()
-            .map(|(b, why)| {
-                eprintln!(
-                    "wm: dropping bond {:?}-{:?}, the OS disagrees: {why}",
-                    b.a, b.b
-                );
-                b.pair()
-            })
-            .collect();
-        for (a, b) in stale {
-            s.graph.break_bond(a, b);
-        }
+        drop_disagreeing(&mut s);
         plan_ownership(&s, Some(MAIN))
     };
     apply_ownership(&plan);
     emit_state(app);
+}
+
+/// D58: drop every bond the layout the OS reported does not bear out.
+fn drop_disagreeing(s: &mut WmState) {
+    let stale: Vec<(WindowId, WindowId)> = bond::violations(&s.graph, &s.layout)
+        .into_iter()
+        .map(|(b, why)| {
+            eprintln!(
+                "wm: dropping bond {:?}-{:?}, the OS disagrees: {why}",
+                b.a, b.b
+            );
+            b.pair()
+        })
+        .collect();
+    for (a, b) in stale {
+        s.graph.break_bond(a, b);
+    }
 }
 
 /// Read the windows back out of the OS and seed the state from what is actually
@@ -957,23 +991,8 @@ pub fn register(app: &AppHandle) -> tauri::Result<()> {
             }
         }
         s.layout = layout;
-        let violations = if unanswered {
-            Vec::new()
-        } else {
-            bond::violations(&s.graph, &s.layout)
-        };
-        let stale: Vec<(WindowId, WindowId)> = violations
-            .into_iter()
-            .map(|(b, why)| {
-                eprintln!(
-                    "wm: dropping bond {:?}-{:?}, the OS disagrees: {why}",
-                    b.a, b.b
-                );
-                b.pair()
-            })
-            .collect();
-        for (a, b) in stale {
-            s.graph.break_bond(a, b);
+        if !unanswered {
+            drop_disagreeing(&mut s);
         }
         plan_ownership(&s, Some(MAIN))
     }; // D54: lock dropped here, before a single OS call.
@@ -1002,6 +1021,9 @@ pub struct OwnPlan {
     /// read-back judges against and puts a window back to (D193). The root
     /// is put at the scale the window is at, not this.
     pub scales: Vec<(NativeWindow, f64)>,
+    /// Every classic window that has a handle, and whether it floats (D61):
+    /// applied on every apply, after the owners and before the raise (D196).
+    pub topmost: Vec<(NativeWindow, bool)>,
 }
 
 /// D41 + D42. Give every connected component its own hidden root, then force the
@@ -1014,6 +1036,9 @@ pub struct OwnPlan {
 /// none of it can lift a window above another application's foreground window
 /// without stealing focus, which we will not do.
 pub fn plan_ownership(state: &WmState, active: Option<WindowId>) -> OwnPlan {
+    // Only before `register` has read the roots. On X11 they are three NONE
+    // handles, not none (D182): filtering those out here would silently stop
+    // every float on Linux (D196).
     if state.roots.is_empty() {
         return OwnPlan::default();
     }
@@ -1061,6 +1086,7 @@ pub fn plan_ownership(state: &WmState, active: Option<WindowId>) -> OwnPlan {
             .iter()
             .filter_map(|id| Some((state.handle(*id), *state.drawn_at.get(id)?)))
             .collect(),
+        topmost: floats(state),
     }
 }
 
@@ -1108,6 +1134,7 @@ pub trait OwnerOps {
     fn scale(&self, w: NativeWindow) -> Option<f64>;
     fn put(&self, w: NativeWindow, x: i32, y: i32, cx: i32, cy: i32) -> bool;
     fn deliver(&self, w: NativeWindow);
+    fn float(&self, w: NativeWindow, on: bool);
 }
 
 impl<T: platform::WindowPlatform + ?Sized> OwnerOps for T {
@@ -1128,6 +1155,9 @@ impl<T: platform::WindowPlatform + ?Sized> OwnerOps for T {
     }
     fn deliver(&self, w: NativeWindow) {
         self.pump(w);
+    }
+    fn float(&self, w: NativeWindow, on: bool) {
+        self.set_topmost(w, on);
     }
 }
 
@@ -1168,6 +1198,19 @@ fn apply_ownership_on<P: OwnerOps + ?Sized>(p: &P, plan: &OwnPlan) {
                 land(p, w, *r, now, to, &plan.monitors);
             }
         }
+    }
+    // D196: Main's group floats while Main is shaded (D61), on every apply
+    // and not only where an owner changed: on X11 no owner ever changes, and
+    // at a Windows launch `own_built` set them all. After the owners, so a
+    // window leaving the group is under its own root when it is sunk. Before
+    // the raise, because HWND_TOPMOST lifts a window to the top of the
+    // topmost band: after it, it would undo the touched-window-last order
+    // (D193). The raise re-stacks every window straight after, so a float
+    // re-asserted on a click changes nothing in the z-order. On X11 a window
+    // this process never floated is not sunk at all, since Mutter raises a
+    // window on any change of state (x11_impl's `FLOATED`).
+    for (w, on) in &plan.topmost {
+        p.float(*w, *on);
     }
     for w in &plan.raise {
         p.lift(*w);
@@ -1996,7 +2039,10 @@ pub fn edges_for(state: &WmState, id: WindowId) -> Edges {
         if !b.touches(id) {
             continue;
         }
-        let live = Some(bond::splitter_is_live(is_resizable(b.a), is_resizable(b.b)));
+        let live = Some(bond::splitter_is_live(
+            can_resize(state, b.a),
+            can_resize(state, b.b),
+        ));
         match (b.edge, b.a == id) {
             (Edge::Right, true) => e.right = live,
             (Edge::Right, false) => e.left = live,
@@ -2105,7 +2151,7 @@ pub fn splitter_start(app: &AppHandle, id: WindowId, edge: Edge) -> bool {
     let Some(b) = seam_on(&s, id, edge) else {
         return false;
     };
-    if !bond::splitter_is_live(is_resizable(b.a), is_resizable(b.b)) {
+    if !bond::splitter_is_live(can_resize(&s, b.a), can_resize(&s, b.b)) {
         return false;
     }
     begin_gesture(&mut s);
@@ -2134,50 +2180,56 @@ fn seam_on(state: &WmState, id: WindowId, edge: Edge) -> Option<Bond> {
 
 /// One splitter frame.
 pub fn splitter_move(app: &AppHandle) {
-    let cursor = platform::platform().cursor_pos();
-
-    let (layout, touched) = {
+    let p = platform::platform();
+    let (cursor, confine) = (p.cursor_pos(), p.confines_to_work_area());
+    let frame = {
         let state = app.state::<Wm>();
         let mut s = state.0.lock().unwrap();
-        let Some(sp) = s.splitter.clone() else {
-            return;
-        };
-
-        // D191: the seam moves in the steps of the window it resizes, at the
-        // scale that window's size is in.
-        let sized = if is_resizable(sp.bond.b) {
-            sp.bond.b
-        } else {
-            sp.bond.a
-        };
-        let scale = derived_scale(
-            &s,
-            sized,
-            scale_at(&s.monitors, cursor.0, cursor.1, s.scale),
-        );
-        let vertical = sp.bond.edge.is_vertical_seam();
-        let raw = if vertical { cursor.0 } else { cursor.1 };
-
-        // D40 again: recompute from the origin layout every frame. Applying the
-        // splitter to the *current* layout would compound its own rounding.
-        let mut layout = sp.origin_layout.clone();
-        let zoom = s.zoom();
-        let pos = quantize_seam(&layout, &sp.bond, raw, scale, zoom);
-        let min = if vertical {
-            bond::d40::physical(CHROME_W * zoom, scale)
-        } else {
-            bond::d40::physical(CHROME_H * zoom, scale)
-        };
-        bond::apply_splitter_in_graph(&mut layout, &s.graph, &sp.bond, pos, &is_resizable, min);
-        let touched = s.graph.component(sp.bond.a);
-        if grows_out(&s.layout, &layout, &touched, &s.monitors) {
-            return;
-        }
-        s.layout = layout.clone();
-        (layout, touched)
+        splitter_frame(&mut s, cursor, confine)
     };
+    if let Some((layout, touched)) = frame {
+        push_to_os(app, &layout, &touched);
+    }
+}
 
-    push_to_os(app, &layout, &touched);
+/// The layout with the seam where the pointer has it, and the windows that
+/// may have moved. `None` when no seam is held, or when the frame is refused
+/// and the edge stops where it is (`grows_out`).
+fn splitter_frame(
+    s: &mut WmState,
+    cursor: (Px, Px),
+    confine: bool,
+) -> Option<(Layout, Vec<WindowId>)> {
+    let sp = s.splitter.clone()?;
+
+    // D191: the seam moves in the steps of the window it resizes, at the
+    // scale that window's size is in.
+    let sized = if is_resizable(sp.bond.b) {
+        sp.bond.b
+    } else {
+        sp.bond.a
+    };
+    let scale = derived_scale(s, sized, scale_at(&s.monitors, cursor.0, cursor.1, s.scale));
+    let vertical = sp.bond.edge.is_vertical_seam();
+    let raw = if vertical { cursor.0 } else { cursor.1 };
+
+    // D40 again: recompute from the origin layout every frame. Applying the
+    // splitter to the *current* layout would compound its own rounding.
+    let mut layout = sp.origin_layout.clone();
+    let zoom = s.zoom();
+    let pos = quantize_seam(&layout, &sp.bond, raw, scale, zoom);
+    let min = if vertical {
+        bond::d40::physical(CHROME_W * zoom, scale)
+    } else {
+        bond::d40::physical(CHROME_H * zoom, scale)
+    };
+    bond::apply_splitter_in_graph(&mut layout, &s.graph, &sp.bond, pos, &is_resizable, min);
+    let touched = s.graph.component(sp.bond.a);
+    if grows_out(&s.layout, &layout, &touched, &s.monitors, zoom, confine) {
+        return None;
+    }
+    s.layout = layout.clone();
+    Some((layout, touched))
 }
 
 pub fn splitter_end(app: &AppHandle) {
@@ -2275,31 +2327,38 @@ pub fn resize_start(app: &AppHandle, id: WindowId) -> bool {
 
 /// One grip frame.
 pub fn resize_move(app: &AppHandle) {
-    let cursor = platform::platform().cursor_pos();
-    let (layout, id) = {
+    let p = platform::platform();
+    let (cursor, confine) = (p.cursor_pos(), p.confines_to_work_area());
+    let frame = {
         let state = app.state::<Wm>();
         let mut s = state.0.lock().unwrap();
-        let Some(r) = s.resize.clone() else {
-            return;
-        };
-        // D51: rendered geometry resolves from the window's own monitor;
-        // D191: the scale its size is in, where each display has its own.
-        let scale = derived_scale(
-            &s,
-            r.id,
-            scale_at(&s.monitors, r.origin.x, r.origin.y, s.scale),
-        );
-        let delta = (cursor.0 - r.origin_cursor.0, cursor.1 - r.origin_cursor.1);
-        let rect = resize_frame(r.origin, delta, r.w_free, r.h_free, scale, s.zoom());
-        let mut layout = s.layout.clone();
-        layout.insert(r.id, rect);
-        if grows_out(&s.layout, &layout, &s.graph.component(r.id), &s.monitors) {
-            return;
-        }
-        s.layout = layout;
-        (s.layout.clone(), r.id)
+        grip_frame(&mut s, cursor, confine)
     };
-    push_to_os(app, &layout, &[id]);
+    if let Some((layout, id)) = frame {
+        push_to_os(app, &layout, &[id]);
+    }
+}
+
+/// `splitter_frame`, for the playlist's corner grip.
+fn grip_frame(s: &mut WmState, cursor: (Px, Px), confine: bool) -> Option<(Layout, WindowId)> {
+    let r = s.resize.clone()?;
+    // D51: rendered geometry resolves from the window's own monitor;
+    // D191: the scale its size is in, where each display has its own.
+    let scale = derived_scale(
+        s,
+        r.id,
+        scale_at(&s.monitors, r.origin.x, r.origin.y, s.scale),
+    );
+    let delta = (cursor.0 - r.origin_cursor.0, cursor.1 - r.origin_cursor.1);
+    let rect = resize_frame(r.origin, delta, r.w_free, r.h_free, scale, s.zoom());
+    let mut layout = s.layout.clone();
+    layout.insert(r.id, rect);
+    let group = s.graph.component(r.id);
+    if grows_out(&s.layout, &layout, &group, &s.monitors, s.zoom(), confine) {
+        return None;
+    }
+    s.layout = layout;
+    Some((s.layout.clone(), r.id))
 }
 
 /// Release the grip: the bonds on the edges that stayed put may now span a
@@ -2335,22 +2394,27 @@ pub fn resize_end(app: &AppHandle) {
 /// The forcing raise afterwards is D42: ownership is applied lazily, so without
 /// it the z-order stays stale-but-plausible until the next click.
 pub fn demagnetize(app: &AppHandle, id: WindowId, edge: Edge) -> bool {
-    let (broke, plan) = {
+    let plan = {
         let state = app.state::<Wm>();
         let mut s = state.0.lock().unwrap();
-        let Some(b) = seam_on(&s, id, edge) else {
-            return false;
-        };
-        let broke = s.graph.break_bond(b.a, b.b);
-        let plan = plan_ownership(&s, Some(id));
-        (broke, plan)
+        break_seam(&mut s, id, edge)
+    }; // D54: lock dropped before any OS call.
+    let Some(plan) = plan else {
+        return false;
     };
-    if broke {
-        apply_ownership(&plan);
-        emit_state(app);
-        save_now(app);
-    }
-    broke
+    apply_ownership(&plan);
+    emit_state(app);
+    save_now(app);
+    true
+}
+
+/// Break the bond on `id`'s `edge`, and plan the ownership the two sides
+/// now need; None where there was no bond there to break.
+fn break_seam(s: &mut WmState, id: WindowId, edge: Edge) -> Option<OwnPlan> {
+    let b = seam_on(s, id, edge)?;
+    s.graph
+        .break_bond(b.a, b.b)
+        .then(|| plan_ownership(s, Some(id)))
 }
 
 // ---- windowshade -------------------------------------------------------------
@@ -2436,57 +2500,111 @@ pub fn topmost_set(state: &WmState) -> Vec<WindowId> {
     }
 }
 
+/// D196: `topmost_set` as the ownership plan carries it: every classic window
+/// that has a handle, and whether it floats, so an apply sinks a window that
+/// left the group as well as floating the ones in it. A window with no handle
+/// yet (X11 before `confirm_layout`) is left out.
+fn floats(state: &WmState) -> Vec<(NativeWindow, bool)> {
+    let on = topmost_set(state);
+    CLASSIC
+        .iter()
+        .map(|id| (state.handle(*id), on.contains(id)))
+        .filter(|(w, _)| !w.is_none())
+        .collect()
+}
+
+/// D196: the floats alone, for windows just shown again: a window shown again
+/// can only have lost one, and on Mutter a change of state also raises the
+/// window, so nothing is sunk, owned or raised.
+fn refloat_plan(state: &WmState) -> OwnPlan {
+    OwnPlan {
+        topmost: floats(state).into_iter().filter(|(_, on)| *on).collect(),
+        ..Default::default()
+    }
+}
+
+/// D196: float again what a show may have dropped: Windows rewrites a window's
+/// extended style as tao shows it, and EWMH has a window manager forget a
+/// withdrawn window's state.
+fn refloat(app: &AppHandle) {
+    let plan = refloat_plan(&app.state::<Wm>().0.lock().unwrap());
+    apply_ownership(&plan); // D54: the lock is gone.
+}
+
 /// Toggle windowshade on one window (D60).
 pub fn toggle_shade(app: &AppHandle, id: WindowId) {
-    let (layout, moved, topmost) = {
+    let confine = platform::platform().confines_to_work_area();
+    let (layout, moved, plan) = {
         let state = app.state::<Wm>();
         let mut s = state.0.lock().unwrap();
-
-        let shaded = !s.shaded.contains(&id);
-        if shaded {
-            // Remember the height to come back to before it is overwritten.
-            if let Some(h) = s.layout.get(&id).map(|r| r.h) {
-                s.unshaded_h.insert(id, h);
-            }
-            s.shaded.insert(id);
-        } else {
-            s.shaded.remove(&id);
-        }
-
-        let h = height_for(&s, id, shaded);
-        let graph = s.graph.clone();
-        let mut layout = s.layout.clone();
-        apply_shade(&mut layout, &graph, id, h);
-
-        // Everything in the component may have moved, plus the window itself.
-        let moved = s.graph.component(id);
-        // D182: a group that unshades past the work area's edge comes back
-        // inside it whole, rather than the window manager pushing one window.
-        if platform::platform().confines_to_work_area() {
-            let (dx, dy) = confine_clamp(&layout, &moved, &s.monitors);
-            bond::translate_group(&mut layout, &moved, dx, dy);
-        }
-        s.layout = layout.clone();
-        (layout, moved, topmost_set(&s))
+        shade(&mut s, id, confine)
     }; // D54: lock dropped before any OS call.
 
     push_to_os(app, &layout, &moved);
-
-    let p = platform::platform();
-    let handles: Vec<(NativeWindow, bool)> = {
-        let state = app.state::<Wm>();
-        let s = state.0.lock().unwrap();
-        CLASSIC
-            .iter()
-            .map(|id| (s.handle(*id), topmost.contains(id)))
-            .collect()
-    };
-    for (w, on) in handles {
-        p.set_topmost(w, on);
-    }
+    // D61 through the ownership plan, as every other change of group (D196).
+    apply_ownership(&plan);
 
     emit_state(app);
     save_now(app);
+}
+
+/// The shade toggled on `id`: the layout to push, the windows that moved,
+/// and the plan that floats or sinks Main's group (D61, D196).
+fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>, OwnPlan) {
+    let shaded = !s.shaded.contains(&id);
+    if shaded {
+        // Remember the height to come back to before it is overwritten.
+        if let Some(h) = s.layout.get(&id).map(|r| r.h) {
+            s.unshaded_h.insert(id, h);
+        }
+        s.shaded.insert(id);
+    } else {
+        s.shaded.remove(&id);
+    }
+
+    let h = height_for(s, id, shaded);
+    let graph = s.graph.clone();
+    let mut layout = s.layout.clone();
+    apply_shade(&mut layout, &graph, id, h);
+
+    // Everything in the component may have moved, plus the window itself.
+    let moved = s.graph.component(id);
+    let (dx, dy) = shade_clamp(
+        &s.layout,
+        &layout,
+        &moved,
+        &s.monitors,
+        s.zoom(),
+        shaded,
+        confine,
+    );
+    bond::translate_group(&mut layout, &moved, dx, dy);
+    s.layout = layout.clone();
+    (layout, moved, plan_ownership(s, Some(id)))
+}
+
+/// Where a shade toggle leaves the group it changed. An unshade grows the
+/// group down, so near the foot of a display it would grow past the work
+/// area. D182: where the window manager confines windows, the group comes
+/// back inside it whole, rather than the window manager pushing one window.
+/// D198: elsewhere, a group that was wholly inside the work area before an
+/// unshade is wholly inside it after, rising as far as it must; one already
+/// partly outside, which Windows allows, keeps every title bar within reach
+/// (D88) and is otherwise left where it was put.
+fn shade_clamp(
+    before: &Layout,
+    after: &Layout,
+    group: &[WindowId],
+    monitors: &[MonitorInfo],
+    zoom: f64,
+    shaded: bool,
+    confine: bool,
+) -> (Px, Px) {
+    if confine || (!shaded && confine_clamp(before, group, monitors) == (0, 0)) {
+        confine_clamp(after, group, monitors)
+    } else {
+        reach_clamp(after, group, monitors, zoom)
+    }
 }
 
 // ---- focus ------------------------------------------------------------------
@@ -2604,23 +2722,62 @@ pub fn player_down(app: &AppHandle) -> bool {
 /// Satellites first, Main last, so the taskbar animation is Main's. The way
 /// back is `watch_restore`: when the taskbar button (or Alt+Tab) brings Main
 /// up, the satellites come with it.
+///
+/// One the person has hidden (D109) is left as it is: Windows shows a window
+/// that is brought back, and this would bring it back with the rest.
 pub fn minimize_group(app: &AppHandle) {
+    let p = platform::platform();
     let members = {
+        let state = app.state::<Wm>();
+        let s = state.0.lock().unwrap();
+        minimize_plan(&s)
+    }; // D54: the lock is gone before any window is asked or touched.
+    let up: Vec<(WindowId, tauri::WebviewWindow)> = members
+        .into_iter()
+        .filter_map(|id| Some((id, app.get_webview_window(label_of(id))?)))
+        .filter(|(_, w)| w.is_visible().unwrap_or(true))
+        .collect();
+    // D182: where a window that skips the taskbar cannot be minimised
+    // (Mutter), the satellites are hidden instead, and come back with Main.
+    let hide = !p.minimises_taskbarless();
+    {
         let state = app.state::<Wm>();
         let mut s = state.0.lock().unwrap();
         s.minimized = true;
+        s.taken_down = None;
+        s.down_too.clear();
+        if hide {
+            let ids = up.iter().map(|(id, _)| *id);
+            s.put_away.extend(ids.filter(|id| *id != MAIN));
+        }
+    }
+    for (id, w) in up {
+        let _ = if hide && id != MAIN {
+            w.hide()
+        } else {
+            w.minimize()
+        };
+    }
+    watch_restore(app);
+}
+
+/// Main was minimised, and not with its own button (D224): the rest of its
+/// group follows it. The person has gone on to something else by now, so
+/// without activating anything, which `minimize` does on its way down.
+fn take_down(app: &AppHandle) {
+    let p = platform::platform();
+    let members = {
+        let state = app.state::<Wm>();
+        let s = state.0.lock().unwrap();
         minimize_plan(&s)
-    }; // D54: the lock is gone before any window is touched.
-       // D182: where a window that skips the taskbar cannot be minimised
-       // (Mutter), the satellites are hidden instead, and come back with Main.
-    let hide = !platform::platform().minimises_taskbarless();
-    for id in members {
-        if let Some(w) = app.get_webview_window(label_of(id)) {
-            let _ = if hide && id != MAIN {
-                w.hide()
-            } else {
-                w.minimize()
-            };
+    }; // D54: the lock is gone before any window is asked or touched.
+    for w in members
+        .into_iter()
+        .filter_map(|id| app.get_webview_window(label_of(id)))
+    {
+        let h = platform::handle_of(&w);
+        if w.is_visible().unwrap_or(true) && !p.is_minimized(h) {
+            p.show_minimized_no_activate(h);
         }
     }
     watch_restore(app);
@@ -2685,9 +2842,40 @@ fn restore_if_back(app: &AppHandle) {
     if !p.minimises_taskbarless() {
         show_hidden(app);
     }
-    app.state::<Wm>().0.lock().unwrap().minimized = false;
+    {
+        let state = app.state::<Wm>();
+        let mut s = state.0.lock().unwrap();
+        s.minimized = false;
+        s.taken_down = None;
+        s.down_too.clear();
+    }
     // D191: a reconcile the minimise turned away is owed now.
     reconcile_later(app);
+}
+
+/// The way back for a person who starts the app again (D217): every classic
+/// window that is in the taskbar comes out of it, by whichever road it went
+/// there. One that is switched off is hidden, and is left so. On the main
+/// thread. Where Main is up by now the flag is cleared here, not at the watch's
+/// next look: `raise_group` lifts nothing while it is set. On X11 it is not up
+/// yet, since the window manager has only been asked, so there the watch does
+/// the rest, as when Main comes back from the taskbar.
+pub fn restore_group(app: &AppHandle) {
+    let handles = {
+        let state = app.state::<Wm>();
+        let s = state.0.lock().unwrap();
+        CLASSIC.map(|id| (id, s.handle(id)))
+    }; // D54: the lock is gone before any window is touched.
+    let p = platform::platform();
+    for (id, w) in handles {
+        let on = app
+            .get_webview_window(label_of(id))
+            .is_some_and(|w| w.is_visible().unwrap_or(false));
+        if on && !w.is_none() && p.is_minimized(w) {
+            p.restore_no_activate(w);
+        }
+    }
+    restore_if_back(app);
 }
 
 /// Show the classic windows `minimize_group` hid (D182), where the model has
@@ -2697,9 +2885,9 @@ fn restore_if_back(app: &AppHandle) {
 /// as `confirm_layout` waits at startup. Off the main thread, which has to
 /// keep turning for the windows to map.
 fn show_hidden(app: &AppHandle) {
-    let shown: Vec<WindowId> = CLASSIC
-        .iter()
-        .copied()
+    let hid = std::mem::take(&mut app.state::<Wm>().0.lock().unwrap().put_away);
+    let shown: Vec<WindowId> = hid
+        .into_iter()
         .filter(|id| {
             app.get_webview_window(label_of(*id))
                 .is_some_and(|w| !w.is_visible().unwrap_or(true) && w.show().is_ok())
@@ -2766,8 +2954,11 @@ fn settle(app: &AppHandle, ids: Vec<WindowId>) {
     std::thread::spawn(move || settle_now(&app, &ids));
 }
 
-/// `settle`, on the calling thread, which must not be the main thread.
+/// `settle`, on the calling thread, which must not be the main thread. The
+/// windows settled were shown again, so a shaded Main's group is floated
+/// again after (D196).
 fn settle_now(app: &AppHandle, ids: &[WindowId]) {
+    let mut settled = false;
     for _ in 0..40 {
         let (layout, handles) = {
             let state = app.state::<Wm>();
@@ -2794,12 +2985,16 @@ fn settle_now(app: &AppHandle, ids: &[WindowId]) {
             .map(|(id, _)| *id)
             .collect();
         if off.is_empty() {
-            return;
+            settled = true;
+            break;
         }
         push_to_os(app, &layout, &off);
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    eprintln!("wm: the windows did not settle where the model has them");
+    if !settled {
+        eprintln!("wm: the windows did not settle where the model has them");
+    }
+    refloat(app);
 }
 
 /// The windows Main's minimise takes with it: its component, Main last.
@@ -3363,8 +3558,9 @@ pub fn set_double(app: &AppHandle, on: bool) {
     let (old_zoom, new_zoom) = if on { (1.0, 2.0) } else { (2.0, 1.0) };
     // D188: each window re-derived from the scale its size is in (D190), and
     // to the one it will be drawn at once grown or shrunk and kept in reach:
-    // a stack doubled on the seam at the foot of a display grows down, is
-    // lifted back up, and may land mostly on the other display. The scale
+    // a stack doubled at the foot of a display grows down and is lifted
+    // back up, and one that grew over a seam is kept on its own display
+    // (D200). The scale
     // under each window's top-left corner, as before, was neither. One push
     // (D191): what Windows makes of it, `reconcile` follows.
     let now = os_scales(app, &CLASSIC);
@@ -3430,9 +3626,81 @@ fn rezoom_settled(
             &|id, _| t.get(&id).copied().unwrap_or(s.scale),
             platform::platform().confines_to_work_area(),
         );
+        let l = keep_on_home_display(&s.layout, &l, &g, &s.monitors);
         let l = lift_onto_displays(&s.layout, &l, &g, &s.monitors, &|_| true);
         (l, (g, u))
     })
+}
+
+/// D200: a re-zoom keeps a group on the display it was on.
+///
+/// The owner's 1x to 2x in DISPLAY1's bottom-right corner, 5 px over the
+/// seam: the stack grew right from Main's corner, was judged mostly on
+/// DISPLAY2, took its 150 % and came out 825 wide astride the seam. So a
+/// group's home is the display holding the most of it before the re-zoom,
+/// and only where one display holds more than any other: a group split
+/// evenly across a seam has none and is left to D189. When the re-zoom
+/// carries more of the group off its home than was off it before, and the
+/// group fits in the home's work area, it is moved rigidly by the least
+/// that puts it wholly inside that area, so it is judged at the home's
+/// scale and no bond opens. A group too big for its home is left to D189.
+pub fn keep_on_home_display(
+    before: &Layout,
+    after: &Layout,
+    graph: &WindowGraph,
+    monitors: &[MonitorInfo],
+) -> Layout {
+    let overlap = |r: &Rect, n: &Rect| -> i64 {
+        let w = (r.right().min(n.right()) - r.x.max(n.x)).max(0) as i64;
+        let h = (r.bottom().min(n.bottom()) - r.y.max(n.y)).max(0) as i64;
+        w * h
+    };
+    // The share of the group's area off `home`, as a fraction, so a group
+    // that only grew in place reads the same as before.
+    let off = |l: &Layout, comp: &[WindowId], home: &Rect| -> f64 {
+        let (mut all, mut on) = (0i64, 0i64);
+        for r in comp.iter().filter_map(|id| l.get(id)) {
+            all += r.w as i64 * r.h as i64;
+            on += overlap(r, home);
+        }
+        if all == 0 {
+            0.0
+        } else {
+            (all - on) as f64 / all as f64
+        }
+    };
+    let mut out = after.clone();
+    let ids: Vec<WindowId> = after.keys().copied().collect();
+    for comp in graph.components(&ids) {
+        let held: Vec<i64> = monitors
+            .iter()
+            .map(|m| {
+                comp.iter()
+                    .filter_map(|id| before.get(id))
+                    .map(|r| overlap(r, &m.rect))
+                    .sum()
+            })
+            .collect();
+        let Some(&most) = held.iter().max() else {
+            continue;
+        };
+        if most == 0 || held.iter().filter(|a| **a == most).count() > 1 {
+            continue;
+        }
+        let home = monitors[held.iter().position(|a| *a == most).unwrap()];
+        if off(after, &comp, &home.rect) <= off(before, &comp, &home.rect) {
+            continue;
+        }
+        let Some(bounds) = bond::bounds(after, &comp) else {
+            continue;
+        };
+        if bounds.w > home.work.w || bounds.h > home.work.h {
+            continue;
+        }
+        let (dx, dy) = contain_translation(bounds, home.work);
+        bond::translate_group(&mut out, &comp, dx, dy);
+    }
+    out
 }
 
 /// D189: a group that a re-zoom grew off the displays is lifted back on.
@@ -3661,9 +3929,10 @@ pub fn is_reachable(r: Rect, monitors: &[MonitorInfo], title_h: Px, grab: Px) ->
 
 /// The rigid translation that brings every member of a group within reach
 /// (#101, D88), or (0, 0) when they all already are. Toward the display
-/// nearest the group, the choice the display rescue makes too. When a group
-/// is larger than the work area the top edge wins over the bottom and the
-/// left over the right: the windows up there carry the bars a hand goes for.
+/// holding most of the group, and the nearest when it is on none (D224): the
+/// nearest centre can be a smaller display's next door. When a group is
+/// larger than the work area the top edge wins over the bottom and the left
+/// over the right: the windows up there carry the bars a hand goes for.
 pub fn reach_clamp(
     layout: &Layout,
     group: &[WindowId],
@@ -3673,41 +3942,50 @@ pub fn reach_clamp(
     let Some(bounds) = bond::bounds(layout, group) else {
         return (0, 0);
     };
-    let Some(m) = nearest_monitor(monitors, bounds) else {
+    let Some(m) = dpi_monitor(monitors, bounds) else {
         return (0, 0);
     };
-    let title_h = bond::d40::physical(SHADE_H * zoom, m.scale);
-    let grab = bond::d40::physical(REACH_W * zoom, m.scale);
-    let rects: Vec<Rect> = group
+    // Each bar's height, and the width of it to keep, at the scale its own
+    // window is drawn at: a group can lie across two (D187).
+    let bars: Vec<(Rect, Px, Px)> = group
         .iter()
         .filter_map(|id| layout.get(id).copied())
+        .map(|r| {
+            let scale = judged_scale(monitors, r, m.scale);
+            let of = |logical: f64| bond::d40::physical(logical * zoom, scale);
+            (r, of(SHADE_H), of(REACH_W))
+        })
         .collect();
-    if rects
-        .iter()
-        .all(|r| is_reachable(*r, monitors, title_h, grab))
-    {
+    let in_reach = |dx: Px, dy: Px| {
+        bars.iter().all(|(r, title_h, grab)| {
+            let r = Rect::new(r.x + dx, r.y + dy, r.w, r.h);
+            is_reachable(r, monitors, *title_h, *grab)
+        })
+    };
+    if in_reach(0, 0) {
         return (0, 0);
     }
     let w = m.work;
-    let min_y = rects.iter().map(|r| r.y).min().unwrap_or(w.y);
-    let max_y = rects.iter().map(|r| r.y).max().unwrap_or(w.y);
-    let dy = if min_y < w.y {
-        w.y - min_y
-    } else if max_y + title_h > w.bottom() {
-        w.bottom() - title_h - max_y
+    let top = bars.iter().map(|(r, ..)| r.y).min().unwrap_or(w.y);
+    let foot = bars.iter().map(|(r, title_h, _)| r.y + title_h).max();
+    let foot = foot.unwrap_or(w.y);
+    let dy = if top < w.y {
+        w.y - top
+    } else if foot > w.bottom() {
+        w.bottom() - foot
     } else {
         0
     };
     // Every bar keeps `grab` of its width inside: the shift right some member
     // needs, against the shift right the furthest-right member can still take.
-    let need = rects
+    let need = bars
         .iter()
-        .map(|r| w.x + grab - r.right())
+        .map(|(r, _, grab)| w.x + grab - r.right())
         .max()
         .unwrap_or(0);
-    let room = rects
+    let room = bars
         .iter()
-        .map(|r| w.right() - grab - r.x)
+        .map(|(r, _, grab)| w.right() - grab - r.x)
         .min()
         .unwrap_or(0);
     let dx = if need > 0 {
@@ -3717,7 +3995,16 @@ pub fn reach_clamp(
     } else {
         0
     };
-    (dx, dy)
+    // `dx` and `dy` are measured against the one display, and a bar may be in
+    // reach on another. So a group that is only too high goes down and not
+    // sideways as well, and the other way about.
+    if in_reach(0, dy) {
+        (0, dy)
+    } else if in_reach(dx, 0) {
+        (dx, 0)
+    } else {
+        (dx, dy)
+    }
 }
 
 /// `reach_clamp` for every connected component (#101): launch, the display
@@ -3733,35 +4020,39 @@ pub fn reach_layout(
 
 /// D182: the rigid translation that keeps every member of a group wholly
 /// inside the work area, or (0, 0) when it already is. The area is the work
-/// area of the display nearest the group, joined to its neighbours' where the
-/// group could slide across the seam (`screen_rect_for`'s walk), so a group
-/// may still straddle two displays as Mutter allows. A group larger than the
-/// area keeps its top and left edges, where the title bars are.
+/// area of the display holding most of the group (D224), joined to its
+/// neighbours' where the group could slide across the seam
+/// (`screen_rect_for`'s walk), so a group may still straddle two displays as
+/// Mutter allows. A group larger than the area keeps its top and left edges,
+/// where the title bars are.
 pub fn confine_clamp(layout: &Layout, group: &[WindowId], monitors: &[MonitorInfo]) -> (Px, Px) {
     let Some(bounds) = bond::bounds(layout, group) else {
         return (0, 0);
     };
-    let Some(m) = nearest_monitor(monitors, bounds) else {
+    let Some(m) = dpi_monitor(monitors, bounds) else {
         return (0, 0);
     };
     let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
     contain_translation(bounds, merged_rect_for(&works, m.work, bounds))
 }
 
-/// D182: would this splitter or grip frame take a group that fits inside the
-/// work area out of it? Then the frame is refused and the edge stops where
-/// the area does, as it would at a window's minimum size. Only where the
-/// window manager confines windows, and never for a group that did not fit to
-/// begin with, which would otherwise be stuck.
+/// Would this splitter or grip frame take a group from where it may be to
+/// where it may not? Then the frame is refused and the edge stops, as it
+/// would at a window's minimum size. Where it may be is `keep_in_reach`'s to
+/// say: inside the work area where the window manager confines windows (D182),
+/// and otherwise with every title bar in reach (D88, D224), since a seam
+/// dragged up slides the windows behind it ahead of the pointer, off the top.
+/// Never for a group that was out to begin with, which would be stuck.
 fn grows_out(
     before: &Layout,
     after: &Layout,
     group: &[WindowId],
     monitors: &[MonitorInfo],
+    zoom: f64,
+    confine: bool,
 ) -> bool {
-    platform::platform().confines_to_work_area()
-        && confine_clamp(before, group, monitors) == (0, 0)
-        && confine_clamp(after, group, monitors) != (0, 0)
+    let out = |l: &Layout| keep_in_reach(l, group, monitors, zoom, confine) != (0, 0);
+    !out(before) && out(after)
 }
 
 /// The clamp a group gets wherever it moves or grows: within reach (#101,
@@ -3833,6 +4124,127 @@ pub fn read_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
         .unwrap_or_default()
 }
 
+/// How long after the displays changed a window found minimised is still put
+/// down to the change (D224).
+const DISPLAY_LOSS: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the display watchdog finds.
+#[derive(Clone, Copy, Debug)]
+struct Found {
+    /// The displays are not the ones they were.
+    changed: bool,
+    /// They changed within `DISPLAY_LOSS`.
+    changed_lately: bool,
+    /// Main has been seen up since they changed.
+    up_since: bool,
+    /// The person has the group in the taskbar (`WmState::minimized`).
+    by_user: bool,
+    /// That was the watchdog's own reading, within `DISPLAY_LOSS`.
+    taken_lately: bool,
+    main_iconic: bool,
+    any_iconic: bool,
+    /// One is that did not go down with the group.
+    stray_iconic: bool,
+}
+
+/// What it does about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Watch {
+    Nothing,
+    /// The person minimised Main, and not with Main's own button: the rest of
+    /// the group goes with it, as it does for the button (D86).
+    TakeDown,
+    /// Bring back what is minimised, and the layout onto the displays.
+    Rescue,
+    /// The same, but Main's group stays in the taskbar, where the person put
+    /// it, and is placed when they bring it back.
+    RescueDown,
+}
+
+/// D57, D86, D224: a window minimised is a display lost only when a display
+/// was lost, or when it is a satellite down on its own, which has no other way
+/// back (D59). Main minimised with the displays as they were is the person,
+/// whichever way they did it: the button, the taskbar, Win+M.
+///
+/// `per_display` is false where one scale covers the desktop (X11), which
+/// keeps the rule it had: a window manager there may call a window iconic for
+/// being on another workspace, and nobody has looked.
+fn watch_says(f: Found, per_display: bool) -> Watch {
+    let down = f.by_user && f.main_iconic;
+    if f.changed {
+        return if down && per_display && !f.taken_lately {
+            Watch::RescueDown
+        } else {
+            Watch::Rescue
+        };
+    }
+    if down {
+        // Windows may put down what was on a lost display after the look
+        // that found it gone.
+        return if f.stray_iconic && f.changed_lately && per_display {
+            Watch::RescueDown
+        } else {
+            Watch::Nothing
+        };
+    }
+    if !f.any_iconic {
+        return Watch::Nothing;
+    }
+    if f.main_iconic && f.up_since && !f.changed_lately && per_display {
+        return Watch::TakeDown;
+    }
+    Watch::Rescue
+}
+
+/// One look of the watchdog, over the state alone: what it says of these
+/// displays and these minimised windows, and the windows that stay down. What
+/// the next look has to know of this one is noted here.
+fn look(
+    s: &mut WmState,
+    monitors: &[MonitorInfo],
+    iconic: &BTreeSet<WindowId>,
+    now: std::time::Instant,
+    per_display: bool,
+) -> (Watch, BTreeSet<WindowId>) {
+    let lately =
+        |at: Option<std::time::Instant>| at.is_some_and(|t| now.duration_since(t) < DISPLAY_LOSS);
+    let group: BTreeSet<WindowId> = s.graph.component(MAIN).into_iter().collect();
+    let mut stays: BTreeSet<WindowId> = group.union(&s.down_too).copied().collect();
+    let found = Found {
+        changed: monitors != s.monitors,
+        changed_lately: lately(s.displays_changed),
+        up_since: s.up_since,
+        by_user: s.minimized,
+        taken_lately: lately(s.taken_down),
+        main_iconic: iconic.contains(&MAIN),
+        any_iconic: !iconic.is_empty(),
+        stray_iconic: !iconic.is_subset(&stays),
+    };
+    let says = watch_says(found, per_display);
+    if found.changed {
+        s.displays_changed = Some(now);
+        s.up_since = false;
+    }
+    s.up_since |= !found.main_iconic;
+    match says {
+        Watch::TakeDown => {
+            s.minimized = true;
+            s.taken_down = Some(now);
+        }
+        Watch::Rescue => {
+            s.minimized = false;
+            s.taken_down = None;
+            s.down_too.clear();
+            stays.clear();
+        }
+        Watch::Nothing | Watch::RescueDown => {}
+    }
+    if matches!(says, Watch::TakeDown | Watch::Nothing) && s.minimized && found.main_iconic {
+        s.down_too.extend(iconic.difference(&group));
+    }
+    (says, stays)
+}
+
 /// One pass of the display watchdog.
 ///
 /// **Must run on the main thread.** Every Win32 call below targets a window
@@ -3845,38 +4257,41 @@ pub fn check_displays(app: &AppHandle) {
     // D57: losing a display *minimizes* the group rather than relocating it,
     // and `IsVisible` stays true throughout — so visibility is not the signal
     // and a z-order walk still lists the windows. `IsIconic` is the signal.
-    let (handles, topology_changed, by_user) = {
+    let handles: Vec<(WindowId, NativeWindow)> = {
         let state = app.state::<Wm>();
         let s = state.0.lock().unwrap();
-        (
-            CLASSIC.iter().map(|id| s.handle(*id)).collect::<Vec<_>>(),
-            monitors != s.monitors,
-            s.minimized,
-        )
+        CLASSIC.iter().map(|id| (*id, s.handle(*id))).collect()
     }; // D54: the lock is gone before is_minimized touches a window.
-    let main_iconic = !handles[0].is_none() && p.is_minimized(handles[0]);
-    let minimized: Vec<NativeWindow> = handles
-        .into_iter()
-        .filter(|w| !w.is_none() && p.is_minimized(*w))
-        .collect();
-    // #86: a group Main's button put in the taskbar is not stranded. The flag
-    // is believed only while Main is actually iconic, so a stale one (the
-    // group came back some other way) cannot mask a real display loss.
-    if !topology_changed && (minimized.is_empty() || (by_user && main_iconic)) {
-        return;
+    let mut minimized = handles;
+    minimized.retain(|(_, w)| !w.is_none() && p.is_minimized(*w));
+
+    // #86: a group the person put in the taskbar is not stranded. The flag is
+    // believed only while Main is actually iconic, so a stale one (the group
+    // came back some other way) cannot mask a real display loss.
+    let iconic: BTreeSet<WindowId> = minimized.iter().map(|(id, _)| *id).collect();
+    let (says, stays) = {
+        let state = app.state::<Wm>();
+        let mut s = state.0.lock().unwrap();
+        let now = std::time::Instant::now();
+        look(&mut s, &monitors, &iconic, now, !p.one_scale())
+    }; // D54: and again before any is touched.
+    match says {
+        Watch::Nothing => return,
+        Watch::TakeDown => return take_down(app),
+        Watch::Rescue | Watch::RescueDown => {}
     }
 
     // D59 is why this cannot be left to the user: undecorated windows with no
     // taskbar button have no restore affordance at all. Main keeps a taskbar
     // button as a second way back, but the rescue is the first.
-    for w in &minimized {
+    minimized.retain(|(id, _)| !stays.contains(id));
+    for (_, w) in &minimized {
         p.restore_no_activate(*w);
     }
 
     let (layout, moved, rescaled) = {
         let state = app.state::<Wm>();
         let mut s = state.0.lock().unwrap();
-        s.minimized = false;
         let old_monitors = std::mem::replace(&mut s.monitors, monitors.clone());
         let old_scale = s.scale;
         s.scale = monitors.first().map(|m| m.scale).unwrap_or(s.scale);
@@ -3902,10 +4317,12 @@ pub fn check_displays(app: &AppHandle) {
                 p.confines_to_work_area(),
             )
         };
+        // What stays down is not placed: `restore_if_back` queues the
+        // reconcile that puts it where the layout has it.
         let moved: Vec<WindowId> = CLASSIC
             .iter()
             .copied()
-            .filter(|id| before.get(id) != rescued.get(id))
+            .filter(|id| before.get(id) != rescued.get(id) && !stays.contains(id))
             .collect();
         s.layout = rescued.clone();
         (rescued, moved, rescaled)
@@ -3932,7 +4349,12 @@ pub fn check_displays(app: &AppHandle) {
         // Un-minimizing alone can leave the OS geometry behind the model, so
         // re-assert it (D58: the model and the OS have to be made to agree,
         // and the graph agreeing with itself proves nothing).
-        push_to_os(app, &layout, &CLASSIC);
+        let up: Vec<WindowId> = CLASSIC
+            .iter()
+            .copied()
+            .filter(|id| !stays.contains(id))
+            .collect();
+        push_to_os(app, &layout, &up);
     }
     save_now(app);
     // D191: a display that came, went or changed its scale may have put a
@@ -4517,6 +4939,15 @@ mod tests {
         scale: std::cell::RefCell<BTreeMap<NativeWindow, f64>>,
         held: std::cell::RefCell<BTreeMap<NativeWindow, f64>>,
         owner: std::cell::RefCell<BTreeMap<NativeWindow, NativeWindow>>,
+        /// The owners, floats and raises, in the order they were made (D196).
+        log: std::cell::RefCell<Vec<Call>>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Own(NativeWindow, NativeWindow),
+        Float(NativeWindow, bool),
+        Lift(NativeWindow),
     }
 
     impl OwnerOps for HeldBack {
@@ -4528,13 +4959,16 @@ mod tests {
                 .unwrap_or(NativeWindow::NONE)
         }
         fn own(&self, w: NativeWindow, owner: NativeWindow) {
+            self.log.borrow_mut().push(Call::Own(w, owner));
             self.owner.borrow_mut().insert(w, owner);
             let given = self.scale.borrow().get(&owner).copied();
             if let Some(s) = given {
                 self.scale.borrow_mut().insert(w, s);
             }
         }
-        fn lift(&self, _w: NativeWindow) {}
+        fn lift(&self, w: NativeWindow) {
+            self.log.borrow_mut().push(Call::Lift(w));
+        }
         fn scale(&self, w: NativeWindow) -> Option<f64> {
             self.scale.borrow().get(&w).copied()
         }
@@ -4548,6 +4982,9 @@ mod tests {
             if let Some(s) = held {
                 self.scale.borrow_mut().insert(w, s);
             }
+        }
+        fn float(&self, w: NativeWindow, on: bool) {
+            self.log.borrow_mut().push(Call::Float(w, on));
         }
     }
 
@@ -4566,6 +5003,7 @@ mod tests {
             monitors: plan_monitors,
             rects: vec![(pl, Rect::new(2600, 464, 825, 609))],
             scales: vec![(pl, 1.5)],
+            topmost: vec![],
         };
         (fake, plan)
     }
@@ -5084,6 +5522,21 @@ mod tests {
     }
 
     #[test]
+    fn a_shaded_playlists_seams_are_move_handles() {
+        // D199, found by hand: a double-click on a shaded playlist's strip
+        // that landed on the EQ seam started a splitter, whose minimum grew
+        // the strip up to 232 px and lifted Main and the EQ off the screen.
+        let mut s = stacked();
+        assert_eq!(edges_for(&s, PLAYLIST).top, Some(true));
+        s.shaded.insert(PLAYLIST);
+        assert_eq!(edges_for(&s, PLAYLIST).top, Some(false));
+        assert_eq!(edges_for(&s, EQ).bottom, Some(false));
+        // Expanded again, the seam is a splitter again.
+        s.shaded.remove(&PLAYLIST);
+        assert_eq!(edges_for(&s, EQ).bottom, Some(true));
+    }
+
+    #[test]
     fn an_unbonded_window_has_no_seams() {
         let mut s = stacked();
         s.graph = WindowGraph::new();
@@ -5383,6 +5836,211 @@ mod tests {
         s.shaded.insert(EQ);
         s.shaded.insert(PLAYLIST);
         assert!(topmost_set(&s).is_empty());
+    }
+
+    #[test]
+    fn a_window_docked_into_a_shaded_mains_group_floats_with_it() {
+        // #253, the re-dock (D196): the playlist dragged under the EQ of a
+        // shaded Main's group floats with it, through the plan the release
+        // applies. The owner first, then the floats, then the raise, the
+        // grabbed playlist last (D193).
+        let mut s = state_with(&[(MAIN, EQ)]);
+        s.shaded.insert(MAIN);
+        let mut away = s.layout.clone();
+        away.insert(PLAYLIST, s.layout[&PLAYLIST].translated(30, 0));
+        let drag = DragState {
+            moving: vec![PLAYLIST],
+            origin_layout: away,
+            origin_cursor: (0, 0),
+            origin_unshaded: BTreeMap::new(),
+            origin_scales: BTreeMap::new(),
+            grabbed: PLAYLIST,
+        };
+        let plan = finish_drag(&mut s, &drag);
+        assert_eq!(
+            plan.topmost,
+            vec![(nw(10), true), (nw(11), true), (nw(12), true)]
+        );
+        let fake = HeldBack::default();
+        fake.owner
+            .borrow_mut()
+            .extend([(nw(10), nw(90)), (nw(11), nw(90)), (nw(12), nw(91))]);
+        apply_ownership_on(&fake, &plan);
+        assert_eq!(
+            *fake.log.borrow(),
+            vec![
+                Call::Own(nw(12), nw(90)),
+                Call::Float(nw(10), true),
+                Call::Float(nw(11), true),
+                Call::Float(nw(12), true),
+                Call::Lift(nw(10)),
+                Call::Lift(nw(11)),
+                Call::Lift(nw(12)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_demagnetised_out_of_a_shaded_mains_group_is_sunk() {
+        // #253, the demagnetise (D196): the playlist that leaves stops
+        // floating; Main and the EQ go on.
+        let mut s = stacked();
+        s.shaded.insert(MAIN);
+        let plan = break_seam(&mut s, EQ, Edge::Bottom).unwrap();
+        assert_eq!(
+            plan.topmost,
+            vec![(nw(10), true), (nw(11), true), (nw(12), false)]
+        );
+        let fake = HeldBack::default();
+        fake.owner
+            .borrow_mut()
+            .extend([(nw(10), nw(90)), (nw(11), nw(90)), (nw(12), nw(90))]);
+        apply_ownership_on(&fake, &plan);
+        assert_eq!(
+            *fake.log.borrow(),
+            vec![
+                Call::Own(nw(12), nw(91)),
+                Call::Float(nw(10), true),
+                Call::Float(nw(11), true),
+                Call::Float(nw(12), false),
+                Call::Lift(nw(12)),
+                Call::Lift(nw(10)),
+                Call::Lift(nw(11)),
+            ]
+        );
+        // No bond on Main's top: nothing to break, nothing to apply.
+        assert!(break_seam(&mut s, MAIN, Edge::Top).is_none());
+    }
+
+    #[test]
+    fn a_shaded_main_floats_what_the_os_check_leaves_of_its_group() {
+        // #253, the relaunch (D196): the launch plan floats Main's group as
+        // D58's check leaves it (`register` on Windows, `confirm_layout` on
+        // X11), never the seeded graph.
+        let mut s = stacked();
+        s.shaded.insert(MAIN);
+        drop_disagreeing(&mut s);
+        assert_eq!(
+            plan_ownership(&s, Some(MAIN)).topmost,
+            vec![(nw(10), true), (nw(11), true), (nw(12), true)]
+        );
+        // The OS put the playlist 7 px below the EQ: that bond goes, and the
+        // playlist does not float.
+        let mut s = stacked();
+        s.shaded.insert(MAIN);
+        let moved = s.layout[&PLAYLIST].translated(0, 7);
+        s.layout.insert(PLAYLIST, moved);
+        drop_disagreeing(&mut s);
+        assert_eq!(
+            plan_ownership(&s, Some(MAIN)).topmost,
+            vec![(nw(10), true), (nw(11), true), (nw(12), false)]
+        );
+    }
+
+    #[test]
+    fn a_window_system_without_owners_still_floats_the_group() {
+        // X11 (D182): no owner ever changes and the roots are NONE, so a
+        // float made only where an owner changed would never run on Linux.
+        let mut s = stacked();
+        s.shaded.insert(MAIN);
+        s.roots = vec![NativeWindow::NONE; 3];
+        let fake = HeldBack::default();
+        apply_ownership_on(&fake, &plan_ownership(&s, Some(MAIN)));
+        assert_eq!(
+            *fake.log.borrow(),
+            vec![
+                Call::Float(nw(10), true),
+                Call::Float(nw(11), true),
+                Call::Float(nw(12), true),
+                Call::Lift(nw(11)),
+                Call::Lift(nw(12)),
+                Call::Lift(nw(10)),
+            ]
+        );
+    }
+
+    #[test]
+    fn expanding_main_sinks_every_window() {
+        // The shade toggle goes through the same plan (D196), and every plan
+        // names every window, so an apply sinks a float no longer due.
+        let mut s = stacked();
+        let all = |on| vec![(nw(10), on), (nw(11), on), (nw(12), on)];
+        assert_eq!(shade(&mut s, MAIN, false).2.topmost, all(true));
+        assert_eq!(shade(&mut s, MAIN, false).2.topmost, all(false));
+        assert_eq!(plan_ownership(&stacked(), Some(EQ)).topmost, all(false));
+        let mut s = stacked();
+        assert_eq!(shade(&mut s, EQ, false).2.topmost, all(false));
+    }
+
+    #[test]
+    fn a_group_unshaded_at_the_foot_of_the_screen_rises_to_stay_on_it() {
+        // D198, found by hand on Windows: Main shaded at the bottom of the
+        // display and expanded there grew the EQ and the playlist off it.
+        let mut s = stacked();
+        s.monitors = vec![mon_tb(0, 0, 1920, 1080, 1.0, 48)];
+        let (shaded, _, _) = shade(&mut s, MAIN, false);
+        assert_eq!(shaded[&MAIN].y, 0, "a shade inside the area moves nothing");
+        // The shaded stack's foot on the taskbar.
+        let foot = bond::bounds(&s.layout, &CLASSIC).unwrap().bottom();
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, 1032 - foot);
+        let (open, _, _) = shade(&mut s, MAIN, false);
+        assert_eq!(open[&PLAYLIST].bottom(), 1032);
+        assert_eq!(open[&MAIN].y, 1032 - 3 * 116);
+        assert!(CLASSIC.iter().all(|id| open[id].x == 0));
+        assert!(bond::violations(&s.graph, &open).is_empty());
+    }
+
+    #[test]
+    fn a_group_already_hanging_off_the_screen_keeps_its_bars_in_reach() {
+        // D198: Windows lets a group hang past the work area, and an unshade
+        // does not tidy it away; it only keeps every title bar in reach (D88).
+        let mut s = stacked();
+        s.monitors = vec![mon_tb(0, 0, 1920, 1080, 1.0, 48)];
+        shade(&mut s, MAIN, false);
+        let foot = bond::bounds(&s.layout, &CLASSIC).unwrap().bottom();
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, 1032 + 50 - foot);
+        let (open, _, _) = shade(&mut s, MAIN, false);
+        assert_eq!(open[&PLAYLIST].y, 1032 - 14);
+        assert!(open[&PLAYLIST].bottom() > 1032);
+        // Where the window manager confines windows, it comes inside whole.
+        let mut s = stacked();
+        s.monitors = vec![mon_tb(0, 0, 1920, 1080, 1.0, 48)];
+        shade(&mut s, MAIN, true);
+        let foot = bond::bounds(&s.layout, &CLASSIC).unwrap().bottom();
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, 1032 + 50 - foot);
+        let (open, _, _) = shade(&mut s, MAIN, true);
+        assert_eq!(open[&PLAYLIST].bottom(), 1032);
+    }
+
+    #[test]
+    fn a_window_without_a_handle_is_not_floated() {
+        // X11 between `register` and `confirm_layout`: no handles yet, so the
+        // float waits for the ones `confirm_layout` reads (D196).
+        let mut s = stacked();
+        s.shaded.insert(MAIN);
+        s.handles = vec![NativeWindow::NONE; 3];
+        assert!(floats(&s).is_empty());
+        assert!(plan_ownership(&s, Some(MAIN)).topmost.is_empty());
+        assert_eq!(refloat_plan(&s), OwnPlan::default());
+    }
+
+    #[test]
+    fn a_window_shown_again_is_only_ever_floated() {
+        // D196: after a show, the floats alone: no sink, which on Mutter is a
+        // raise over the focused app, and no owners or raise off the main
+        // thread.
+        let mut s = stacked();
+        s.shaded.insert(MAIN);
+        s.graph.break_bond(EQ, PLAYLIST);
+        assert_eq!(
+            refloat_plan(&s),
+            OwnPlan {
+                topmost: vec![(nw(10), true), (nw(11), true)],
+                ..Default::default()
+            }
+        );
+        s.shaded.remove(&MAIN);
+        assert_eq!(refloat_plan(&s), OwnPlan::default());
     }
 
     // ---- rescue (D57) -------------------------------------------------------
@@ -5699,8 +6357,70 @@ mod tests {
         let (t, out, (g2, _)) = rezoom_settled(&s, &now, &now, 1.0, 2.0);
         assert!(t.values().all(|s| *s == 1.0), "{t:?}");
         assert_eq!(out[&PLAYLIST].bottom(), 1080, "lifted, not shoved right");
-        assert_eq!(out[&MAIN].x, s.layout[&MAIN].x);
+        // D200: and moved left, wholly onto DISPLAY1, rather than 150 px over
+        // the seam onto DISPLAY2.
+        assert_eq!(out[&MAIN].x, 2560 - 550);
         assert!(bond::violations(&g2, &out).is_empty());
+    }
+
+    #[test]
+    fn a_stack_doubled_in_a_corner_by_the_seam_stays_on_its_display() {
+        // D200, the owner's hand test: 1x, DISPLAY1's bottom-right corner,
+        // 5 px over the seam. Doubled, it used to land mostly on DISPLAY2
+        // and come out 825 wide at 150 % astride the seam.
+        let (mut l, g) = initial_layout(1.0, 1.0);
+        let m = l[&MAIN];
+        bond::translate_group(&mut l, &CLASSIC, 2290 - m.x, 1080 - 3 * 116 - m.y);
+        let s = WmState {
+            layout: l,
+            graph: g,
+            monitors: desk(),
+            scale: 1.0,
+            ..Default::default()
+        };
+        let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.0)).collect();
+        let (t, out, (g2, _)) = rezoom_settled(&s, &now, &now, 1.0, 2.0);
+        assert!(t.values().all(|s| *s == 1.0), "{t:?}");
+        for id in CLASSIC {
+            assert_eq!(out[&id].w, 550, "{id:?}");
+            assert!(out[&id].right() <= 2560, "{id:?} over the seam");
+        }
+        assert_eq!(out[&PLAYLIST].bottom(), 1080);
+        assert!(bond::violations(&g2, &out).is_empty());
+        // Back to 1x it stays where it is: shrinking takes nothing further
+        // off DISPLAY1.
+        let back = WmState {
+            layout: out.clone(),
+            graph: g2,
+            monitors: desk(),
+            scale: 1.0,
+            double: true,
+            ..Default::default()
+        };
+        let (_, small, _) = rezoom_settled(&back, &now, &now, 2.0, 1.0);
+        assert_eq!(small[&MAIN].x, out[&MAIN].x);
+    }
+
+    #[test]
+    fn a_group_split_evenly_over_a_seam_has_no_home() {
+        // D200 leaves a stack the person split across the seam to D189.
+        let ms = vec![mon(0, 0, 1000, 1000, 1.0), mon(1000, 0, 1000, 1000, 1.0)];
+        let mut before = Layout::new();
+        let mut after = Layout::new();
+        for (i, id) in CLASSIC.iter().enumerate() {
+            before.insert(*id, Rect::new(900, 100 + 116 * i as Px, 200, 116));
+            after.insert(*id, Rect::new(900, 100 + 232 * i as Px, 400, 232));
+        }
+        let g = stacked().graph;
+        assert_eq!(keep_on_home_display(&before, &after, &g, &ms), after);
+        // 10 px further onto the left display, it has a home there.
+        let shift = |l: &Layout| {
+            let mut l = l.clone();
+            bond::translate_group(&mut l, &CLASSIC, -10, 0);
+            l
+        };
+        let out = keep_on_home_display(&shift(&before), &shift(&after), &g, &ms);
+        assert_eq!(out[&MAIN].right(), 1000);
     }
 
     #[test]
@@ -6455,6 +7175,267 @@ mod tests {
         let dy = 1050 - l[&PLAYLIST].y;
         bond::translate_group(&mut l, &CLASSIC, 0, dy);
         assert_eq!(reach_clamp(&l, &CLASSIC, &ms, 1.0), (0, 1032 - 14 - 1050));
+    }
+
+    /// D224: a smaller display beside a larger one, whose top is above it. A
+    /// stack on the large one near the seam is nearer the small one's centre,
+    /// and pushed over the top edge it was brought down to the small one's.
+    #[test]
+    fn a_group_too_high_beside_a_smaller_display_comes_straight_down() {
+        let desks = [
+            (mon(2560, 0, 3840, 2160, 1.5), -50),
+            (mon(2560, -400, 3840, 2160, 1.5), -450),
+        ];
+        for (large, y) in desks {
+            let ms = vec![mon(0, 0, 2560, 1080, 1.0), large];
+            let mut l = stacked().layout;
+            let (dx, dy) = (2700 - l[&MAIN].x, y - l[&MAIN].y);
+            bond::translate_group(&mut l, &CLASSIC, dx, dy);
+            let b = bond::bounds(&l, &CLASSIC).unwrap();
+            assert_eq!(nearest_monitor(&ms, b), Some(ms[0]), "not the case");
+            assert_eq!(reach_clamp(&l, &CLASSIC, &ms, 1.0), (0, 50));
+        }
+    }
+
+    /// D224: a bar is as tall as its own window's scale makes it. Main is a
+    /// strip at the foot of a display at 100 %, and most of the group is on the
+    /// 150 % one below, where a strip that tall would not fit above the seam.
+    #[test]
+    fn a_bar_is_measured_at_the_scale_of_its_own_window() {
+        let ms = vec![mon(0, 0, 1920, 1080, 1.0), mon(200, 1080, 3840, 2160, 1.5)];
+        let l: Layout = [
+            (MAIN, Rect::new(1276, 1066, 275, 14)),
+            (PLAYLIST, Rect::new(1276, 1080, 350, 580)),
+        ]
+        .into_iter()
+        .collect();
+        let group = [MAIN, PLAYLIST];
+        let b = bond::bounds(&l, &group).unwrap();
+        assert_eq!(dpi_monitor(&ms, b), Some(ms[1]), "not the case");
+        assert_eq!(reach_clamp(&l, &group, &ms, 1.0), (0, 0));
+    }
+
+    /// D224: a column of windows down across a seam, pushed off the right. It
+    /// goes back to the left and stays across.
+    #[test]
+    fn a_column_across_the_seam_goes_straight_back() {
+        let ms = vec![mon(0, 0, 1920, 1080, 1.0), mon(0, 1080, 1920, 1080, 1.0)];
+        let mut l = stacked().layout;
+        bond::translate_group(&mut l, &CLASSIC, 1910, 900);
+        let b = bond::bounds(&l, &CLASSIC).unwrap();
+        assert_eq!(dpi_monitor(&ms, b), Some(ms[0]), "not the case");
+        let (dx, dy) = reach_clamp(&l, &CLASSIC, &ms, 1.0);
+        assert!(dx < 0 && dy == 0, "went ({dx}, {dy})");
+    }
+
+    /// D224: a row of windows across the seam of two equal displays, each bar
+    /// in reach sideways on its own display, and all of them too high.
+    #[test]
+    fn a_row_across_the_seam_comes_straight_down() {
+        let ms = vec![mon(0, 0, 1920, 1080, 1.0), mon(1920, 0, 1920, 1080, 1.0)];
+        let l: Layout = [(MAIN, 1400), (EQ, 1675), (PLAYLIST, 1950)]
+            .into_iter()
+            .map(|(id, x)| (id, Rect::new(x, -12, 275, 116)))
+            .collect();
+        assert_eq!(reach_clamp(&l, &CLASSIC, &ms, 1.0), (0, 12));
+    }
+
+    /// D224: where windows are confined, the area is the display's the group
+    /// is on, to its own foot, and not a shorter neighbour's.
+    #[test]
+    fn a_window_low_on_the_taller_display_is_left_there() {
+        let ms = vec![mon(0, 0, 1920, 1200, 1.0), mon(1920, 0, 3840, 2160, 1.0)];
+        let l: Layout = [(MAIN, Rect::new(1930, 1700, 275, 116))]
+            .into_iter()
+            .collect();
+        assert_eq!(confine_clamp(&l, &[MAIN], &ms), (0, 0));
+    }
+
+    /// D224: the seam between the EQ and the playlist dragged up. The windows
+    /// behind it go ahead of the pointer, and stop with Main's bar in reach.
+    #[test]
+    fn a_seam_stops_before_a_title_bar_leaves_the_screen() {
+        let mut s = stacked();
+        s.monitors = vec![mon(0, 0, 1920, 1080, 1.0)];
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, 100);
+        s.splitter = Some(SplitterState {
+            bond: eq_playlist_bond(),
+            origin_layout: s.layout.clone(),
+        });
+        let top = s.layout[&PLAYLIST].y;
+        let (l, _) = splitter_frame(&mut s, (100, top - 60), false).expect("all in reach");
+        assert!(l[&MAIN].y > 0 && l[&PLAYLIST].y < top);
+        assert_eq!(s.layout, l);
+        assert_eq!(splitter_frame(&mut s, (100, top - 200), false), None);
+        assert_eq!(s.layout, l, "a refused frame was kept");
+        // And on from there when the pointer comes back.
+        assert!(splitter_frame(&mut s, (100, top), false).is_some());
+
+        // A group already out is not held where it is.
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, -150);
+        s.splitter.as_mut().unwrap().origin_layout = s.layout.clone();
+        assert!(splitter_frame(&mut s, (100, top - 200), false).is_some());
+    }
+
+    /// D182, D224: the grip asks the rule of the window manager there is. A
+    /// playlist grown past the foot of the screen has its bar in reach still.
+    #[test]
+    fn the_grip_asks_the_rule_there_is() {
+        let mut s = stacked();
+        s.monitors = vec![mon(0, 0, 1920, 1080, 1.0)];
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, 300);
+        let origin = s.layout[&PLAYLIST];
+        s.resize = Some(ResizeState {
+            id: PLAYLIST,
+            origin,
+            origin_cursor: (0, 0),
+            w_free: true,
+            h_free: true,
+        });
+        assert_eq!(grip_frame(&mut s, (0, 500), true), None);
+        assert_eq!(s.layout[&PLAYLIST], origin);
+        let (l, id) = grip_frame(&mut s, (0, 500), false).expect("its bar is in reach");
+        assert_eq!(id, PLAYLIST);
+        assert!(l[&PLAYLIST].bottom() > 1080);
+    }
+
+    // ---- the display watchdog (D57, D86, D224) ------------------------------
+
+    /// A state, and the time, for a run of looks at the desk.
+    struct Desk {
+        s: WmState,
+        now: std::time::Instant,
+        per_display: bool,
+    }
+
+    impl Desk {
+        /// Main and the EQ bonded, the playlist off on its own, seen up once.
+        fn new() -> Desk {
+            let mut s = state_with(&[(MAIN, EQ)]);
+            s.monitors = two_monitors();
+            let mut desk = Desk {
+                s,
+                now: std::time::Instant::now(),
+                per_display: true,
+            };
+            assert_eq!(desk.look(0, &[]).0, Watch::Nothing);
+            desk
+        }
+
+        /// The next look, `secs` later, with these windows minimised.
+        fn look(&mut self, secs: u64, iconic: &[WindowId]) -> (Watch, Vec<WindowId>) {
+            self.now += std::time::Duration::from_secs(secs);
+            let monitors = self.s.monitors.clone();
+            self.look_at(&monitors, iconic)
+        }
+
+        /// The same, with a display gone or come.
+        fn change(&mut self, iconic: &[WindowId]) -> (Watch, Vec<WindowId>) {
+            self.now += std::time::Duration::from_secs(2);
+            let mut monitors = two_monitors();
+            if self.s.monitors.len() == 2 {
+                monitors.pop();
+            }
+            let said = self.look_at(&monitors, iconic);
+            self.s.monitors = monitors; // as `check_displays` goes on to do
+            said
+        }
+
+        fn look_at(
+            &mut self,
+            monitors: &[MonitorInfo],
+            iconic: &[WindowId],
+        ) -> (Watch, Vec<WindowId>) {
+            let iconic = iconic.iter().copied().collect();
+            let (says, stays) = look(&mut self.s, monitors, &iconic, self.now, self.per_display);
+            (says, stays.into_iter().collect())
+        }
+    }
+
+    /// Main minimised with the displays as they were is the person's doing,
+    /// and is said once: from then on it is as if its own button did it (D86).
+    #[test]
+    fn main_minimised_from_the_taskbar_takes_its_group_down_once() {
+        let mut desk = Desk::new();
+        assert_eq!(desk.look(2, &[MAIN]).0, Watch::TakeDown);
+        assert!(desk.s.minimized);
+        assert_eq!(desk.look(2, &[MAIN, EQ]).0, Watch::Nothing);
+        assert_eq!(desk.look(60, &[MAIN, EQ]).0, Watch::Nothing);
+    }
+
+    /// A satellite has no way back of its own (D59), and a flag gone stale
+    /// hides nothing: Main is up.
+    #[test]
+    fn a_satellite_down_by_itself_is_brought_back() {
+        let mut desk = Desk::new();
+        assert_eq!(desk.look(2, &[EQ]), (Watch::Rescue, vec![]));
+        desk.s.minimized = true;
+        assert_eq!(desk.look(2, &[EQ]), (Watch::Rescue, vec![]));
+        assert!(!desk.s.minimized);
+    }
+
+    /// D57: what Windows minimises for a lost display comes back, with the
+    /// change, after it, and a moment before it; and is tried for again for as
+    /// long as Main has not been seen up.
+    #[test]
+    fn what_goes_down_with_a_display_comes_back() {
+        let mut desk = Desk::new();
+        assert_eq!(desk.change(&[MAIN, EQ]), (Watch::Rescue, vec![]));
+        assert_eq!(desk.look(2, &[MAIN, EQ]).0, Watch::Rescue);
+        assert_eq!(desk.look(60, &[MAIN, EQ]).0, Watch::Rescue);
+        // Up again, and settled: now it is the person.
+        assert_eq!(desk.look(2, &[]).0, Watch::Nothing);
+        assert_eq!(desk.look(2, &[MAIN]).0, Watch::TakeDown);
+
+        let mut desk = Desk::new();
+        assert_eq!(desk.change(&[]).0, Watch::Rescue);
+        assert_eq!(desk.look(2, &[MAIN, EQ]).0, Watch::Rescue);
+        assert_eq!(desk.look(2, &[]).0, Watch::Nothing);
+        assert_eq!(desk.look(9, &[MAIN]).0, Watch::TakeDown);
+
+        let mut desk = Desk::new();
+        assert_eq!(desk.look(2, &[MAIN, EQ]).0, Watch::TakeDown);
+        assert_eq!(desk.change(&[MAIN, EQ]), (Watch::Rescue, vec![]));
+        assert!(!desk.s.minimized);
+    }
+
+    /// D224: a display that comes or goes leaves a group the person put down
+    /// where it is, and so what went down with it by Win+M.
+    #[test]
+    fn a_group_put_down_stays_down_when_the_displays_change() {
+        let mut desk = Desk::new();
+        desk.s.minimized = true; // Main's button
+        assert_eq!(desk.look(2, &[MAIN, EQ]).0, Watch::Nothing);
+        let (says, stays) = desk.change(&[MAIN, EQ, PLAYLIST]);
+        assert_eq!((says, stays), (Watch::RescueDown, vec![MAIN, EQ]));
+        assert!(desk.s.minimized);
+        // The playlist's display went, and Windows was late with it.
+        let (says, stays) = desk.look(2, &[MAIN, EQ, PLAYLIST]);
+        assert_eq!((says, stays), (Watch::RescueDown, vec![MAIN, EQ]));
+        assert_eq!(desk.look(2, &[MAIN, EQ]).0, Watch::Nothing);
+
+        let mut desk = Desk::new();
+        assert_eq!(desk.look(2, &[MAIN, EQ, PLAYLIST]).0, Watch::TakeDown);
+        assert_eq!(desk.look(60, &[MAIN, EQ, PLAYLIST]).0, Watch::Nothing);
+        let (says, stays) = desk.change(&[MAIN, EQ, PLAYLIST]);
+        assert_eq!((says, stays), (Watch::RescueDown, vec![MAIN, EQ, PLAYLIST]));
+
+        // And one put down by Win+M after the button.
+        let mut desk = Desk::new();
+        desk.s.minimized = true;
+        assert_eq!(desk.look(60, &[MAIN, EQ, PLAYLIST]).0, Watch::Nothing);
+        assert_eq!(desk.change(&[MAIN, EQ, PLAYLIST]).1.len(), 3);
+    }
+
+    /// X11 keeps the rule it had.
+    #[test]
+    fn where_one_scale_covers_the_desktop_only_the_button_keeps_a_group_down() {
+        let mut desk = Desk::new();
+        desk.per_display = false;
+        assert_eq!(desk.look(2, &[MAIN]), (Watch::Rescue, vec![]));
+        desk.s.minimized = true;
+        assert_eq!(desk.look(2, &[MAIN]).0, Watch::Nothing);
+        assert_eq!(desk.change(&[MAIN]), (Watch::Rescue, vec![]));
     }
 
     #[test]
