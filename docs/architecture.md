@@ -295,10 +295,12 @@ The EQ window is in the design brief and the window inventory, but the audio sid
 **Topology** — a `BiquadFilterNode` chain between the source and the analyser:
 
 ```
-<audio> → MediaElementSource → [preamp Gain]
+<audio> → MediaElementSource → [volume Gain] → [preamp Gain]
         → lowshelf → peaking ×8 → highshelf
         → [trim Gain] → AnalyserNode → destination
 ```
+
+The volume is a gain of the graph's own, and the `<audio>` element stays at full (#267): WebKitGTK, the webview on Linux, does not apply an element's `volume` to what its source node passes on, so there the slider did nothing. WebView2 applied it at the source, which is where the gain sits, so on Windows the sound and the analysers are as they were: the spectrum shrinks as the volume comes down. The video window has no graph, and keeps its element's own volume.
 
 **Bands** — the classic ten, in Hz:
 
