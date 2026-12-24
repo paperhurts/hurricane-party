@@ -11,7 +11,20 @@ use rusqlite::{Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// The one connection, behind one lock, and the thread that serves every
+/// window takes it too. So nothing waits on a disk with it held (D218): read
+/// the paths, let it go, ask, and take it again to write.
 pub struct Db(pub Mutex<Connection>);
+
+/// Give a test's bare connection to something that takes the database whole.
+#[cfg(test)]
+pub fn lend<T>(conn: &mut Connection, f: impl FnOnce(&Db) -> T) -> T {
+    let spare = Connection::open_in_memory().unwrap();
+    let db = Db(Mutex::new(std::mem::replace(conn, spare)));
+    let out = f(&db);
+    *conn = db.0.into_inner().unwrap();
+    out
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -97,6 +110,19 @@ CREATE TABLE IF NOT EXISTS media (
   UNIQUE (root_id, relpath)
 );
 
+-- A track a person removed whose file was kept (D213): where the file is and
+-- the size it had, so the watch leaves it out as it leaves a row's file. Read
+-- only for a file with no media row. (root_id, relpath) like media (D28), so
+-- it follows a drive to a new letter. ON DELETE CASCADE is for a build from
+-- before this table: its fold_root deletes a root, and a plain reference
+-- would refuse that.
+CREATE TABLE IF NOT EXISTS removed (
+  root_id       INTEGER NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+  relpath       TEXT NOT NULL,
+  filesize      INTEGER NOT NULL,
+  PRIMARY KEY (root_id, relpath)
+);
+
 CREATE TABLE IF NOT EXISTS playlists (
   id            INTEGER PRIMARY KEY,
   name          TEXT NOT NULL,
@@ -111,7 +137,9 @@ CREATE TABLE IF NOT EXISTS playlists (
 
 -- The unique (playlist_id, position) invariant is real and worth keeping, but
 -- SQLite has no deferred UNIQUE, so a reorder cannot be a naive sequence of
--- UPDATEs. See `playlist::reorder` for the two-phase form.
+-- UPDATEs. See `playlist::rewrite` for the two-phase form. A row's rowid is
+-- its identity to the windows (D197): nothing may VACUUM or rebuild this table
+-- without first giving it an explicit id column.
 CREATE TABLE IF NOT EXISTS playlist_items (
   playlist_id   INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
   media_id      INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
@@ -161,7 +189,12 @@ CREATE TABLE IF NOT EXISTS jobs (
   estimate_bytes INTEGER,
   -- Not tried again before this time: a download that failed for want of a
   -- connection waits a minute and tries again (D141).
-  not_before    INTEGER
+  not_before    INTEGER,
+  -- The track this download is for, when it was asked for from a row that is
+  -- already here (Download again…, D220): it lands on that row, whatever the
+  -- new file is called. A row that goes takes the pointer with it, since
+  -- SQLite may hand its id to another track.
+  replaces      INTEGER REFERENCES media(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS play_history (
@@ -281,6 +314,18 @@ pub fn migrate(conn: &Connection) -> Result<(), DbError> {
             conn.execute_batch(ddl)?;
         }
     }
+    // D220.
+    if has_column(conn, "jobs", "id")? && !has_column(conn, "jobs", "replaces")? {
+        conn.execute_batch(
+            "ALTER TABLE jobs ADD COLUMN replaces INTEGER REFERENCES media(id) ON DELETE SET NULL;",
+        )?;
+    }
+    // Every track that goes is looked for here by its foreign key, and without
+    // an index that reads every job there has been. It is made here and not in
+    // `SCHEMA`, which an old database runs before it has the column.
+    if has_column(conn, "jobs", "replaces")? {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_jobs_replaces ON jobs(replaces);")?;
+    }
     // #121, D178: a track's own EQ is a preset row the person's list leaves
     // out; one whose track has gone (a row removed, a duplicate merged) is
     // swept away here, every launch.
@@ -347,7 +392,9 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Ensure a row for the default library root and return its id.
+/// Ensure a row for the default library root and return its id. Whether the
+/// drive it was marked with still fits is asked apart from this
+/// (`drives::drop_wrong_mark`), since this runs with the database held.
 pub fn ensure_root(conn: &Connection, label: &str, path: &str) -> Result<i64, DbError> {
     conn.execute(
         "INSERT INTO library_roots (label, path, last_seen_at) VALUES (?1, ?2, ?3)
@@ -443,12 +490,19 @@ pub fn normalize_roots(conn: &mut Connection) -> Result<usize, DbError> {
 /// Fold root `from` into root `into`, which holds the same folder: `into`
 /// gains every row it does not already have, the rest are the same file
 /// twice, so the copy's playlist entries and history move to the survivor
-/// and the copy goes, and then `from` goes too.
+/// and the copy goes, and then `from` goes too. What a person removed under
+/// `from` and kept on disk (D213) moves with the rows.
 pub fn fold_root(tx: &rusqlite::Transaction, from: i64, into: i64) -> Result<(), DbError> {
     // Rows `into` does not have move over as they are; OR IGNORE leaves
     // behind exactly the ones it does.
     tx.execute(
         "UPDATE OR IGNORE media SET root_id = ?1 WHERE root_id = ?2",
+        rusqlite::params![into, from],
+    )?;
+    // A fold carries the removals with the rows (D213); one `into` already
+    // has stays behind and goes with the root.
+    tx.execute(
+        "UPDATE OR IGNORE removed SET root_id = ?1 WHERE root_id = ?2",
         rusqlite::params![into, from],
     )?;
     let dups: Vec<(i64, i64)> = {
@@ -463,17 +517,27 @@ pub fn fold_root(tx: &rusqlite::Transaction, from: i64, into: i64) -> Result<(),
         rows.filter_map(|r| r.ok()).collect()
     };
     for (dup, keep) in dups {
-        tx.execute(
-            "UPDATE playlist_items SET media_id = ?1 WHERE media_id = ?2",
-            rusqlite::params![keep, dup],
-        )?;
-        tx.execute(
-            "UPDATE play_history SET media_id = ?1 WHERE media_id = ?2",
-            rusqlite::params![keep, dup],
-        )?;
-        tx.execute("DELETE FROM media WHERE id = ?1", [dup])?;
+        fold_media(tx, dup, keep)?;
     }
     tx.execute("DELETE FROM library_roots WHERE id = ?1", [from])?;
+    Ok(())
+}
+
+/// One file with two rows becomes `keep`: what names `dup` names it instead,
+/// its playlist entries, its history and a download that is to land on it
+/// (D220), it takes `dup`'s EQ if it has none of its own (D178), and `dup`
+/// goes. Its callers have a transaction open.
+pub fn fold_media(tx: &Connection, dup: i64, keep: i64) -> Result<(), DbError> {
+    for sql in [
+        "UPDATE playlist_items SET media_id = ?1 WHERE media_id = ?2",
+        "UPDATE play_history SET media_id = ?1 WHERE media_id = ?2",
+        "UPDATE jobs SET replaces = ?1 WHERE replaces = ?2",
+        "UPDATE media SET eq_preset_id = (SELECT eq_preset_id FROM media WHERE id = ?2)
+          WHERE id = ?1 AND eq_preset_id IS NULL",
+    ] {
+        tx.execute(sql, rusqlite::params![keep, dup])?;
+    }
+    tx.execute("DELETE FROM media WHERE id = ?1", [dup])?;
     Ok(())
 }
 
@@ -803,6 +867,87 @@ mod tests {
         migrate(&conn).unwrap();
     }
 
+    /// D220: a library from before a download could be for a row that is
+    /// already here opens, twice, with its queue as it was and every job in
+    /// it for no row. Through `open`, so the foreign keys are as the app has
+    /// them: a job queued for a track then lets go of it when it goes.
+    #[test]
+    fn a_library_from_before_download_again_opens_and_its_jobs_are_for_no_row() {
+        let dir = std::env::temp_dir().join(format!("hp-db-220-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hurricane-party.db");
+        // Yesterday's schema is today's with the jobs table ending where the
+        // new column begins.
+        let (before, rest) = SCHEMA
+            .split_once(",\n  -- The track this download is for")
+            .unwrap();
+        let after = rest.split_once("\n);").unwrap().1;
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(&format!("{before}\n);{after}")).unwrap();
+        old.execute_batch(
+            "INSERT INTO jobs (id, url, status, created_at, updated_at)
+             VALUES (1, 'https://youtu.be/x', 'queued', 5, 5);",
+        )
+        .unwrap();
+        assert!(!has_column(&old, "jobs", "replaces").unwrap());
+        drop(old);
+
+        drop(open(&path).unwrap());
+        let conn = open(&path).unwrap();
+        let replaces = |id: i64| -> Option<i64> {
+            conn.query_row("SELECT replaces FROM jobs WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(replaces(1), None);
+
+        root(&conn, 1, "D:/Music");
+        let song = track(&conn, 1, "song.mp3");
+        conn.execute("UPDATE jobs SET replaces = ?1", [song])
+            .unwrap();
+        conn.execute("DELETE FROM media WHERE id = ?1", [song])
+            .unwrap();
+        assert_eq!(replaces(1), None, "the id may be another track's next");
+        // SQLite looks for such a job at every removal: by the index, not by
+        // reading every job there has been.
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM jobs WHERE replaces = 1",
+                [],
+                |r| r.get("detail"),
+            )
+            .unwrap();
+        assert!(plan.contains("idx_jobs_replaces"), "{plan}");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D220: a root folded into another keeps a track's download for it, as
+    /// it keeps its place in a list.
+    #[test]
+    fn a_folded_row_hands_its_download_to_the_one_that_stays() {
+        let mut conn = fresh();
+        root(&conn, 2, r"\\?\C:\lib");
+        root(&conn, 3, r"C:\lib");
+        let dup = track(&conn, 2, "both.mp3");
+        let keep = track(&conn, 3, "both.mp3");
+        conn.execute(
+            "INSERT INTO jobs (id, url, status, created_at, updated_at, replaces)
+             VALUES (1, 'https://youtu.be/x', 'queued', 0, 0, ?1)",
+            [dup],
+        )
+        .unwrap();
+
+        assert_eq!(normalize_roots(&mut conn).unwrap(), 1);
+        let replaces: Option<i64> = conn
+            .query_row("SELECT replaces FROM jobs WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(replaces, Some(keep));
+    }
+
     /// D191: a layout saved before the scale was kept gains the column, and
     /// its rows read it as unknown.
     #[test]
@@ -1030,5 +1175,240 @@ mod tests {
             .collect();
         assert_eq!(members, [keep, keep]);
         assert_eq!(normalize_roots(&mut conn).unwrap(), 0);
+    }
+
+    /// Every removal on record: root, relpath, size.
+    fn removals(conn: &Connection) -> Vec<(i64, String, i64)> {
+        conn.prepare("SELECT root_id, relpath, filesize FROM removed ORDER BY root_id, relpath")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// D213: a fold carries what a person removed under the root that goes,
+    /// as it carries the rows. Where both roots have a removal on record at
+    /// one path, the survivor keeps its own.
+    #[test]
+    fn a_folded_root_keeps_what_was_removed_under_it() {
+        let mut conn = fresh();
+        root(&conn, 2, "/mnt/stick-added-by-hand");
+        root(&conn, 3, "/mnt/stick");
+        for (root_id, rel, size) in [
+            (2, "both.mp3", 5),
+            (2, "only-in-2.mp3", 6),
+            (3, "both.mp3", 7),
+        ] {
+            conn.execute(
+                "INSERT INTO removed (root_id, relpath, filesize) VALUES (?1, ?2, ?3)",
+                rusqlite::params![root_id, rel, size],
+            )
+            .unwrap();
+        }
+
+        let tx = conn.transaction().unwrap();
+        fold_root(&tx, 2, 3).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(
+            removals(&conn),
+            [
+                (3, "both.mp3".to_string(), 7),
+                (3, "only-in-2.mp3".to_string(), 6),
+            ]
+        );
+    }
+
+    /// D213: the installed release opens this database too and knows nothing
+    /// of `removed`. Its `fold_root` ends by deleting the root, and a plain
+    /// reference from a removal would refuse that; the cascade lets it
+    /// through and takes the root's removals with it. Through `open`, so
+    /// foreign keys are as the app has them.
+    #[test]
+    fn a_build_from_before_the_table_can_still_let_go_of_a_root() {
+        let dir = std::env::temp_dir().join(format!("hp-db-removed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open(&dir.join("hurricane-party.db")).unwrap();
+        root(&conn, 2, r"\\?\C:\lib");
+        conn.execute(
+            "INSERT INTO removed (root_id, relpath, filesize) VALUES (2, 'kept.mp3', 5)",
+            [],
+        )
+        .unwrap();
+
+        // All that build's fold does to the root, once its rows have moved.
+        conn.execute("DELETE FROM library_roots WHERE id = ?1", [2])
+            .unwrap();
+        assert!(removals(&conn).is_empty());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every job, every column, by name: what a row knows.
+    fn job_rows(conn: &Connection) -> Vec<Vec<(String, rusqlite::types::Value)>> {
+        let mut st = conn.prepare("SELECT * FROM jobs ORDER BY id").unwrap();
+        let names: Vec<String> = st.column_names().iter().map(|n| n.to_string()).collect();
+        st.query_map([], |r| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| Ok((name.clone(), r.get(i)?)))
+                .collect()
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+    }
+
+    /// D10, D26: at launch, a download the last run left `running` goes
+    /// back in the queue, and that is all that happens to it. It keeps the
+    /// stage it died in, the video it is, the bytes it had and the file it
+    /// wrote, which is what makes the run that takes it up a resume and not
+    /// a restart. Nothing that was not running is touched.
+    #[test]
+    fn a_download_left_running_goes_back_in_the_queue_as_it_was() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        for (id, status, stage) in [
+            (1, "running", "download"),
+            (2, "paused", "download"),
+            (3, "failed", "download"),
+            (4, "done", "verify"),
+            (5, "queued", "probe"),
+            (6, "running", "extract"),
+        ] {
+            conn.execute(
+                "INSERT INTO jobs (id, url, want_video, status, stage, title, video_id, outtmpl,
+                                   progress, bytes_done, bytes_total, error, attempts,
+                                   created_at, updated_at, download_root, estimate_bytes)
+                 VALUES (?1, 'https://youtu.be/x', 1, ?2, ?3, 'Some Talk', 'abc',
+                         'D:/Music/youtube/Some Talk [abc].webm', 0.5, 4096, 8192, 'was offline',
+                         2, 7, 7, 'D:/Music', 9000)",
+                rusqlite::params![id, status, stage],
+            )
+            .unwrap();
+        }
+        let before = job_rows(&conn);
+
+        assert_eq!(recover_interrupted(&conn).unwrap(), 2);
+
+        let after = job_rows(&conn);
+        assert_eq!(after.len(), before.len());
+        for (was, is) in before.iter().zip(&after) {
+            let text = |v: &rusqlite::types::Value| match v {
+                rusqlite::types::Value::Text(s) => s.clone(),
+                other => format!("{other:?}"),
+            };
+            let id = text(&was[0].1);
+            let ran = was
+                .iter()
+                .any(|(n, v)| n == "status" && text(v) == "running");
+            for ((name, old), (_, new)) in was.iter().zip(is) {
+                match (ran, name.as_str()) {
+                    (true, "status") => assert_eq!(text(new), "queued", "job {id}"),
+                    // When it was put back, and nothing else about it.
+                    (true, "updated_at") => assert_ne!(new, old, "job {id}"),
+                    _ => assert_eq!(new, old, "job {id}: {name}"),
+                }
+            }
+        }
+        // A second launch finds nothing left to recover.
+        assert_eq!(recover_interrupted(&conn).unwrap(), 0);
+    }
+
+    /// D10: the queue comes back after a hard stop because the database is
+    /// opened in WAL, and this is the only place that says so. What `open`
+    /// sets is read back from the connection it returns; then the files are
+    /// taken as they stand while that connection is still open, with
+    /// nothing closed or checkpointed, which is what a killed app leaves,
+    /// and the launch after it finds the download in them and puts it back
+    /// in the queue.
+    ///
+    /// A kill, not a power cut, and no test here can stand in for one: the
+    /// copy is read through the system's cache, so it holds every commit
+    /// whether or not it had reached the disk. Under `synchronous = NORMAL`,
+    /// which this pins, a power cut leaves the database whole and may still
+    /// take the last commits before it (SQLite's own account of WAL; D204
+    /// lists a job whose last writes went that way). That is the trade
+    /// `open` makes on purpose, against a sync on every progress tick.
+    #[test]
+    fn the_database_opens_in_wal_and_the_queue_is_there_after_the_app_is_killed() {
+        let dir = std::env::temp_dir().join(format!("hp-db-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // `open` makes the folder: a first launch has none.
+        let path = dir.join("first-launch").join("hurricane-party.db");
+        let wal = |p: &std::path::Path| PathBuf::from(format!("{}-wal", p.display()));
+        let pragma = |conn: &Connection, name: &str| -> String {
+            conn.query_row(&format!("PRAGMA {name}"), [], |r| {
+                r.get::<_, rusqlite::types::Value>(0)
+            })
+            .map(|v| match v {
+                rusqlite::types::Value::Text(s) => s,
+                rusqlite::types::Value::Integer(n) => n.to_string(),
+                other => format!("{other:?}"),
+            })
+            .unwrap()
+        };
+
+        let conn = open(&path).unwrap();
+        assert_eq!(pragma(&conn, "journal_mode"), "wal");
+        assert_eq!(pragma(&conn, "synchronous"), "1", "NORMAL, WAL's pairing");
+        // On, whoever turned them on: the bundled SQLite is built with them
+        // on, so this notices `open` switching them off, and would not
+        // notice its own line going while that build default stands.
+        assert_eq!(pragma(&conn, "foreign_keys"), "1");
+        // And they are enforced, not only switched on: a track cannot name a
+        // root that is not there.
+        assert!(conn
+            .execute(
+                "INSERT INTO media (root_id, relpath, kind, title, added_at)
+                 VALUES (99, 'x.mp3', 'audio', 'x', 0)",
+                [],
+            )
+            .is_err());
+        conn.execute(
+            "INSERT INTO jobs (id, url, status, stage, video_id, bytes_done, created_at, updated_at)
+             VALUES (1, 'https://youtu.be/x', 'running', 'download', 'abc', 4096, 0, 0)",
+            [],
+        )
+        .unwrap();
+        assert!(wal(&path).is_file(), "the write went to the log");
+
+        // The app is killed. What it leaves is these two files as they are
+        // now, unclosed and uncheckpointed; the connection above never
+        // closes them.
+        let cut = dir.join("after-the-kill").join("hurricane-party.db");
+        std::fs::create_dir_all(cut.parent().unwrap()).unwrap();
+        for (from, to) in [(path.clone(), cut.clone()), (wal(&path), wal(&cut))] {
+            std::fs::write(to, std::fs::read(from).unwrap()).unwrap();
+        }
+
+        // The next launch: the same `open`, on a database that is already
+        // there, and the recovery lib.rs runs after it.
+        let next = open(&cut).unwrap();
+        assert_eq!(pragma(&next, "journal_mode"), "wal");
+        assert_eq!(recover_interrupted(&next).unwrap(), 1);
+        let kept: (String, String, String, i64) = next
+            .query_row(
+                "SELECT status, stage, video_id, bytes_done FROM jobs WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            kept,
+            (
+                "queued".to_string(),
+                "download".to_string(),
+                "abc".to_string(),
+                4096
+            )
+        );
+
+        drop(next);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

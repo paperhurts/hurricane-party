@@ -47,10 +47,24 @@ pub const MIN_BANDS: u8 = 8;
 pub const MAX_BANDS: u8 = 128;
 
 /// The name of subscriber `id`'s pipe. A Windows name, ungated for the same
-/// reason as `PIPE_NAME`; the POSIX paths in control-api.md land when a port
-/// does.
+/// reason as `PIPE_NAME`; `socket_path` places it where there are sockets.
 pub fn pipe_name(id: u32) -> String {
-    format!(r"\\.\pipe\hurricane-party-viz-{id:04x}")
+    format!("{PIPE_PREFIX}{id:04x}")
+}
+
+const PIPE_PREFIX: &str = r"\\.\pipe\hurricane-party-viz-";
+
+/// Is this a name `pipe_name` makes? For a client to ask of the `stream` it
+/// was given before opening it (D217). Whoever holds the control pipe's name
+/// chooses that string, and on Windows opening one is not only a read: a name
+/// on another machine (`\\host\...`) hands that machine a sign-in.
+pub fn is_pipe_name(name: &str) -> bool {
+    name.strip_prefix(PIPE_PREFIX).is_some_and(|id| {
+        (4..=8).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// How each spectrum value is written.
@@ -364,5 +378,28 @@ mod tests {
     fn pipe_names_are_per_subscriber() {
         assert_eq!(pipe_name(0x7f3a), r"\\.\pipe\hurricane-party-viz-7f3a");
         assert_ne!(pipe_name(1), pipe_name(2));
+    }
+
+    #[test]
+    fn only_a_name_the_player_makes_is_a_stream_of_ours() {
+        for id in [0, 1, 0x7f3a, 0xffff, 0x1_0000, u32::MAX] {
+            assert!(is_pipe_name(&pipe_name(id)), "{id:x}");
+        }
+        for name in [
+            "",
+            r"\\.\pipe\other",
+            r"\\.\pipe\hurricane-party",
+            r"\\.\pipe\hurricane-party-viz-",
+            r"\\.\pipe\hurricane-party-viz-7f3",
+            r"\\.\pipe\hurricane-party-viz-7f3a ",
+            r"\\.\pipe\hurricane-party-viz-7f3a\x",
+            r"\\.\pipe\hurricane-party-viz-..\x",
+            r"\\host\pipe\hurricane-party-viz-7f3a",
+            r"\\host\share\x",
+            r"\\?\UNC\host\pipe\hurricane-party-viz-7f3a",
+            r"C:\file",
+        ] {
+            assert!(!is_pipe_name(name), "{name}");
+        }
     }
 }

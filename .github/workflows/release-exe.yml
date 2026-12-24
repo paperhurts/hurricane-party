@@ -13,11 +13,16 @@ on:
   push:
     tags: ['v*']
 
-# Creating the Release needs write on contents; kicking the pages workflow
-# afterwards needs write on actions; everything else reads.
+# Two jobs, so that the one that builds holds no key. A build runs code from
+# several hundred packages (every build script, every macro, pnpm itself), and
+# a token that can write to this repo, beside that, can replace the zip people
+# download. The build reads and hands its files over; publish has the token,
+# and runs nothing but GitHub's own two actions, 7-Zip and gh.
+#
+# The actions here are pinned by commit, since a tag can be moved. To take a
+# newer one, change the hash and the version beside it together.
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 jobs:
   build:
@@ -26,7 +31,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Left on, the token stays in .git/config for the whole build.
+          persist-credentials: false
 
       - name: Rust toolchain (pinned by rust-toolchain.toml)
         run: |
@@ -34,7 +42,7 @@ jobs:
           cargo --version
 
       - name: Cache cargo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -48,21 +56,22 @@ jobs:
         shell: pwsh
         run: ./tools/fetch-sidecars.ps1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: pnpm
-        run: npm install -g pnpm@9
+        run: npm install -g pnpm@9.15.9
       - name: pnpm install
         run: pnpm install --frozen-lockfile
 
+      # --locked: what ships is what Cargo.lock says, or the build stops.
       - name: Build (no installer)
-        run: pnpm tauri build --no-bundle
+        run: pnpm tauri build --no-bundle -- --locked
 
       # Cap'n Capy (#192, D157): his own small program, beside the player,
       # with the pack it loads. A release build has no console window.
       - name: Build Cap'n Capy
-        run: cargo build --release --manifest-path crates/hp-companion/Cargo.toml
+        run: cargo build --release --locked --manifest-path crates/hp-companion/Cargo.toml
 
       # The sidecars' licences ride along beside them (D133): ffmpeg is GPL,
       # and a copy of the licence and where its source is go with the binary.
@@ -81,13 +90,40 @@ jobs:
       # one (chore/61-…). Tags and main never did, which is why a manual run
       # on a branch was the first to hit it.
       - name: Artifact name without slashes
-        run: echo "SAFE_REF=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
+        id: art
+        run: echo "name=hurricane-party-${GITHUB_REF_NAME//\//-}-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hurricane-party-${{ env.SAFE_REF }}-${{ github.sha }}
+          name: ${{ steps.art.outputs.name }}
           path: out/
           retention-days: 14
+          if-no-files-found: error
+    outputs:
+      artifact: ${{ steps.art.outputs.name }}
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: windows-latest
+    # Creating the Release needs write on contents; kicking the pages workflow
+    # afterwards needs write on actions.
+    permissions:
+      contents: write
+      actions: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # For the tag's annotation, which is the release notes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: out/
 
       # A tag is a release (#66): the same zip, under a name that never
       # changes, attached to a GitHub Release so releases/latest/download/…
@@ -97,7 +133,6 @@ jobs:
       # the earlier `sed '/^$/d'` deleted every blank line, and Markdown ran
       # v0.4.1's five paragraphs into one.
       - name: Publish the release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -118,7 +153,6 @@ jobs:
       # used to need a hand-run of it afterwards. Ask for one here instead:
       # workflow_dispatch is one of the two events GITHUB_TOKEN may raise.
       - name: Rebuild the download page
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run pages.yml --ref main

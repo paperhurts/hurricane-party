@@ -85,6 +85,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\sheet.ps1 -In frames -
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\chrome-sheet.ps1   # redraw skins/eyewall/*.png from its manifest (docs/skin-manifest.md)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\purricane-sheet.ps1   # redraw skins/purricane/*.png the same way (D132)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-test-wsz.ps1  # a synthetic classic .wsz with every sprite labelled, for testing the importer
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-odd-imports.ps1  # the odd skins and companions an importer must refuse or take, into .sid/, and what each should do (D207)
 pnpm tauri build --no-bundle                                # release binary, no installer
 
 cargo test --manifest-path src-tauri/Cargo.toml --lib               # app tests
@@ -102,7 +103,8 @@ streams the spectrum analyser as binary frames for things like an LED wall. Ther
 plugin loader and never will be (D8): this is the whole external surface, and it runs in
 your process, not the app's.
 
-The protocol is **unstable until v1.0**. Build a toy against it, not a product.
+The protocol is frozen at version 1 since v1.0 (D151). `docs/control-api.md` is the
+reference, and `examples/viz_bars.py` a small program to start from.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\control-client.ps1            # handshake, then status
@@ -128,7 +130,7 @@ the two remaining Claude Code commands, are in `CLAUDE.md`.
 |---|---|
 | `src/` | Svelte frontend. One HTML entry point per OS window — `index.html` (the library), `main.html`, `eq.html`, `playlist.html`, `video.html`, and `root.html`, the hidden window that owns the classic three (D41) |
 | `src-tauri/` | Rust core: window engine, pipeline, job queue, SQLite, control server |
-| `crates/hp-control/` | The public control protocol. Unstable until v1.0 |
+| `crates/hp-control/` | The public control protocol, frozen at version 1 since v1.0 (D151) |
 | `skins/eyewall/` | The skin that ships, in `hp-skin/1`, and the template to copy for your own (D90) |
 | `skins/purricane/` | The skin the Purricane theme wears, laid out from the designer's screens (D132) |
 | `docs/` | Specs. `decisions.md` wins over everything |
@@ -140,7 +142,8 @@ the two remaining Claude Code commands, are in `CLAUDE.md`.
 | `.sid/` | Scratch screenshots, gitignored |
 
 Data lives in `%APPDATA%\dev.paperhurts.hurricane-party\` — `hurricane-party.db`,
-`library/`, `skins/` (every skin imported or made), and `cookies.txt` once you have
+the `.lock` beside it that keeps a second player off it (D217), `library/`,
+`skins/` (every skin imported or made), and `cookies.txt` once you have
 exported one from a browser (D113). Deleting that directory is a clean reset.
 
 ## Where the project is
@@ -160,7 +163,7 @@ exported one from a browser (D113). Deleting that directory is a clean reset.
 | v1.2 | **Done 2026-09-29.** Make your own companion and pick which one appears: **Paint a companion…** writes a template to draw on, and **Import companion…** takes that, a finished pack, a folder of frames, or an Aseprite sprite-sheet export with a tag per state, and packs it crisp at both sizes (D162 to D165). **Wee Man**, a tuxedo kitten, comes along as a second companion (D164). A companion stays on top, falls to the floor when another window covers the one he stands on, and goes down with his window when it is minimised (D166). **v1.2.1**: on the floor he stays out front when the player's windows all go down, until you carry him back onto one (D168) |
 | v1.3 | **Done 2026-09-29.** A visuals window for the party: press **VIS** on Main and the music fills a window, or the whole screen on a double-click. Two styles to pick from: **Flow**, trails of light streaming out from a ring of the waveform, the way Geiss and MilkDrop drew them in Winamp, and **Fractal**, a Julia set that turns and changes shape with the music. Both wear the skin's colours (D169, D170) |
 | v1.4 | **Done 2026-09-29.** The Cone radar over your own house: flip **Radar** to **My ZIP**, type your ZIP code, and the loop centres on you, with the rings as distance from you and only the alerts for your spot, not the whole state. For everyone who lives between two radars. The ZIP code table ships inside the app, so nothing new goes out on the network (D171) |
-| v1.5 | **Done 2026-09-30.** **Señor Bones**, a mariachi skeleton with his guitar, joins Cap'n Capy and Wee Man as the third companion (D176), and every companion now dances through the whole song, not only its punchy bits (D175). **EQ AUTO**, as in Winamp: give a track its own EQ with **FOR THIS TRACK**, and with AUTO on it plays that way (D178). Settings have a window of their own, and the library reads like a music library (D173, D174). Along the way: search finds "Eivør" when you type "eivor" (D172), a skin that draws shuffle and repeat the same on and off says so at import (D177), an imported companion can be removed, and Purricane's checkboxes and scrollbars are no longer dark squares and bars (D179, D180) |
+| v1.5 | **Done 2026-09-30.** **Señor Bones**, a mariachi skeleton with his guitar, joins Cap'n Capy and Wee Man as the third companion (D176), and every companion now dances through the whole song, not only its punchy bits (D175). **EQ AUTO**, as in Winamp: give a track its own EQ with **FOR THIS TRACK**, and with AUTO on it plays that way (D178). Settings have a window of their own, and the library reads like a music library (D173, D174). Along the way: search finds "Eivør" when you type "eivor" (D172), a skin that draws shuffle and repeat the same on and off says so at import (D177), an imported companion can be removed, and Purricane's checkboxes and scrollbars are no longer dark squares and bars (D179, D180). **v1.5.1** (Windows): a window dragged onto a screen at another scale takes that screen's size and keeps it, across restarts too (D187 to D193); the Cone radar is crisp (D186); a companion can have up to 32 poses a state (D183); a shaded Main's windows float together after a re-dock or a relaunch (D196); a quick second edit in the playlist lands on the row you pointed at (D197); Main expanded at the bottom of the screen lifts its windows to keep them on it (D198); and a double-click on a shaded playlist no longer throws the windows above it off the top of the screen (D199). **v1.5.2**, stability and security: a download never deletes or writes over what was in the folder before it; pausing, cancelling or quitting ends the download at once and leaves nothing running; the queue rests quietly while the internet is gone and picks up when it is back; **Check files** finishes and stops marking healthy `.mkv`, `.webm`, `.mov` and `.avi` files unreadable; **Download again…** keeps a track's playlists and its EQ; a big folder or a sleeping drive no longer freezes the windows while the library is read or changed; and yt-dlp and its helper, deno, are up to date (D203 to D230) |
 
 The canonical milestone table is in `docs/decisions.md` (D27).
 

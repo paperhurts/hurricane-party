@@ -86,8 +86,9 @@ export function companionTemplateReadme(): string {
     "",
     'Give it a name: change "name" in companion.json.',
     "",
-    "When it is ready, open hurricane-party's library, press Import companion...,",
-    "and pick this folder's companion.json. It becomes the one the companion box starts.",
+    "When it is ready, open Settings from hurricane-party's library, press",
+    "Import companion..., and pick this folder's companion.json. It becomes the one",
+    "the companion box starts.",
     "To share it, zip this folder; a zip imports the same way.",
     "",
   ];

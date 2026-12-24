@@ -11,7 +11,7 @@
 //! pipe of its own (`subscribe_viz`), read on a second thread that sends only
 //! the moment each beat starts.
 
-use hp_control::viz::DecodeError;
+use hp_control::viz::{is_pipe_name, DecodeError};
 use hp_control::{Frame, LayoutInfo, PIPE_NAME, PROTOCOL_VERSION};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::mpsc::Sender;
@@ -75,11 +75,7 @@ pub fn spawn(tx: Sender<Msg>, with_player: bool) {
 /// One connection, from hello to the pipe closing. `Ok` when the player
 /// closed it; `Err` for a failure, including not being able to connect.
 fn session(tx: &Sender<Msg>, connected: &mut bool) -> Result<(), String> {
-    let pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(PIPE_NAME)
-        .map_err(|e| e.to_string())?;
+    let pipe = crate::platform::open_pipe(PIPE_NAME, true).map_err(|e| e.to_string())?;
     let player = crate::platform::pipe_server(&pipe);
     let mut out = pipe.try_clone().map_err(|e| e.to_string())?;
     let mut lines = BufReader::new(pipe);
@@ -193,10 +189,16 @@ pub fn parse(line: &str) -> Line {
         Some(LAYOUT_ID) => serde_json::from_value(result.clone())
             .map(Line::Layout)
             .unwrap_or(Line::Other),
-        Some(VIZ_ID) => result["stream"]
-            .as_str()
-            .map(|s| Line::Stream(s.into()))
-            .unwrap_or(Line::Other),
+        // Opened by name, so only a name the player makes (D217): the pipe is
+        // whoever's got to it first, and `\\host\share\x` in its answer would
+        // have him sign in to `host` as the person he runs for.
+        Some(VIZ_ID) => match result["stream"].as_str() {
+            Some(s) if is_pipe_name(s) => Line::Stream(s.into()),
+            other => {
+                eprintln!("hp-companion: {other:?} is not a viz stream; no dancing this time");
+                Line::Other
+            }
+        },
         _ => Line::Other,
     }
 }
@@ -208,7 +210,7 @@ fn watch_beats(name: String, tx: Sender<Msg>) {
     let _ = std::thread::Builder::new()
         .name("beats".into())
         .spawn(move || {
-            let Ok(mut pipe) = std::fs::File::open(&name) else {
+            let Ok(mut pipe) = crate::platform::open_pipe(&name, false) else {
                 eprintln!("hp-companion: could not open the viz stream; no dancing this time");
                 return;
             };
@@ -326,6 +328,23 @@ mod tests {
             parse(line),
             Line::Stream(r"\\.\pipe\hurricane-party-viz-7f3a".into())
         );
+    }
+
+    /// D217: a name that is not the player's is never opened.
+    #[test]
+    fn a_stream_that_is_not_the_players_is_not_one() {
+        for name in [
+            r"\\host\share\x",
+            r"\\host\pipe\hurricane-party-viz-7f3a",
+            r"\\?\UNC\host\pipe\hurricane-party-viz-7f3a",
+            r"\\.\pipe\other",
+            r"\\.\pipe\hurricane-party-viz-7f3a\..\other",
+            r"C:\x",
+            "",
+        ] {
+            let line = serde_json::json!({ "id": 4, "ok": true, "result": { "stream": name } });
+            assert_eq!(parse(&line.to_string()), Line::Other, "{name}");
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ I recommended against it and you overruled me. Fair — the hybrid would have lo
 - Drag any one **by its top 14 pixels** → moves that window
 - Bond to another window's edge when within ~10px
 - Once bonded, **title-bar drag moves the whole group**
-- **Drag a shared edge → resizes both neighbors** (the Excel splitter)
+- **Drag a shared edge → resizes both neighbors** (the Excel splitter). It stops before it would push a title bar out of reach (D224)
 - **Double-click a shared edge → demagnetizes**, and the group correctly splits into two
 - Clicking any one raises all of them together
 - Works across two monitors with different DPI
@@ -44,7 +44,7 @@ You changed this and I think it's better than classic Winamp. Stating it precise
 | **Double-click a shared edge** | Demagnetize. The bond breaks; windows are independent again |
 | Drag a window near another | Bond forms within ~10px |
 | Drag a group toward a screen edge | Snaps to the edge within ~10px; never past the point where a member's title bar leaves the display's work area (D88) |
-| **Minimise** on Main's title bar | The whole bonded group goes to the taskbar behind Main's one button; restoring Main brings it back. The satellites have no button of their own (D59, D86) |
+| **Minimise** on Main's title bar | The whole bonded group goes to the taskbar behind Main's one button; restoring Main brings it back. The satellites have no button of their own (D59, D86). Main minimised any other way, from the taskbar or with Win+M, takes them too (D224) |
 
 This is a tiling-window-manager model wearing Winamp's clothes, and it's genuinely nicer than positional adhesion. It also means the graph edges carry more than an offset:
 
