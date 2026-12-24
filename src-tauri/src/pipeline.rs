@@ -1826,8 +1826,8 @@ async fn download_media(
     job_id: Option<i64>,
     want_video: bool,
     root: &Path,
-    site: Option<&Path>,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
+    stays_in(root, &probed.folder).await?;
     // The probe has ended and its child with it: a Pause or a Cancel since
     // then had nothing to kill (D206).
     goes_on(app, job_id)?;
@@ -1900,7 +1900,7 @@ async fn download_media(
     // persisting each one is a SQLite write per tick for every concurrent job.
     // Throttle to ~4Hz; the final state is always written on completion below.
     let mut last_persist = std::time::Instant::now() - std::time::Duration::from_secs(1);
-    let no_single_before = want_video && single_file(root, site, &probed.id).is_none();
+    let no_single_before = want_video && single_file(root, &probed.id).is_none();
     // The file this download wrote, once it can be told which one that is
     // (D204). Looked for as the transfer ends, not only when yt-dlp exits:
     // the tags and the cover are still to come then, and a Pause or a kill
@@ -1908,7 +1908,7 @@ async fn download_media(
     let mut wrote: Option<PathBuf> = None;
     let note_output = |wrote: &mut Option<PathBuf>| {
         if wrote.is_none() {
-            *wrote = sole_output(root, site, &probed.id, want_video);
+            *wrote = sole_output(root, &probed.id, want_video);
             if let (Some(id), Some(path)) = (job_id, wrote.as_deref()) {
                 with_db(app, |conn| crate::jobs::set_output(conn, id, path).ok());
             }
@@ -1969,13 +1969,13 @@ async fn download_media(
     // the job then clears nothing away.
     let out = match &wrote {
         Some(path) => path.clone(),
-        None => downloaded_output(root, site, &probed.id, want_video).ok_or_else(|| {
+        None => downloaded_output(root, &probed.id, want_video).ok_or_else(|| {
             PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id))
         })?,
     };
     // A video that came as one file is this download's own when there was no
     // such file before it (D222).
-    let single = || single_file(root, site, &probed.id);
+    let single = || single_file(root, &probed.id);
     if wrote.is_none() && no_single_before && single().as_ref() == Some(&out) {
         wrote = Some(out.clone());
         if let Some(id) = job_id {
@@ -1993,38 +1993,37 @@ async fn download_media(
 /// Never taken for a finished video before a download, when a `.webm` can be
 /// the audio path's intermediate (`find_video_by_id`). Once yt-dlp has ended
 /// well it has written this file, or said that it is there already.
-fn single_file(root: &Path, site: Option<&Path>, id: &str) -> Option<PathBuf> {
-    sole_by_id(root, site, id, |p| {
+fn single_file(root: &Path, id: &str) -> Option<PathBuf> {
+    sole_by_id(root, id, |p| {
         crate::localimport::kind_of(p) == Some("video")
     })
 }
 
-/// The folder of a download's site where a person has made it a link, to a
-/// bigger disk (D228). yt-dlp writes through it, so it is looked in as any
-/// folder of the root is, while no other link is asked anything: one can lead
-/// to a server that has gone.
-fn linked_site(root: &Path, folder: &str) -> Option<PathBuf> {
-    let site = root.join(folder);
-    let is_link = std::fs::symlink_metadata(&site).is_ok_and(|m| m.file_type().is_symlink());
-    (!folder.is_empty() && is_link).then_some(site)
-}
-
-/// Invariant (D228): what a site's linked folder leads to has answered before
-/// its download starts. A folder that can't be read looks empty, and a file
-/// that was there all along would then be taken for this job's own, and
-/// cleared away. Asked off the async threads, since a server can take a while.
-async fn answers(site: &Path) -> Result<()> {
-    let dir = site.to_path_buf();
-    let asked = tauri::async_runtime::spawn_blocking(move || std::fs::read_dir(dir).map(drop));
-    let why = match asked.await {
-        Ok(Ok(())) => return Ok(()),
-        Ok(Err(e)) => e.to_string(),
-        Err(e) => e.to_string(),
-    };
+/// Invariant (D228): nothing is downloaded through a link that leads out of
+/// the root. A person can make a site's folder one, to a bigger disk, and
+/// yt-dlp writes through it. But no lookup here passes a link, and the player
+/// is given only what lies in a library folder (D29), so what landed there
+/// was fetched whole, and then neither found nor played.
+///
+/// Asked off the async threads: a link can lead to a server that has gone.
+async fn stays_in(root: &Path, folder: &str) -> Result<()> {
+    let (root, site) = (root.to_path_buf(), root.join(folder));
+    let asked = site.clone();
+    let out = tauri::async_runtime::spawn_blocking(move || leads_out(&root, &asked));
+    if !out.await.map_err(|e| PipelineError::Io(e.to_string()))? {
+        return Ok(());
+    }
     Err(PipelineError::Io(format!(
-        "The folder {} is a link, and what it leads to can't be opened: {why}",
+        "The folder {} is a link to a place outside the download folder, and the player can't open what lands there. Pick the folder it leads to as the download folder, and add this link again.",
         site.display()
     )))
+}
+
+/// Whether a site's folder is a link, and to a place that is not in the root
+/// or can't be told.
+fn leads_out(root: &Path, site: &Path) -> bool {
+    let is_link = std::fs::symlink_metadata(site).is_ok_and(|m| m.file_type().is_symlink());
+    is_link && !is_within(root, site)
 }
 
 /// The file a download just wrote, when it can be told which one that is
@@ -2038,25 +2037,19 @@ async fn answers(site: &Path) -> Result<()> {
 /// same name, and there is no telling them apart by it. The answer is then
 /// none, and the job clears nothing away, which leaves a file behind where
 /// the other guess deletes one.
-fn sole_output(root: &Path, site: Option<&Path>, id: &str, want_video: bool) -> Option<PathBuf> {
+fn sole_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
     let keep: fn(&Path) -> bool = if want_video {
         is_video_container
     } else {
         |_| true
     };
-    sole_by_id(root, site, id, keep)
+    sole_by_id(root, id, keep)
 }
 
 /// The one file of a kind under `root` that carries `[id]`, one folder below
 /// it, or none when there are two.
-fn sole_by_id(
-    root: &Path,
-    site: Option<&Path>,
-    id: &str,
-    keep: fn(&Path) -> bool,
-) -> Option<PathBuf> {
+fn sole_by_id(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<PathBuf> {
     let mut all = all_by_id_where(root, id, keep);
-    all.extend(site.map_or_else(Vec::new, |site| all_by_id_where(site, id, keep)));
     if all.len() != 1 {
         return None;
     }
@@ -2104,25 +2097,12 @@ fn all_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Vec<PathBu
 /// and reporting that path made the video's row collide with the audio's,
 /// leaving the MP4 on disk with no row in the library. A video that is in
 /// none of the containers a merge makes is the one file it came as.
-fn downloaded_output(
-    root: &Path,
-    site: Option<&Path>,
-    id: &str,
-    want_video: bool,
-) -> Option<PathBuf> {
-    let single = || want_video.then(|| single_file(root, site, id)).flatten();
-    already_there(root, site, id, want_video).or_else(single)
-}
-
-/// What a job finds of its download before it asks yt-dlp for it, in the root
-/// or in its site's folder where that is a link (`linked_site`).
-fn already_there(root: &Path, site: Option<&Path>, id: &str, want_video: bool) -> Option<PathBuf> {
-    let find = if want_video {
-        find_video_by_id
+fn downloaded_output(root: &Path, id: &str, want_video: bool) -> Option<PathBuf> {
+    if want_video {
+        find_video_by_id(root, id).or_else(|| single_file(root, id))
     } else {
-        find_by_id
-    };
-    find(root, id).or_else(|| find(site?, id))
+        find_by_id(root, id)
+    }
 }
 
 /// The `[id]` yt-dlp wrote into a downloaded file's name (`Song [abc123].mp4`),
@@ -2186,7 +2166,7 @@ pub(crate) fn is_video_container(p: &Path) -> bool {
 /// What is behind one lies elsewhere, and is found there if that is under the
 /// root. A copy of a video seen through one was handed on and then refused
 /// for lying outside the root, so a download that was whole failed, at every
-/// Retry. The one that is looked in is its site's own folder (`linked_site`).
+/// Retry. No download is sent through one that leads out (`stays_in`).
 fn is_link(e: &std::fs::DirEntry) -> bool {
     e.file_type().is_ok_and(|t| t.is_symlink())
 }
@@ -2602,12 +2582,6 @@ pub async fn import_job(
         .and_then(|id| with_db(app, |conn| crate::jobs::own_output(conn, id)))
         .flatten();
 
-    let site = linked_site(&root, &probed.folder);
-    if let Some(site) = &site {
-        answers(site).await?;
-    }
-    let site = site.as_deref();
-
     // Resume derives its recovery from what is on disk, not from the recorded
     // stage: a status column is written by a process that then died, possibly
     // between the write and its effect. The filesystem cannot disagree with
@@ -2618,7 +2592,7 @@ pub async fn import_job(
         // container counts as finished: after an audio-only import the id's
         // file is an MP3, and taking it as the video "done" is #22. The MP3's
         // source was tidied away, so this really does download again (D80).
-        let (file, source, made_here) = match already_there(&root, site, &probed.id, true) {
+        let (file, source, made_here) = match find_video_by_id(&root, &probed.id) {
             // Finished by an earlier run of this job, or there before it.
             Some(found) => {
                 let source = own_source(mine.as_deref(), &found, &root);
@@ -2627,7 +2601,7 @@ pub async fn import_job(
             }
             None => {
                 let (fetched, wrote) =
-                    download_media(app, url, &probed, job_id, true, &root, site).await?;
+                    download_media(app, url, &probed, job_id, true, &root).await?;
                 let source = own_source(wrote.as_deref(), &fetched, &root);
                 (fetched, source, true)
             }
@@ -2664,7 +2638,7 @@ pub async fn import_job(
         });
     }
 
-    let existing = already_there(&root, site, &probed.id, false);
+    let existing = find_by_id(&root, &probed.id);
     let already_mp3 = existing.as_deref().is_some_and(is_mp3);
 
     let (mp3, source, made_here) = match existing {
@@ -2686,8 +2660,7 @@ pub async fn import_job(
         }
         // Either a `.part` (which `--continue` picks up mid-file) or nothing.
         None => {
-            let (fetched, wrote) =
-                download_media(app, url, &probed, job_id, false, &root, site).await?;
+            let (fetched, wrote) = download_media(app, url, &probed, job_id, false, &root).await?;
             let mp3 = extract_mp3(app, url, &fetched, &probed, job_id).await?;
             (mp3, own_source(wrote.as_deref(), &fetched, &root), true)
         }
@@ -3052,31 +3025,25 @@ mod tests {
         put(&wrote);
         put(&ours.join("Song [zzz999].jpg"));
         put(&ours.join("Other [zzz999].webm.part"));
-        assert_eq!(
-            sole_output(&root, None, "zzz999", false),
-            Some(wrote.clone())
-        );
+        assert_eq!(sole_output(&root, "zzz999", false), Some(wrote.clone()));
 
         // A second copy in another folder one below the root.
         let theirs = talks.join("Song [zzz999].webm");
         put(&theirs);
-        assert_eq!(sole_output(&root, None, "zzz999", false), None);
+        assert_eq!(sole_output(&root, "zzz999", false), None);
         std::fs::remove_file(&theirs).unwrap();
 
         // Or at the top of the root, in another container.
         let theirs = root.join("Song [zzz999].opus");
         put(&theirs);
-        assert_eq!(sole_output(&root, None, "zzz999", false), None);
+        assert_eq!(sole_output(&root, "zzz999", false), None);
         std::fs::remove_file(&theirs).unwrap();
-        assert_eq!(
-            sole_output(&root, None, "zzz999", false),
-            Some(wrote.clone())
-        );
+        assert_eq!(sole_output(&root, "zzz999", false), Some(wrote.clone()));
 
         // Alone, but not where the template writes.
         std::fs::remove_file(&wrote).unwrap();
         put(&root.join("Song [zzz999].webm"));
-        assert_eq!(sole_output(&root, None, "zzz999", false), None);
+        assert_eq!(sole_output(&root, "zzz999", false), None);
 
         // A video download writes a video container. The MP3 an audio import
         // left, and a `.webm`, are not that, and do not make it two (#22).
@@ -3084,9 +3051,9 @@ mod tests {
         put(&video);
         put(&ours.join("Clip [vvv111].mp3"));
         put(&ours.join("Clip [vvv111].webm"));
-        assert_eq!(sole_output(&root, None, "vvv111", true), Some(video));
-        assert_eq!(sole_output(&root, None, "vvv111", false), None);
-        assert_eq!(sole_output(&root, None, "nope", true), None);
+        assert_eq!(sole_output(&root, "vvv111", true), Some(video));
+        assert_eq!(sole_output(&root, "vvv111", false), None);
+        assert_eq!(sole_output(&root, "nope", true), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3317,16 +3284,16 @@ mod tests {
             None,
             "before a download it may be an audio job's source"
         );
-        assert_eq!(downloaded_output(&root, None, "abc123", true), Some(webm));
+        assert_eq!(downloaded_output(&root, "abc123", true), Some(webm));
         // Not one the library would not show.
         let flv = dir.join("Tape [def456].flv");
         std::fs::write(&flv, b"x").unwrap();
-        assert_eq!(downloaded_output(&root, None, "def456", true), None);
+        assert_eq!(downloaded_output(&root, "def456", true), None);
         // For its sound alone, that one will do.
-        assert_eq!(downloaded_output(&root, None, "def456", false), Some(flv));
+        assert_eq!(downloaded_output(&root, "def456", false), Some(flv));
         // Two of them cannot be told apart.
         std::fs::write(dir.join("kept").join("Clip [abc123].webm"), b"x").unwrap();
-        assert_eq!(downloaded_output(&root, None, "abc123", true), None);
+        assert_eq!(downloaded_output(&root, "abc123", true), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3341,20 +3308,20 @@ mod tests {
         std::fs::write(tmp.join("Song [abc123].mp3"), b"x").unwrap();
         std::fs::write(tmp.join("Song [abc123].mp4"), b"x").unwrap();
         assert_eq!(
-            downloaded_output(&tmp, None, "abc123", true)
+            downloaded_output(&tmp, "abc123", true)
                 .unwrap()
                 .file_name()
                 .unwrap(),
             "Song [abc123].mp4"
         );
         assert_eq!(
-            downloaded_output(&tmp, None, "abc123", false)
+            downloaded_output(&tmp, "abc123", false)
                 .unwrap()
                 .file_name()
                 .unwrap(),
             "Song [abc123].mp3"
         );
-        assert!(downloaded_output(&tmp, None, "nope", true).is_none());
+        assert!(downloaded_output(&tmp, "nope", true).is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -3579,87 +3546,54 @@ mod tests {
         std::fs::write(&ours, b"x").unwrap();
         crate::platform::link_folder(&root.join("youtube"), &root.join("b"));
         assert_eq!(find_video_by_id(&root, "abc123"), Some(ours.clone()));
-        assert_eq!(sole_output(&root, None, "abc123", true), Some(ours));
+        assert_eq!(sole_output(&root, "abc123", true), Some(ours));
         for at in [root.join("a"), root.join("b")] {
             let _ = std::fs::remove_dir(&at).or_else(|_| std::fs::remove_file(&at));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// D228: a site's folder that is itself a link, to a bigger disk. yt-dlp
-    /// writes through it, and a download that was whole was not found, and
-    /// failed at every Retry. It is looked in as any folder is, and no other
-    /// link is.
+    /// D228: a site's folder that is itself a link. One that leads out of the
+    /// root is told before anything is fetched, since what lands there is
+    /// neither found nor played. One that leads to a folder of the root is no
+    /// harm: the file is found where it lies.
     #[test]
-    fn a_sites_folder_that_is_a_link_is_looked_in_as_any_other() {
+    fn nothing_is_downloaded_through_a_link_that_leads_out() {
         let dir = std::env::temp_dir().join("hp-228-linked-site");
         let _ = std::fs::remove_dir_all(&dir);
-        let (root, big, nas) = (dir.join("root"), dir.join("big"), dir.join("nas"));
-        for folder in [&root.join("generic"), &big, &nas] {
+        let (root, big) = (dir.join("root"), dir.join("big"));
+        let inside = root.join("Mine");
+        for folder in [&root.join("generic"), &big, &inside] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        let (site, other) = (root.join("youtube"), root.join("NAS"));
-        crate::platform::link_folder(&big, &site);
-        crate::platform::link_folder(&nas, &other);
-        assert_eq!(linked_site(&root, "youtube"), Some(site.clone()));
-        for no_link in ["generic", "vimeo", ""] {
-            assert_eq!(linked_site(&root, no_link), None, "{no_link}");
+        let (out, home) = (root.join("youtube"), root.join("vimeo"));
+        crate::platform::link_folder(&big, &out);
+        crate::platform::link_folder(&inside, &home);
+        // The root may be reached by a link itself.
+        let other_name = dir.join("music");
+        crate::platform::link_folder(&root, &other_name);
+        let asked = |root: &Path, folder: &str| {
+            let asked = tauri::async_runtime::block_on(stays_in(root, folder));
+            asked.err().map(|e| e.to_string())
+        };
+
+        for root in [&root, &other_name] {
+            let why = asked(root, "youtube").expect("it leads out");
+            assert!(why.contains(&*root.join("youtube").to_string_lossy()));
+            assert!(why.contains("is a link"), "{why}");
+            for folder in ["vimeo", "generic", "not-there", ""] {
+                assert_eq!(asked(root, folder), None, "{folder}");
+            }
         }
-        let at = linked_site(&root, "youtube");
-        let at = at.as_deref();
-        let there = |video| already_there(&root, at, "abc123", video);
-        let ended = |video| downloaded_output(&root, at, "abc123", video);
-        let sole = |video| sole_output(&root, at, "abc123", video);
+        std::fs::write(home.join("Song [abc123].webm"), b"x").unwrap();
+        let own = Some(inside.join("Song [abc123].webm"));
+        assert_eq!(sole_output(&root, "abc123", false), own);
 
-        // Behind a link that is not its site's: not there, before or after.
-        std::fs::write(nas.join("Song [abc123].mp3"), b"x").unwrap();
-        std::fs::write(nas.join("Song [abc123].mp4"), b"x").unwrap();
-        for video in [false, true] {
-            assert_eq!(
-                (there(video), ended(video), sole(video)),
-                (None, None, None)
-            );
-        }
-
-        // An audio download's source, with what lies beside it. The job's own,
-        // by what clears a source away as well, and found again after a Pause.
-        for name in [
-            "Song [abc123].webm",
-            "Song [abc123].jpg",
-            "Song [abc123].webm.part",
-            "Song [abc123].part.mp3",
-            "Other [xyz].webm",
-        ] {
-            std::fs::write(site.join(name), b"x").unwrap();
-        }
-        let webm = site.join("Song [abc123].webm");
-        let found = Some(webm.clone());
-        assert_eq!((there(false), sole(false)), (found.clone(), found.clone()));
-        assert_eq!(
-            own_source(Some(&webm), &webm.with_extension("mp3"), &root),
-            found
-        );
-        // A video that came as one file is known when yt-dlp has ended.
-        assert_eq!((there(true), ended(true)), (None, found));
-
-        // A finished one is found before anything is fetched over it, and two
-        // files are nobody's own.
-        let (mp3, mp4) = (webm.with_extension("mp3"), webm.with_extension("mp4"));
-        std::fs::write(&mp3, b"x").unwrap();
-        assert_eq!((there(false), sole(false)), (Some(mp3), None));
-        std::fs::write(&mp4, b"x").unwrap();
-        assert_eq!((there(true), sole(true)), (Some(mp4.clone()), Some(mp4)));
-        std::fs::write(root.join("generic").join("Song [abc123].mp4"), b"x").unwrap();
-        assert_eq!(sole(true), None, "one in an ordinary folder as well");
-
-        // Where it leads has to answer, or what is there would look new.
-        let asked = || tauri::async_runtime::block_on(answers(&site));
-        assert!(asked().is_ok());
+        // One that leads nowhere just now can't be told to stay.
         std::fs::rename(&big, dir.join("away")).unwrap();
-        let why = asked().unwrap_err().to_string();
-        assert!(why.contains("is a link"), "{why}");
+        assert!(asked(&root, "youtube").is_some());
 
-        for link in [&site, &other] {
+        for link in [&out, &home, &other_name] {
             let _ = std::fs::remove_dir(link).or_else(|_| std::fs::remove_file(link));
         }
         let _ = std::fs::remove_dir_all(&dir);
