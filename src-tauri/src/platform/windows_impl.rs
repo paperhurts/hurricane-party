@@ -508,6 +508,50 @@ impl WindowPlatform for Win32Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    /// D228: Windows keeps a disk mounted on a folder as it keeps a junction.
+    /// One that has a letter as well is where its letter says, so the folder
+    /// is a link to it. The kind with no letter takes an administrator to
+    /// make: what is asked of it here is asked of an ordinary folder.
+    #[test]
+    fn a_folder_that_leads_to_a_disk_with_a_letter_is_a_link() {
+        let dir = std::env::temp_dir().join("hp-228-volume");
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(real.join("in")).unwrap();
+        let there = real.canonicalize().unwrap();
+        let there = there.to_string_lossy();
+        let there = there.trim_start_matches(r"\\?\");
+        let (letter, below) = there.split_at(3);
+        let volume = std::process::Command::new("mountvol")
+            .args([letter, "/L"])
+            .output()
+            .unwrap();
+        let volume = String::from_utf8_lossy(&volume.stdout).trim().to_string();
+        assert!(volume.starts_with(r"\\?\Volume{"), "{volume}");
+
+        let (mounted, junction) = (dir.join("mounted"), dir.join("junction"));
+        crate::platform::link_folder(Path::new(&format!("{volume}{below}")), &mounted);
+        crate::platform::link_folder(&real, &junction);
+        let to = std::fs::read_link(&mounted).unwrap();
+        assert!(to.to_string_lossy().starts_with(&volume), "{to:?}");
+        let link = |at: &Path| {
+            let kind = std::fs::symlink_metadata(at).unwrap().file_type();
+            crate::localimport::is_link(kind, at)
+        };
+        assert!(link(&mounted) && link(&junction));
+        assert!(!link(&real) && !link(&junction.join("in")));
+
+        use crate::localimport::at_its_own_path;
+        assert!(at_its_own_path(&real) && at_its_own_path(&junction.join("in")));
+        assert!(!at_its_own_path(&mounted) && !at_its_own_path(&junction));
+
+        for link in [&mounted, &junction] {
+            std::fs::remove_dir(link).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // Only the refusal is testable without a window opening on the desk.
     #[test]

@@ -308,7 +308,7 @@ pub fn in_bin(rel: &Path) -> bool {
 }
 
 /// Whether the way from `root` down to `rel` goes through a link: a symlink,
-/// or on Windows a junction or a drive mounted on a folder too (D227).
+/// or on Windows a junction (D227), and see `is_link`.
 ///
 /// What is behind one is not in the library. A scan goes into none, since
 /// one can lead back to where it lies, and a file has one place: taken in
@@ -318,8 +318,32 @@ pub fn through_link(root: &Path, rel: &Path) -> bool {
     let mut at = root.to_path_buf();
     rel.components().any(|part| {
         at.push(part);
-        std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+        std::fs::symlink_metadata(&at).is_ok_and(|m| is_link(m.file_type(), &at))
     })
+}
+
+/// Whether something in a folder is a link to another place, by its type and
+/// its path. A disk mounted on a folder has the type of one on Windows, and
+/// is none where the disk has no letter: what is on it is nowhere else. With
+/// a letter that is where it is, and the folder is one more way to it (D228).
+///
+/// Only such a folder is followed to be asked, never a link: that can lead to
+/// a server that has gone.
+pub fn is_link(kind: std::fs::FileType, path: &Path) -> bool {
+    let on_a_disk = |to: PathBuf| to.to_string_lossy().starts_with(r"\\?\Volume{");
+    let mounted = || std::fs::read_link(path).is_ok_and(on_a_disk) && at_its_own_path(path);
+    kind.is_symlink() && !mounted()
+}
+
+/// Whether a folder is where its path says, by way of no link of its own.
+pub(crate) fn at_its_own_path(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(real), Ok(dir)) => real == dir.join(name),
+        _ => false,
+    }
 }
 
 /// Every file under `dir` the library claims, in walk order: what a scan of a

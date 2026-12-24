@@ -2162,13 +2162,15 @@ pub(crate) fn is_video_container(p: &Path) -> bool {
 }
 
 /// Whether an entry of a folder is a link, and so no place to look for a
-/// download: not a junction or a drive mounted on a folder either (D228).
-/// What is behind one lies elsewhere, and is found there if that is under the
-/// root. A copy of a video seen through one was handed on and then refused
-/// for lying outside the root, so a download that was whole failed, at every
-/// Retry. No download is sent through one that leads out (`stays_in`).
+/// download: a junction is one too, and a disk mounted on a folder that has a
+/// letter as well (D228). What is behind one lies elsewhere, and is found
+/// there if that is under the root. A copy of a video seen through one was
+/// handed on and then refused for lying outside the root, so a download that
+/// was whole failed, at every Retry. No download is sent through one that
+/// leads out (`stays_in`).
 fn is_link(e: &std::fs::DirEntry) -> bool {
-    e.file_type().is_ok_and(|t| t.is_symlink())
+    e.file_type()
+        .is_ok_and(|t| crate::localimport::is_link(t, &e.path()))
 }
 
 /// The first file under `root` that carries `[id]` and that `keep` counts, by
