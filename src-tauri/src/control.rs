@@ -719,6 +719,8 @@ fn apply(app: &AppHandle, change: impl FnOnce(&mut Mirror)) {
     // The system's media controls say the same (D231).
     if state_changed || track_changed {
         crate::media_keys::tell(app);
+        // And a sound that begins is given the app's name (D232).
+        crate::sound_name::tell(app);
     }
 
     let bc = app.state::<Broadcaster>();

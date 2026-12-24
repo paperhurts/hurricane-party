@@ -2,7 +2,8 @@
 //!
 //! Every `unsafe` block in the window engine is in this file. The folder
 //! watch (#111) is in `tree`, beside it, what ends a download (D221) is in
-//! `job`, and the media keys (D231) are in `media`.
+//! `job`, the media keys (D231) are in `media`, and the name of the app's
+//! sound (D232) is in `sound`.
 
 use super::{
     DiskSpace, MediaControls, MediaKey, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume,
@@ -25,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 mod job;
 mod media;
+mod sound;
 mod tree;
 
 pub struct Win32Platform;
@@ -242,6 +244,32 @@ impl WindowPlatform for Win32Platform {
                 None
             }
         }
+    }
+
+    fn engine_process(&self, w: &tauri::WebviewWindow, found: Box<dyn FnOnce(u32) + Send>) {
+        let asked = w.with_webview(move |w| {
+            let mut pid = 0;
+            // SAFETY: the webview's own interfaces, on the main thread, where
+            // it lives and where this is called; the number outlives the call.
+            let said = unsafe {
+                w.controller()
+                    .CoreWebView2()
+                    .and_then(|v| v.BrowserProcessId(&mut pid))
+            };
+            match said {
+                Ok(()) => found(pid),
+                Err(e) => eprintln!("sound name: the engine did not say which program it is: {e}"),
+            }
+        });
+        if let Err(e) = asked {
+            eprintln!("sound name: the engine could not be asked: {e}");
+        }
+    }
+
+    fn name_sound(&self, engine: u32, name: &str) -> bool {
+        // Tried again as long as something plays, so not said each time: a
+        // machine whose sound service is off would fill the log.
+        sound::name(engine, name).unwrap_or(false)
     }
 
     fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {

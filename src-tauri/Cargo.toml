@@ -78,6 +78,11 @@ windows = { version = "0.61", features = [
   # folder, and hearing an eject so the watch lets go of the drive.
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Foundation",
+  # The app's name on its sound in the volume list (D232).
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
   "Win32_Security",
   # Who may open the pipes, written out as Windows reads it (D217).
   "Win32_Security_Authorization",

@@ -11,7 +11,7 @@
 //! with it.
 
 use super::super::ProcessTree;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -23,8 +23,8 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_TERMINATE,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_ACCESS_RIGHTS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
 
 /// A job object that ends what is in it when its last handle closes. This is
@@ -40,8 +40,18 @@ unsafe impl Send for Job {}
 struct Process(HANDLE);
 
 impl Process {
+    /// To put it in a job, and end it.
     fn open(pid: u32) -> windows::core::Result<Process> {
         let rights = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        Process::with(rights, pid)
+    }
+
+    /// Only to ask about it.
+    fn look(pid: u32) -> windows::core::Result<Process> {
+        Process::with(PROCESS_QUERY_LIMITED_INFORMATION, pid)
+    }
+
+    fn with(rights: PROCESS_ACCESS_RIGHTS, pid: u32) -> windows::core::Result<Process> {
         // SAFETY: opens a handle no child inherits; `drop` closes it.
         unsafe { OpenProcess(rights, false, pid) }.map(Process)
     }
@@ -52,6 +62,17 @@ impl Process {
         // SAFETY: four times to fill, all of which outlive the call.
         unsafe { GetProcessTimes(self.0, &mut made, &mut left, &mut kernel, &mut user) }.ok()?;
         Some(ticks(made))
+    }
+
+    /// The program it runs, by its whole path.
+    fn program(&self) -> Option<String> {
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let into = PWSTR(path.as_mut_ptr());
+        // SAFETY: the call is told how much room there is, and says how much
+        // it used.
+        unsafe { QueryFullProcessImageNameW(self.0, PROCESS_NAME_WIN32, into, &mut len) }.ok()?;
+        Some(String::from_utf16_lossy(&path[..len as usize]))
     }
 }
 
@@ -69,7 +90,7 @@ fn is_its_child(ours: Option<u64>, theirs: Option<u64>, now: u64) -> bool {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        // SAFETY: opened in `open`, and closed nowhere else.
+        // SAFETY: opened in `with`, and closed nowhere else.
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
@@ -97,6 +118,24 @@ fn children_of(pid: u32) -> Vec<u32> {
         let _ = CloseHandle(table);
     }
     found
+}
+
+/// Whether `child` is a helper `parent` has started: the same program, both
+/// running (D232). Asked with both open, so that neither number can go to
+/// another program. Not by when they were started, as a download's child is
+/// (`is_its_child`): a helper can be started hours after its parent, and a
+/// clock set back in between would make it no child for as long as it runs.
+/// Nothing is ended on this answer, so being the same program is enough.
+pub fn is_helper(parent: u32, child: u32) -> bool {
+    let (Ok(ours), Ok(theirs)) = (Process::look(parent), Process::look(child)) else {
+        return false;
+    };
+    let same = matches!(
+        (ours.program(), theirs.program()),
+        (Some(ours), Some(theirs)) if ours.eq_ignore_ascii_case(&theirs)
+    );
+    // Last: it reads the whole process table.
+    same && children_of(parent).contains(&child)
 }
 
 impl Job {
@@ -231,7 +270,6 @@ mod tests {
     use windows::Win32::System::JobObjects::{
         JobObjectBasicProcessIdList, QueryInformationJobObject,
     };
-    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -266,20 +304,8 @@ mod tests {
 
     /// The file name of a program, or of one that has just gone, nothing.
     fn name_of(pid: u32) -> String {
-        let Ok(process) = Process::open(pid) else {
-            return String::new();
-        };
-        let mut path = [0u16; 1024];
-        let mut len = path.len() as u32;
-        let into = windows::core::PWSTR(path.as_mut_ptr());
-        // SAFETY: the call is told how much room there is, and says how much
-        // it used.
-        let read =
-            unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, into, &mut len) };
-        if read.is_err() {
-            return String::new();
-        }
-        let path = String::from_utf16_lossy(&path[..len as usize]);
+        let path = Process::open(pid).ok().and_then(|p| p.program());
+        let path = path.unwrap_or_default();
         path.rsplit('\\').next().unwrap_or_default().to_lowercase()
     }
 
@@ -298,8 +324,12 @@ mod tests {
     /// A shell that waits for a line, then starts a program that runs for a
     /// minute, as yt-dlp's bootloader starts the downloader.
     fn shell() -> Child {
+        shell_that("set /p x= & ping -n 60 127.0.0.1 > nul")
+    }
+
+    fn shell_that(does: &str) -> Child {
         Command::new(in_system_folder("cmd.exe").unwrap())
-            .args(["/d", "/q", "/c", "set /p x= & ping -n 60 127.0.0.1 > nul"])
+            .args(["/d", "/q", "/c", does])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -310,6 +340,36 @@ mod tests {
 
     fn go(shell: &mut Child) {
         shell.stdin.as_mut().unwrap().write_all(b"\r\n").unwrap();
+    }
+
+    /// D232: a helper is the same program and was started by the one asked
+    /// about: not another of the same program that only runs beside it, and
+    /// not a different program it started.
+    #[test]
+    fn a_helper_is_the_same_program_started_by_it() {
+        let mut one = shell_that("set /p x= & cmd /d /q /c set /p y=");
+        let mut other = shell();
+        let trees = [&one, &other].map(|s| JobTree::new(s.id()));
+        go(&mut one);
+        let mut helper = None;
+        until("the shell never started another", || {
+            let started = children_of(one.id());
+            helper = started.into_iter().find(|pid| name_of(*pid) == "cmd.exe");
+            helper.is_some()
+        });
+        let helper = helper.unwrap();
+        assert!(is_helper(one.id(), helper));
+        assert!(!is_helper(other.id(), helper));
+        assert!(!is_helper(one.id(), other.id()));
+        assert!(!is_helper(helper, one.id()));
+        assert!(!is_helper(one.id(), one.id()));
+        // This test started the shell, and is another program.
+        assert!(children_of(std::process::id()).contains(&one.id()));
+        assert!(!is_helper(std::process::id(), one.id()));
+        for (tree, shell) in trees.iter().zip([&mut one, &mut other]) {
+            tree.end();
+            shell.wait().unwrap();
+        }
     }
 
     /// D221: the program and what it started are ended, and a program the
