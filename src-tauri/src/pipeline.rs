@@ -1107,7 +1107,7 @@ pub(crate) fn explain(tail: &str, cookies: &Jar) -> Option<String> {
     // (D113, D118). Telling someone to do what they have already done is the
     // worst answer available, so each case says what is actually wrong.
     let cookies_hint = match cookies {
-        Jar::None => "Point the app at a cookies.txt exported from a browser you are signed in with, with Cookies in the library header, then retry.".to_string(),
+        Jar::None => "Point the app at a cookies.txt exported from a browser you are signed in with, with Cookies file… in Settings, then retry.".to_string(),
         Jar::SignedIn => "The cookies this app is using do carry a YouTube sign-in, so YouTube refused that account: the session may have expired (read the browser again with From a browser), or the account may need to confirm its age on YouTube itself.".to_string(),
         Jar::SignedOut { with_session } => {
             // Firefox first: it is the store Windows never refuses to open.
@@ -1825,6 +1825,7 @@ async fn download_media(
     probed: &Probed,
     job_id: Option<i64>,
     want_video: bool,
+    with_cover: bool,
     root: &Path,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
     stays_in(root, &probed.folder).await?;
@@ -1865,14 +1866,6 @@ async fn download_media(
         // the machine shows a blank Title/Artist. architecture.md asked for
         // them; the first cut dropped them.
         "--embed-metadata".into(),
-        // NOT --embed-thumbnail: the intermediate is webm/opus, and yt-dlp
-        // hard-errors ("Supported filetypes for thumbnail embedding are: mp3,
-        // mkv/mka, ogg/opus/flac, m4a/mp4/m4v/mov") which fails the whole job
-        // after a successful download. Write the art out and attach it at the
-        // ffmpeg step, where the container is MP3 and supports it.
-        "--write-thumbnail".into(),
-        "--convert-thumbnails".into(),
-        "jpg".into(),
         "--continue".into(), // D26: resume, don't restart
         // A link answered as a list of one is that one (`one_video`), and
         // stays it if the list has grown since.
@@ -1887,9 +1880,17 @@ async fn download_media(
         "mp4".into(),
         "-o".into(),
         outtmpl.to_string_lossy().to_string(),
-        "--".into(),
-        url.to_string(),
     ]);
+    // NOT --embed-thumbnail: the intermediate is webm/opus, and yt-dlp
+    // hard-errors ("Supported filetypes for thumbnail embedding are: mp3,
+    // mkv/mka, ogg/opus/flac, m4a/mp4/m4v/mov") which fails the whole job
+    // after a successful download. Write the art out and attach it at the
+    // ffmpeg step, where the container is MP3 and supports it. Not asked for
+    // where a person's own picture of the video is (`older_picture`, D229).
+    if with_cover {
+        args.extend(["--write-thumbnail", "--convert-thumbnails", "jpg"].map(String::from));
+    }
+    args.extend(["--".to_string(), url.to_string()]);
 
     // Pause and Cancel stop this child (D117).
     let (mut rx, _held) = start_ytdlp(app, job_id, args)?;
@@ -2234,12 +2235,89 @@ fn own_source(mine: Option<&Path>, found: &Path, root: &Path) -> Option<PathBuf>
     (beside && placed).then(|| mine.to_path_buf())
 }
 
+/// When a job was added, which tells the cover its download wrote from a
+/// picture that was there before it (D229). With no row to ask, no picture
+/// counts as the job's.
+fn added(app: &AppHandle, job_id: Option<i64>) -> i64 {
+    job_id
+        .and_then(|id| with_db(app, |conn| crate::jobs::added_at(conn, id)))
+        .flatten()
+        .unwrap_or(i64::MAX)
+}
+
+/// Whether a file was last written since a job was `added`. Two seconds are
+/// allowed for a stick, whose file system keeps no finer time than that. One
+/// that cannot be asked was not.
+fn written_since(p: &Path, added: i64) -> bool {
+    let Ok(at) = std::fs::symlink_metadata(p).and_then(|m| m.modified()) else {
+        return false;
+    };
+    at.duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|at| at.as_secs() as i64 + 2 >= added)
+}
+
+/// A picture of this video that was in its site's folder before the job was
+/// added, and so is a person's own (D229).
+///
+/// The download is then not asked for a cover, and the MP3 gets this one.
+/// yt-dlp writes a cover under the download's own name, and first deletes
+/// what has that name; a picture it converts goes too, and the `.jpg` it
+/// makes is written over whatever is there. An output name for the cover alone (`-o thumbnail:`) is no way
+/// round it: yt-dlp still writes under the download's name, and only then
+/// moves the cover. Run against the bundled binary (2026.12.12, 2026-12-24)
+/// with a `.jpg` and a `.webp` of that name in the folder: both were gone
+/// either way, and both were left as they were without the two options.
+///
+/// Told by when it was written and not by its being there: yt-dlp writes the
+/// cover before the video, so a job that was paused finds its own. An empty
+/// one is nobody's: it is what a cancel leaves in the moment a cover starts
+/// to be written, and yt-dlp is to write it again.
+fn older_picture(site: &Path, id: &str, added: i64) -> Option<PathBuf> {
+    let marker = format!("[{id}]");
+    let entries = std::fs::read_dir(site).ok()?;
+    entries.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
+        let text = |s: Option<&std::ffi::OsStr>| s.and_then(|s| s.to_str()).map(str::to_string);
+        text(p.extension()).is_some_and(|x| COVERS.contains(&x.to_ascii_lowercase().as_str()))
+            && text(p.file_stem()).is_some_and(|stem| stem.ends_with(&marker))
+            && holds_something(p)
+            && !written_since(p, added)
+    })
+}
+
+/// Whether there is a file of this name with anything in it.
+fn holds_something(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// What a file beside the download must have been written since, to be taken
+/// for the job's cover (`tidy_own`). A run that asked yt-dlp for the cover
+/// had just seen that nothing older was there, and allows a day more: a
+/// server's clock can be behind this one's, and the cover then looked older
+/// than its job, and stayed beside every download. A day, and not no matter
+/// when: an old picture a person moves in while the download runs is theirs.
+fn covers_since(asked: bool, added: i64) -> i64 {
+    if asked {
+        added - 24 * 60 * 60
+    } else {
+        added
+    }
+}
+
+/// The cover yt-dlp wrote beside the audio. A `.jpeg` keeps that ending: it is
+/// a JPEG already, so `--convert-thumbnails jpg` leaves it as it is.
+fn fetched_cover(src: &Path) -> Option<PathBuf> {
+    let named = ["jpg", "jpeg"].map(|ext| src.with_extension(ext));
+    named.into_iter().find(|p| holds_something(p))
+}
+
 /// Clear away what a job's own download left beside its finished file,
 /// keeping `keep`: the source it fetched, the cover yt-dlp wrote next to it,
 /// and the transcode's scratch. `source` is [`own_source`]'s answer. A job
-/// with none fetched nothing, and deletes nothing (D204).
+/// with none fetched nothing, and deletes nothing (D204). A picture that was
+/// there before the job is not its cover, and stays (D229): one is taken for
+/// the job's when it was written `since`, which is [`covers_since`]'s answer.
 ///
-/// That is the whole list (`INTERMEDIATES`, `SIDECARS`). An `.info.json`
+/// That is the whole list (`INTERMEDIATES`, `COVERS`). An `.info.json`
 /// under the source's name was on it until D206 and stays now: the app's
 /// yt-dlp no longer reads the config that could make it write one.
 ///
@@ -2262,7 +2340,7 @@ fn own_source(mine: Option<&Path>, found: &Path, root: &Path) -> Option<PathBuf>
 /// one is never `source`: this job did not fetch it, or fetched it as a video
 /// before it was made audio only, and then its row has forgotten it
 /// (`jobs::switch_idle`). A FLAC stays, as it always has.
-fn tidy_own(keep: &Path, source: Option<&Path>) {
+fn tidy_own(keep: &Path, source: Option<&Path>, since: i64) {
     let Some(source) = source else {
         return;
     };
@@ -2278,10 +2356,11 @@ fn tidy_own(keep: &Path, source: Option<&Path>) {
     if scratch && source != keep {
         let _ = std::fs::remove_file(source);
     }
-    for ext in SIDECARS {
-        let stray = source.with_extension(ext);
-        if stray != keep {
-            let _ = std::fs::remove_file(stray);
+    let _ = std::fs::remove_file(source.with_extension(SCRATCH));
+    for ext in COVERS {
+        let cover = source.with_extension(ext);
+        if written_since(&cover, since) {
+            let _ = std::fs::remove_file(cover);
         }
     }
 }
@@ -2296,9 +2375,12 @@ const MUXED: [&str; 10] = [
     "mp4", "mkv", "mov", "m4v", "avi", "flv", "ts", "3gp", "mka", "wma",
 ];
 
+/// `extract_mp3`'s scratch, beside the source under the same name.
+const SCRATCH: &str = "part.mp3";
+
 /// What a download leaves beside its file under the same name: the cover
 /// yt-dlp writes for `--write-thumbnail --convert-thumbnails jpg`, before
-/// and after the conversion; and `extract_mp3`'s scratch.
+/// and after the conversion.
 ///
 /// Not an `.info.json` (D206). yt-dlp writes one only when it is asked to.
 /// The app never asks, and the person's own yt-dlp config that could ask is
@@ -2310,7 +2392,7 @@ const MUXED: [&str; 10] = [
 /// download's own arguments, on a local file by `--enable-file-urls`, and a
 /// config holding `--write-info-json`: one is written without
 /// `IGNORE_CONFIG`, none with it, and none where there is no config at all.
-const SIDECARS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "part.mp3"];
+const COVERS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 
 /// Audio/video containers only. Excludes the `.jpg` thumbnail, `.info.json`,
 /// subtitle sidecars, and `.part` files.
@@ -2375,6 +2457,7 @@ async fn extract_mp3(
     src: &Path,
     probed: &Probed,
     job_id: Option<i64>,
+    older: Option<&Path>,
 ) -> Result<PathBuf> {
     if is_mp3(src) {
         return Ok(src.to_path_buf());
@@ -2391,7 +2474,7 @@ async fn extract_mp3(
     // and it is invisible: the file plays, it just stops early.
     // `.part.mp3` keeps the media extension so a stray is still recognisable,
     // while `is_scratch` keeps find_by_id from ever returning one.
-    let scratch = src.with_extension("part.mp3");
+    let scratch = src.with_extension(SCRATCH);
 
     emit(
         app,
@@ -2408,10 +2491,32 @@ async fn extract_mp3(
     );
 
     // yt-dlp wrote the cover next to the audio (--write-thumbnail). MP3 is the
-    // first container in this pipeline that can actually hold it.
-    let cover = src.with_extension("jpg");
-    let has_cover = cover.exists();
+    // first container in this pipeline that can actually hold it. Where it was
+    // not asked for one, the person's own picture is the cover (D229).
+    let beside = fetched_cover(src);
+    let cover = beside.as_deref().or(older);
+    let args = |cover| conversion_args(src, cover, &scratch, probed);
+    match convert(app, job_id, args(cover), &scratch, &dest).await {
+        // A picture ffmpeg will not read, one a cancel cut short or a file
+        // that is no picture, is no reason to go without the song. Every
+        // Retry met the same picture. A Pause ends ffmpeg with a code too.
+        Err(PipelineError::Ffmpeg { .. }) if cover.is_some() => {
+            goes_on(app, job_id)?;
+            convert(app, job_id, args(None), &scratch, &dest).await?;
+        }
+        ended => ended?,
+    }
+    Ok(dest)
+}
 
+/// What ffmpeg is asked for: the sound of `src` as an MP3 at `scratch`, with
+/// its tags, and `cover` as its picture when there is one.
+fn conversion_args(
+    src: &Path,
+    cover: Option<&Path>,
+    scratch: &Path,
+    probed: &Probed,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -2420,17 +2525,23 @@ async fn extract_mp3(
         "-i".into(),
         src.to_string_lossy().into_owned(),
     ];
-    if has_cover {
+    if let Some(cover) = cover {
         args.extend(["-i".into(), cover.to_string_lossy().into_owned()]);
-        // Audio from input 0, artwork from input 1, copied rather than
-        // re-encoded. id3v2.3 because some players still ignore 2.4.
+        // Audio from input 0, artwork from input 1: a JPEG as it is, and a
+        // person's `.png` or `.webp` made into one, since not every player
+        // shows those. id3v2.3 because some players still ignore 2.4. No
+        // `-frames:v 1`, for an animated picture or any: the bundled ffmpeg
+        // ends the sound with that one frame, 0.04 s into the song.
+        let jpeg = cover
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("jpeg"));
         args.extend([
             "-map".into(),
             "0:a".into(),
             "-map".into(),
             "1:v".into(),
             "-c:v".into(),
-            "copy".into(),
+            if jpeg { "copy" } else { "mjpeg" }.into(),
             "-id3v2_version".into(),
             "3".into(),
             "-metadata:s:v".into(),
@@ -2462,7 +2573,18 @@ async fn extract_mp3(
         format!("album={}", probed.album.clone().unwrap_or_default()),
         scratch.to_string_lossy().into_owned(),
     ]);
+    args
+}
 
+/// Run one conversion to its end. The MP3 is at `dest` when it went well, and
+/// nothing of it is left when it did not.
+async fn convert(
+    app: &AppHandle,
+    job_id: Option<i64>,
+    args: Vec<String>,
+    scratch: &Path,
+    dest: &Path,
+) -> Result<()> {
     // The same ffmpeg yt-dlp was handed (D133).
     let program = match own_ffmpeg(app) {
         Some(own) => app.shell().command(own),
@@ -2498,8 +2620,7 @@ async fn extract_mp3(
             _ => {}
         }
     }
-    settle_conversion(&scratch, &dest, stopped, code, tail.text())?;
-    Ok(dest)
+    settle_conversion(scratch, dest, stopped, code, tail.text())
 }
 
 /// What becomes of a conversion's scratch once ffmpeg has gone: the finished
@@ -2584,6 +2705,12 @@ pub async fn import_job(
         .and_then(|id| with_db(app, |conn| crate::jobs::own_output(conn, id)))
         .flatten();
 
+    // A picture of it that was there before the job is a person's own (D229):
+    // no cover is fetched over it, and it is not cleared away.
+    let added = added(app, job_id);
+    let older = older_picture(&root.join(&probed.folder), &probed.id, added);
+    let with_cover = older.is_none();
+
     // Resume derives its recovery from what is on disk, not from the recorded
     // stage: a status column is written by a process that then died, possibly
     // between the write and its effect. The filesystem cannot disagree with
@@ -2594,24 +2721,24 @@ pub async fn import_job(
         // container counts as finished: after an audio-only import the id's
         // file is an MP3, and taking it as the video "done" is #22. The MP3's
         // source was tidied away, so this really does download again (D80).
-        let (file, source, made_here) = match find_video_by_id(&root, &probed.id) {
+        let (file, source, made_here, asked) = match find_video_by_id(&root, &probed.id) {
             // Finished by an earlier run of this job, or there before it.
             Some(found) => {
                 let source = own_source(mine.as_deref(), &found, &root);
                 let made_here = source.is_some();
-                (found, source, made_here)
+                (found, source, made_here, false)
             }
             None => {
                 let (fetched, wrote) =
-                    download_media(app, url, &probed, job_id, true, &root).await?;
+                    download_media(app, url, &probed, job_id, true, with_cover, &root).await?;
                 let source = own_source(wrote.as_deref(), &fetched, &root);
-                (fetched, source, true)
+                (fetched, source, true, with_cover)
             }
         };
         // Same cleanup the audio path gets. This branch returns early, so
         // without an explicit call the cover art yt-dlp wrote is left behind —
         // the identical shape of bug as the extract-path-only cleanup.
-        tidy_own(&file, source.as_deref());
+        tidy_own(&file, source.as_deref(), covers_since(asked, added));
 
         let filesize = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         emit(
@@ -2643,13 +2770,13 @@ pub async fn import_job(
     let existing = find_by_id(&root, &probed.id);
     let already_mp3 = existing.as_deref().is_some_and(is_mp3);
 
-    let (mp3, source, made_here) = match existing {
+    let (mp3, source, made_here, asked) = match existing {
         // The finished MP3 survived; the kill happened after conversion. Or
         // it was there before this job, which then has nothing to clear.
         Some(found) if already_mp3 => {
             let source = own_source(mine.as_deref(), &found, &root);
             let made_here = source.is_some();
-            (found, source, made_here)
+            (found, source, made_here, false)
         }
         // A complete source stream survived — the download is done, only the
         // extract needs redoing. Or it is a file this job never fetched: a
@@ -2657,14 +2784,16 @@ pub async fn import_job(
         // chosen folder, and then it is read and it stays.
         Some(found) => {
             let source = own_source(mine.as_deref(), &found, &root);
-            let mp3 = extract_mp3(app, url, &found, &probed, job_id).await?;
-            (mp3, source, true)
+            let mp3 = extract_mp3(app, url, &found, &probed, job_id, older.as_deref()).await?;
+            (mp3, source, true, false)
         }
         // Either a `.part` (which `--continue` picks up mid-file) or nothing.
         None => {
-            let (fetched, wrote) = download_media(app, url, &probed, job_id, false, &root).await?;
-            let mp3 = extract_mp3(app, url, &fetched, &probed, job_id).await?;
-            (mp3, own_source(wrote.as_deref(), &fetched, &root), true)
+            let (fetched, wrote) =
+                download_media(app, url, &probed, job_id, false, with_cover, &root).await?;
+            let mp3 = extract_mp3(app, url, &fetched, &probed, job_id, older.as_deref()).await?;
+            let source = own_source(wrote.as_deref(), &fetched, &root);
+            (mp3, source, true, with_cover)
         }
     };
 
@@ -2676,7 +2805,7 @@ pub async fn import_job(
     });
     // Runs on every path to a finished MP3, including the resume path that
     // found one already converted and skipped extraction entirely.
-    tidy_own(&mp3, source.as_deref());
+    tidy_own(&mp3, source.as_deref(), covers_since(asked, added));
 
     let filesize = std::fs::metadata(&mp3).map(|m| m.len()).unwrap_or(0);
 
@@ -2877,7 +3006,7 @@ mod tests {
         }
 
         // The job's own download was the webm, and it knows it.
-        tidy_own(&mp3, Some(&tmp.join("Song [abc123].webm")));
+        tidy_own(&mp3, Some(&tmp.join("Song [abc123].webm")), 0);
 
         assert!(mp3.exists(), "the finished mp3 must survive");
         assert!(
@@ -2924,7 +3053,7 @@ mod tests {
     fn make_audio_from(found: &Path, mine: Option<&Path>, root: &Path) -> PathBuf {
         let mp3 = found.with_extension("mp3");
         std::fs::write(&mp3, b"made from it").unwrap();
-        tidy_own(&mp3, own_source(mine, found, root).as_deref());
+        tidy_own(&mp3, own_source(mine, found, root).as_deref(), 0);
         mp3
     }
 
@@ -2998,12 +3127,119 @@ mod tests {
         // and the source is still known by the name beside it.
         std::fs::write(&wrote, b"x").unwrap();
         std::fs::write(&cover, b"x").unwrap();
-        tidy_own(&mp3, own_source(Some(&wrote), &mp3, &root).as_deref());
+        tidy_own(&mp3, own_source(Some(&wrote), &mp3, &root).as_deref(), 0);
         assert!(mp3.exists());
         assert!(!wrote.exists() && !cover.exists());
         assert!(other.exists());
         assert!(info.exists(), "at whichever point it was killed");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D229: a picture of the video that was beside the download before the
+    /// job was added is a person's own. No cover is asked for then, since
+    /// yt-dlp would write it over that one, and clearing up leaves it; a
+    /// cover the job's own download wrote goes, as it always did.
+    #[test]
+    fn a_picture_from_before_the_job_is_neither_written_over_nor_cleared_away() {
+        let (root, ours, _) = a_chosen_folder("picture");
+        let added = crate::db::now();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let put = |name: &str, at: Option<std::time::SystemTime>| {
+            let p = ours.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            if let Some(at) = at {
+                let file = std::fs::File::options().write(true).open(&p).unwrap();
+                file.set_modified(at).unwrap();
+            }
+            p
+        };
+        let theirs = |id: &str| older_picture(&ours, id, added).is_some();
+
+        // Nothing there, and no folder yet: the cover is asked for.
+        assert!(!theirs("zzz999"));
+        assert!(older_picture(&root.join("vimeo"), "zzz999", added).is_none());
+        // The job's own cover, from before a pause: asked for again.
+        let wrote = put("Song [zzz999].webm", None);
+        let cover = put("Song [zzz999].jpg", None);
+        assert!(!theirs("zzz999"));
+        // A person's own of the same video, in each kind yt-dlp writes over,
+        // and whatever its title: not asked for. One of another video is
+        // nothing to do with it, nor is a file that is no picture.
+        put("Other [yyy888].webp", Some(old));
+        put("Song [zzz999].txt", Some(old));
+        assert!(!theirs("zzz999"));
+        for kind in ["webp", "png", "jpeg", "JPG"] {
+            let own = put(&format!("Mine [zzz999].{kind}"), Some(old));
+            assert!(theirs("zzz999"), "a .{kind} would be written over");
+            std::fs::remove_file(own).unwrap();
+        }
+        // An empty one is what a cancel left, and yt-dlp is to replace it.
+        let empty = put("Song [zzz999].png", None);
+        let file = std::fs::File::create(&empty).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        assert!(!theirs("zzz999"));
+        std::fs::remove_file(empty).unwrap();
+
+        // Clearing up: the job's cover goes, the person's picture stays,
+        // for a song and for a video, and with no row to ask both stay.
+        let mp3 = put("Song [zzz999].mp3", None);
+        let own = put("Song [zzz999].webp", Some(old));
+        tidy_own(&mp3, Some(&wrote), i64::MAX);
+        assert!(cover.exists() && own.exists());
+        tidy_own(&mp3, Some(&wrote), added);
+        assert!(!cover.exists(), "the job wrote this one");
+        assert!(own.exists(), "a person's own picture was deleted");
+        let mp4 = put("Clip [vvv111].mp4", None);
+        let own = put("Clip [vvv111].jpg", Some(old));
+        tidy_own(&mp4, Some(&mp4), added);
+        assert!(own.exists(), "a person's own picture was deleted");
+        // A run that asked for the cover knows it for its own by a clock that
+        // is an hour behind, and not a picture from another week.
+        tidy_own(&mp4, Some(&mp4), covers_since(false, added));
+        assert!(own.exists());
+        tidy_own(&mp4, Some(&mp4), covers_since(true, added));
+        assert!(!own.exists(), "the cover stayed beside the download");
+        let week = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+        let own = put("Clip [vvv111].jpg", Some(old - week));
+        tidy_own(&mp4, Some(&mp4), covers_since(true, added));
+        assert!(own.exists(), "a picture moved in meanwhile was deleted");
+
+        // The cover is found under either name yt-dlp leaves a JPEG with,
+        // and an empty one is none.
+        assert_eq!(fetched_cover(&wrote), None);
+        let jpeg = put("Song [zzz999].jpeg", None);
+        assert_eq!(fetched_cover(&wrote), Some(jpeg.clone()));
+        let jpg = put("Song [zzz999].jpg", None);
+        assert_eq!(fetched_cover(&wrote), Some(jpg.clone()));
+        std::fs::write(&jpg, b"").unwrap();
+        assert_eq!(fetched_cover(&wrote), Some(jpeg));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The cover goes into the MP3 as a JPEG: one is copied as it is, and a
+    /// person's picture of another kind is made into one (D229).
+    #[test]
+    fn the_cover_of_an_mp3_is_a_jpeg_whatever_the_picture_was() {
+        let probed = serde_json::json!({ "id": "zzz999", "title": "Song", "extractor": "youtube" });
+        let probed: Probed = serde_json::from_value(probed).unwrap();
+        let asked = |cover: Option<&str>| {
+            let args = conversion_args(
+                Path::new("Song [zzz999].webm"),
+                cover.map(Path::new),
+                Path::new("Song [zzz999].part.mp3"),
+                &probed,
+            );
+            assert_eq!(args.last().unwrap(), "Song [zzz999].part.mp3");
+            assert!(!args.iter().any(|a| a.starts_with("-frames")));
+            let codec = args.iter().position(|a| a == "-c:v")?;
+            Some(args[codec + 1].clone())
+        };
+        assert_eq!(asked(Some("Song [zzz999].jpg")).as_deref(), Some("copy"));
+        assert_eq!(asked(Some("Mine [zzz999].JPEG")).as_deref(), Some("copy"));
+        assert_eq!(asked(Some("Mine [zzz999].webp")).as_deref(), Some("mjpeg"));
+        assert_eq!(asked(Some("Mine [zzz999].png")).as_deref(), Some("mjpeg"));
+        assert_eq!(asked(None), None);
     }
 
     /// The row records the file a download wrote only when it can be told
@@ -3131,7 +3367,7 @@ mod tests {
             std::fs::write(tmp.join(f), b"x").unwrap();
         }
 
-        tidy_own(&mp4, Some(&mp4));
+        tidy_own(&mp4, Some(&mp4), 0);
 
         assert!(
             mp4.exists(),
@@ -3225,7 +3461,7 @@ mod tests {
 
         // The job's own download was the m4a.
         fill();
-        tidy_own(&mp3, Some(&tmp.join("Clip [abc123].m4a")));
+        tidy_own(&mp3, Some(&tmp.join("Clip [abc123].m4a")), 0);
         assert!(mp3.exists());
         assert!(
             tmp.join("Clip [abc123].mp4").exists(),
@@ -3240,7 +3476,7 @@ mod tests {
 
         // The job's own download was the video itself, for its sound.
         fill();
-        tidy_own(&mp3, Some(&tmp.join("Clip [abc123].mp4")));
+        tidy_own(&mp3, Some(&tmp.join("Clip [abc123].mp4")), 0);
         assert!(mp3.exists());
         assert!(
             !tmp.join("Clip [abc123].mp4").exists(),
@@ -3253,12 +3489,13 @@ mod tests {
 
         // It fetched nothing: the video was there, and all of it stays.
         fill();
-        tidy_own(&mp3, None);
+        tidy_own(&mp3, None, 0);
         assert!(tmp.join("Clip [abc123].mp4").exists());
         // And a video download keeps its video, whatever else it is told.
         tidy_own(
             &tmp.join("Clip [abc123].mkv"),
             Some(&tmp.join("Clip [abc123].mp4")),
+            0,
         );
         assert!(tmp.join("Clip [abc123].mp4").exists());
         let _ = std::fs::remove_dir_all(&tmp);

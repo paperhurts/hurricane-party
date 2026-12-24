@@ -109,7 +109,7 @@ describe("the radar readout never lets cached data look current (#85)", () => {
   });
 
   it("says what is missing when there is nothing to draw", () => {
-    expect(readout(null, at).text).toBe("RADAR · PICK YOUR RADAR IN THE LIBRARY");
+    expect(readout(null, at).text).toBe("RADAR · PICK YOUR RADAR IN SETTINGS");
     expect(readout(status({}), at).text).toBe("RADAR · KJAX · NO DATA · FETCHING");
     expect(readout(status({ last_attempt_ms: at, last_error: "offline" }), at)).toMatchObject({ state: "offline", warn: true });
   });

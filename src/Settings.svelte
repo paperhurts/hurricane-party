@@ -829,7 +829,7 @@
               placeholder="ZIP code"
               inputmode="numeric"
               maxlength="10"
-              title="The loop centres on your ZIP code, the rings are distance from you, and the alerts are the ones for where you are. It is kept only on this PC, and leaves it only as the point the Weather Service is asked for alerts at"
+              title="The loop centres on your ZIP code, the rings are distance from you, and the alerts are the ones for where you are. It is kept only on this PC, and leaves it only as the point the Weather Service is asked for the radar and the alerts at"
               value={radar?.centre?.zip ?? ""}
               onchange={(e) => setZip(e.currentTarget.value)}
               onkeydown={(e) => {
@@ -860,7 +860,7 @@
             onclick={removeCompanion}
             disabled={!picked || picked.shipped}
             title={!picked || picked.shipped
-              ? "Cap'n Capy and Wee Man ship with the app and stay; one you imported can be removed"
+              ? "Cap'n Capy, Wee Man and Señor Bones ship with the app and stay; one you imported can be removed"
               : `Delete ${picked.name} from the app. Asks first`}
           >Remove…</button>
         </div>

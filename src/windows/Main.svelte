@@ -830,6 +830,14 @@
     // library's row click already did this; this window's play did not,
     // and a video kept running under a resumed track.
     emitTo("video", "hp://pause").catch(() => {});
+    // A key of the keyboard's or a headset's starts the element itself, and
+    // `ensureGraph` is never asked. The pause before it had set the graph to
+    // let go of the device (#88): two seconds after that pause the sound and
+    // the clock stood still, with Main saying that it plays.
+    graph?.resume().catch(() => {});
+    // Such a key can start a stopped track too, which then plays, and says so.
+    // Not on a `play` that a Stop has overtaken: the element is paused by then.
+    if (track && !audio.paused) stopped = false;
     // `play` is the asking, and comes before a file just handed over has
     // been opened. Whether the track is playing is the element's to say.
     heard();
