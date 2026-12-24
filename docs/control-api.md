@@ -324,6 +324,6 @@ Any program the person runs can connect, and no other account's (D217). The alte
 | v0.3 | The control channel: handshake, transport, events. Unstable, on purpose |
 | v0.4b | The viz channel, with the analyser; latency measured |
 | v1.0 | `layout` and `layout_changed` (#181, D148); the library commands (#182, D149); `palette` and `palette_changed`, placed at v0.5 and missed there (#183, D150); `want`, hello first, `"stable": true`, this reference and the Python example (#184, D151) |
-| after v1.5.1 | `show`; the pipes this person's alone, and their names never shared (D217) |
+| v1.5.2 | `show`; the pipes this person's alone, and their names never shared (D217) |
 
 This is the protocol's own history; the canonical milestone table is in `decisions.md` (D27).

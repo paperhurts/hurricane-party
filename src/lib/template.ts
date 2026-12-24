@@ -94,9 +94,9 @@ export function templateReadme(): string {
     'draw at less than full strength: an "opacity" beside them in manifest.json',
     "says how much. Set it to 1 if you would rather paint the strength yourself.",
     "",
-    "When it is ready, open hurricane-party's library, press Import skin..., and",
-    "pick this folder's manifest.json. To share the skin, zip this folder; a zip",
-    "imports the same way.",
+    "When it is ready, open Settings from hurricane-party's library, press",
+    "Import skin..., and pick this folder's manifest.json. To share the skin, zip",
+    "this folder; a zip imports the same way.",
     "",
   ];
   return lines.join("\r\n");

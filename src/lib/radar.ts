@@ -96,7 +96,7 @@ export function clock(ms: number, timeZone?: string): string {
 /** What a window says about the radar at `now`. */
 export function readout(status: RadarStatus | null, now: number, timeZone?: string): Readout {
   if (!status?.centre) {
-    return { state: "none", text: "RADAR · PICK YOUR RADAR IN THE LIBRARY", short: "NO RADAR", warn: false };
+    return { state: "none", text: "RADAR · PICK YOUR RADAR IN SETTINGS", short: "NO RADAR", warn: false };
   }
   const id = status.centre.label;
   // The last fetch failed if it left an error, which every success clears

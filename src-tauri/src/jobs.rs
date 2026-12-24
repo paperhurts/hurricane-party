@@ -599,7 +599,7 @@ const SAME_VIDEO: &str =
 /// The words on a download that is waiting for its folder.
 fn waiting_for(dir: &Path) -> String {
     format!(
-        "Waiting for the download folder: {} is not there. It carries on when the folder is back, or pick another folder in the library.",
+        "Waiting for the download folder: {} is not there. It carries on when the folder is back. To have it somewhere else, cancel it, pick another folder in Settings and add the link again.",
         dir.display()
     )
 }
@@ -820,6 +820,15 @@ pub fn own_output(conn: &Connection, id: i64) -> Option<PathBuf> {
     .flatten()
     .filter(|p| !p.is_empty())
     .map(PathBuf::from)
+}
+
+/// When a job was added, in seconds (D229). A Retry, a Resume and a launch
+/// after a crash go on with the same row, so they leave it as it was.
+pub fn added_at(conn: &Connection, id: i64) -> Option<i64> {
+    conn.query_row("SELECT created_at FROM jobs WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .ok()
 }
 
 pub fn set_progress(conn: &Connection, id: i64, p: &Progress) -> Result<(), DbError> {

@@ -395,7 +395,7 @@ ffmpeg -i "<downloaded file>" [-i cover.jpg -map 1 ...] -map 0:a -map_metadata 0
        -c:a libmp3lame -q:a 2 -metadata title=... -metadata artist=... "<scratch>.mp3"
 ```
 
-Saves bandwidth and a round-trip. When only audio is wanted, the download is already `bestaudio/best` rather than a video, and the same step turns it into the MP3; yt-dlp's own `-x` is not used, so there is one extraction path. The written thumbnail becomes the MP3's front cover, and the title and artist come from the probe rather than whatever tags the stream carried.
+Saves bandwidth and a round-trip. When only audio is wanted, the download is already `bestaudio/best` rather than a video, and the same step turns it into the MP3; yt-dlp's own `-x` is not used, so there is one extraction path. The written thumbnail, or a person's own picture of the video that was there before it (D229), becomes the MP3's front cover, and the title and artist come from the probe rather than whatever tags the stream carried.
 
 ### The PoToken problem — D25, superseded by D46
 

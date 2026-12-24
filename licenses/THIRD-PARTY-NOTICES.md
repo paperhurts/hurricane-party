@@ -5,8 +5,8 @@ The download carries three programs beside hurricane-party itself. hurricane-par
 | Program | Version | Licence | Text here |
 |---|---|---|---|
 | ffmpeg | N-127083-g65a3870462 (2026-10-01), yt-dlp's GPL build: Windows x64, and Linux x64 | GPL version 3 or later: built with `--enable-gpl --enable-version3` | `ffmpeg-GPL-3.0.txt` |
-| yt-dlp | 2026.08.19, the official standalone executable for Windows (`yt-dlp.exe`) and Linux (`yt-dlp_linux`) | The Unlicense. The executable bundles Python and other components under their own licences | `yt-dlp-LICENSE.txt`, `yt-dlp-THIRD_PARTY_LICENSES.txt` |
-| Deno | 2.6.4 | MIT | `deno-LICENSE.md` |
+| yt-dlp | 2026.12.12, the official standalone executable for Windows (`yt-dlp.exe`) and Linux (`yt-dlp_linux`) | The Unlicense. The executable bundles Python and other components under their own licences | `yt-dlp-LICENSE.txt`, `yt-dlp-THIRD_PARTY_LICENSES.txt` |
+| Deno | 2.9.10 | MIT | `deno-LICENSE.md` |
 
 ## Where the source is
 
@@ -17,11 +17,11 @@ The download carries three programs beside hurricane-party itself. hurricane-par
 - The release the binary came from: <https://github.com/yt-dlp/FFmpeg-Builds/releases/tag/autobuild-2026-10-01-19-27>, which yt-dlp removes after a few weeks; the same archives are kept at <https://github.com/paperhurts/hurricane-party/releases/tag/sidecars-2026-10> (D184)
 - `ffmpeg -version` prints the build's full configuration.
 
-**yt-dlp**: <https://github.com/yt-dlp/yt-dlp/tree/2026.08.19>
+**yt-dlp**: <https://github.com/yt-dlp/yt-dlp/tree/2026.12.12>
 
-**Deno**: <https://github.com/denoland/deno/tree/v2.6.4>
+**Deno**: <https://github.com/denoland/deno/tree/v2.9.10>
 
-A person can point hurricane-party at an ffmpeg of their own instead (the **ffmpeg…** button in the library). That copy is theirs, under whatever licence it came with.
+A person can point hurricane-party at an ffmpeg of their own instead (**Change…** beside **ffmpeg** in Settings). That copy is theirs, under whatever licence it came with.
 
 ## Data inside the program
 

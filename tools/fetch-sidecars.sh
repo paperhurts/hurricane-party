@@ -1,7 +1,7 @@
 #!/bin/sh
 # fetch-sidecars.sh: populate src-tauri/binaries/ for Tauri's externalBin, on
 # Linux. The counterpart of fetch-sidecars.ps1 (D184): the same three
-# sidecars, the same pins, from the same sidecars release, each archive and
+# sidecars, the same pins, from the same sidecars releases, each archive and
 # each program checked against its SHA-256. Bump both scripts together; the
 # steps are at the top of fetch-sidecars.ps1.
 #
@@ -15,11 +15,12 @@
 # Usage: tools/fetch-sidecars.sh [--force]
 set -eu
 
-MIRROR=https://github.com/paperhurts/hurricane-party/releases/download/sidecars-2026-10
-YTDLP_SHA=58162f9bfdc27458ea47bfcb311cf47028f17d8154a8bf7d689861d46399230a
+MIRROR=https://github.com/paperhurts/hurricane-party/releases/download/sidecars-2026-12
+FFMPEG_MIRROR=https://github.com/paperhurts/hurricane-party/releases/download/sidecars-2026-10
+YTDLP_SHA=57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a
 DENO_ZIP=deno-x86_64-unknown-linux-gnu.zip
-DENO_ZIP_SHA=9100bbd0450c17b82002d3948bb8e7e1953c9e6506e63b586e2daa4042eca7f6
-DENO_SHA=4c0a613103bdfea83a752742c698203af537b9c4f6cf12b089657a1b2adc41e0
+DENO_ZIP_SHA=8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63
+DENO_SHA=33a65bff89cc744cdd766078f37b5076e0b1f3b1b3b0c18d1ef1c0025c0638c2
 FFMPEG_TAR=ffmpeg-N-127083-g65a3870462-linux64-gpl.tar.xz
 FFMPEG_TAR_SHA=e9c007fa3c41a3dd20539c9cdab42b81ae48836672f6c2a1749b92076f76d645
 FFMPEG_SHA=8ebf553fe2f604c2fef17c8681eb477de22bb523eca415f83cb64878061b1189
@@ -49,7 +50,7 @@ need() {
 
 # A download that is not the pinned file is refused, not shipped.
 fetch() {
-    curl -fsSL -o "$tmp/$1" "$MIRROR/$1"
+    curl -fsSL -o "$tmp/$1" "${3:-$MIRROR}/$1"
     got=$(sha "$tmp/$1")
     if [ "$got" != "$2" ]; then
         echo "$1: the download's SHA-256 is $got, not the pinned $2" >&2
@@ -83,7 +84,7 @@ fi
 
 if need ffmpeg "$FFMPEG_SHA"; then
     echo "fetching ffmpeg (D133: yt-dlp's build, ~150 MB)"
-    fetch "$FFMPEG_TAR" "$FFMPEG_TAR_SHA"
+    fetch "$FFMPEG_TAR" "$FFMPEG_TAR_SHA" "$FFMPEG_MIRROR"
     mkdir -p "$tmp/ffmpeg-x"
     tar -xJf "$tmp/$FFMPEG_TAR" -C "$tmp/ffmpeg-x" --wildcards '*/bin/ffmpeg'
     install_pinned "$(find "$tmp/ffmpeg-x" -name ffmpeg -type f | head -1)" ffmpeg "$FFMPEG_SHA"
