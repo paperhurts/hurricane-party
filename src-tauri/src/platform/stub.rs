@@ -5,9 +5,17 @@
 //! without `#[cfg(windows)]` leaking into the callers — it is a compile target,
 //! not a supported platform.
 
-use super::{DiskSpace, NativeWindow, TreeEvent, TreeWatch, Volume, WindowPlatform};
+use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform};
 
 pub struct StubPlatform;
+
+/// Elsewhere `CommandChild::kill`, which the caller always runs too, is what
+/// there is.
+struct Unheld;
+
+impl ProcessTree for Unheld {
+    fn end(&self) {}
+}
 
 impl WindowPlatform for StubPlatform {
     fn assert_dpi_aware(&self) -> String {
@@ -38,9 +46,9 @@ impl WindowPlatform for StubPlatform {
 
     fn show_minimized_no_activate(&self, _w: NativeWindow) {}
 
-    // Elsewhere `CommandChild::kill`, which the caller always runs too, is
-    // what there is.
-    fn kill_tree(&self, _pid: u32) {}
+    fn hold_tree(&self, _pid: u32) -> Box<dyn ProcessTree> {
+        Box::new(Unheld)
+    }
 
     fn ask_companion_to_leave(&self) {}
 

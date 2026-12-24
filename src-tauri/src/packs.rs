@@ -188,6 +188,20 @@ pub fn remove(dir: &Path, id: &str) -> Result<(), String> {
     fs::remove_dir_all(p).map_err(|e| e.to_string())
 }
 
+/// A `companion.json` as it is taken in: without the byte-order mark an
+/// editor may have saved in front of it.
+///
+/// The invariant: a manifest's bytes never carry the mark past the point they
+/// are read at, so every reader after it sees plain JSON: the sheet's name
+/// (`wanted`), the painted flag and the finishing (`painted.rs`), the pack's
+/// name, and the companion's own loader, which reads the copy this installs
+/// and has the last word (D162). The template's README sends a painter into
+/// this file to change the name, and a skin's manifest saved that way was
+/// refused as not JSON until its importer learned the same (#146).
+fn manifest_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    crate::skins::without_mark(bytes)
+}
+
 /// The manifest first, then the sheet, then the twin when it is there.
 fn from_folder(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let read = |name: &str| -> Result<Option<Vec<u8>>, String> {
@@ -201,7 +215,7 @@ fn from_folder(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         }
         fs::read(&p).map(Some).map_err(|e| e.to_string())
     };
-    let json = read(MANIFEST)?.ok_or("no companion.json there")?;
+    let json = manifest_bytes(read(MANIFEST)?.ok_or("no companion.json there")?);
     let names = wanted(&String::from_utf8_lossy(&json))?;
     let mut out = vec![(MANIFEST.to_string(), json)];
     for (i, name) in names.iter().enumerate().skip(1) {
@@ -259,7 +273,7 @@ fn from_zip(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         }
         Ok(None)
     };
-    let json = read(MANIFEST)?.ok_or("no companion.json in that zip")?;
+    let json = manifest_bytes(read(MANIFEST)?.ok_or("no companion.json in that zip")?);
     let names = wanted(&String::from_utf8_lossy(&json))?;
     let mut out = vec![(MANIFEST.to_string(), json)];
     for (i, name) in names.iter().enumerate().skip(1) {
@@ -439,6 +453,42 @@ mod tests {
         let id = import(&zpath, &dir).unwrap();
         assert!(dir.join(&id).join("sheet.png").is_file());
         assert!(!dir.join(&id).join("readme.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_manifest_saved_with_a_byte_order_mark_comes_in_without_it() {
+        let root = tmp("mark");
+        let marked = [b"\xEF\xBB\xBF".as_slice(), JSON.as_bytes()].concat();
+        // From its folder, as a painter who renamed it in an editor has it.
+        let src = pack_folder(&root, false);
+        fs::write(src.join(MANIFEST), &marked).unwrap();
+        // And from a zip of one.
+        let zpath = root.join("waddles.zip");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&zpath).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            for (n, b) in [
+                ("companion.json", marked.as_slice()),
+                ("sheet.png", b"png".as_slice()),
+            ] {
+                z.start_file(n, o).unwrap();
+                std::io::Write::write_all(&mut z, b).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let dir = root.join("companions");
+        for (from, id) in [
+            (src.join(MANIFEST), "sir-waddles"),
+            (zpath, "sir-waddles-2"),
+        ] {
+            assert_eq!(import(&from, &dir).as_deref(), Ok(id));
+            // What is installed is what the companion's own loader reads,
+            // as text, to decide whether the pack is good (D162).
+            let kept = fs::read(dir.join(id).join(MANIFEST)).unwrap();
+            assert_eq!(kept, JSON.as_bytes(), "{id} is plain JSON, mark gone");
+        }
+        assert_eq!(list(&dir).len(), 2);
         let _ = fs::remove_dir_all(root);
     }
 

@@ -77,13 +77,22 @@ pub fn toggle_library(app: &AppHandle) {
 /// Show the library and take the icon down. Also the second press of LIB,
 /// which must bring a hidden library back the same way.
 pub fn reveal_library(app: &AppHandle) {
+    bring_back_library(app);
+    if let Some(w) = app.get_webview_window("library") {
+        let _ = w.set_focus();
+    }
+    crate::layout::ping(app);
+}
+
+/// The same without asking for the keyboard, for a caller that gives it to
+/// another window after (D217): on Windows a library that was minimised takes
+/// it as it comes up, asked for or not.
+pub fn bring_back_library(app: &AppHandle) {
     let _ = app.remove_tray_by_id(ID);
     if let Some(w) = app.get_webview_window("library") {
         let _ = w.unminimize();
         let _ = w.show();
-        let _ = w.set_focus();
     }
-    crate::layout::ping(app);
 }
 
 fn install(app: &AppHandle) -> tauri::Result<()> {

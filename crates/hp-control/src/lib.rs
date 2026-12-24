@@ -26,6 +26,11 @@ pub use viz::{Depth, Frame, Include, VizParams};
 /// guessing at what a future client meant.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// The longest line a client may send, in bytes, its newline left out
+/// (D219). Many times the longest request there is a use for; without it, a
+/// client that never ended its line had the player keep all of it.
+pub const MAX_LINE: usize = 64 * 1024;
+
 /// The control pipe, by its Windows name. Not `cfg`-gated: a name is a
 /// string on every platform, and the app selects its transport behind
 /// `platform/pipe.rs`, so this crate carries no platform conditionals at all
@@ -318,6 +323,9 @@ pub enum Command {
     /// The analyser's colours now (#183): the `palette_changed` shape, for a
     /// client that connects after the last change.
     Palette,
+    /// Bring the player's windows to the front (D217): what a second start of
+    /// the app asks of the one already running.
+    Show,
     Play,
     Pause,
     Toggle,
@@ -398,6 +406,7 @@ impl Request {
             },
             "playlists" => Command::Playlists,
             "palette" => Command::Palette,
+            "show" => Command::Show,
             // An empty search is refused rather than answered with the whole
             // library: a remote that sends nothing has a bug, not a question.
             "search" => match self.q.as_deref().map(str::trim) {
@@ -480,8 +489,9 @@ impl Request {
 }
 
 /// Everything this build does, by the word a client asks for it by. Each
-/// joined as it was built: "layout" #181, "library" #182, "palette" #183.
-pub const CAPABILITIES: [&str; 5] = ["transport", "viz", "layout", "library", "palette"];
+/// joined as it was built: "layout" #181, "library" #182, "palette" #183,
+/// "show" D217.
+pub const CAPABILITIES: [&str; 6] = ["transport", "viz", "layout", "library", "palette", "show"];
 
 impl Command {
     /// The capability a command belongs to (#184), which a connection must
@@ -505,6 +515,9 @@ impl Command {
             | Command::QueuePlaylist(_)
             | Command::PlayMedia(_) => "library",
             Command::Palette => "palette",
+            // Not part of "layout": a client that asked only to know where
+            // the windows are does not get to move them.
+            Command::Show => "show",
         })
     }
 }
@@ -634,6 +647,7 @@ mod tests {
             (r#"{"cmd":"play","media_id":1}"#, "library"),
             (r#"{"cmd":"play"}"#, "transport"),
             (r#"{"cmd":"palette"}"#, "palette"),
+            (r#"{"cmd":"show"}"#, "show"),
         ];
         for (json, cap) in cases {
             assert_eq!(req(json).parse().unwrap().capability(), Some(cap), "{json}");
@@ -926,7 +940,7 @@ mod tests {
         let h = hello_result("1.0.0", &["viz"]);
         assert_eq!(
             h["capabilities"],
-            serde_json::json!(["transport", "viz", "layout", "library", "palette"])
+            serde_json::json!(["transport", "viz", "layout", "library", "palette", "show"])
         );
         assert_eq!(h["granted"], serde_json::json!(["viz"]));
         assert_eq!(h["protocol_version"], 1);

@@ -1,7 +1,7 @@
 {
   "name": "hurricane-party",
   "private": true,
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "Offline-first media library and player. Grab it before the storm, play it when the grid's down.",
   "type": "module",
   "scripts": {
@@ -24,7 +24,7 @@
     "svelte": "^5.56.10",
     "svelte-check": "^4.7.6",
     "typescript": "~6.0.2",
-    "vite": "^8.2.2",
-    "vitest": "^5.0.0"
+    "vite": "^8.2.6",
+    "vitest": "^5.0.5"
   }
 }
