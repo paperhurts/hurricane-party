@@ -1637,7 +1637,11 @@ pub fn youtube_video_id(url: &str) -> Option<String> {
                 .query_pairs()
                 .find(|(k, _)| k == "v")
                 .map(|(_, v)| v.into_owned()),
-            Some("shorts") | Some("live") | Some("embed") => segs.next().map(str::to_string),
+            // `embed/videoseries?list=` is a list with a player round it.
+            Some("shorts") | Some("live") | Some("embed") => segs
+                .next()
+                .filter(|id| *id != "videoseries")
+                .map(str::to_string),
             _ => None,
         }
     } else {
@@ -1657,10 +1661,19 @@ pub fn youtube_video_id(url: &str) -> Option<String> {
 /// take, and yt-dlp downloads the whole list — one queued job that quietly
 /// becomes forty downloads. So a URL with a list and no video is refused as a
 /// job and read as a list instead.
+///
+/// The video can be in the path and not in a `v=`: the short link YouTube
+/// shares for a video inside a list or a mix is `youtu.be/<id>?list=…`. Only
+/// there: a `shorts/`, `live/` or `embed/` link with a list on it is the whole
+/// list to yt-dlp, whatever `--no-playlist` says.
 pub fn names_a_video(url: &str) -> bool {
     let Some((_, query)) = url.split_once('?') else {
         return true;
     };
+    let short = url::Url::parse(url).is_ok_and(|u| u.host_str() == Some("youtu.be"));
+    if short && youtube_video_id(url).is_some() {
+        return true;
+    }
     query
         .split('&')
         .filter_map(|kv| kv.split_once('='))
@@ -2487,6 +2500,7 @@ async fn extract_mp3(
     job_id: Option<i64>,
     older: Option<&Path>,
 ) -> Result<PathBuf> {
+    // Nothing to convert: `dress_mp3` has seen to a song of this job's own.
     if is_mp3(src) {
         return Ok(src.to_path_buf());
     }
@@ -2554,29 +2568,7 @@ fn conversion_args(
         src.to_string_lossy().into_owned(),
     ];
     if let Some(cover) = cover {
-        args.extend(["-i".into(), cover.to_string_lossy().into_owned()]);
-        // Audio from input 0, artwork from input 1: a JPEG as it is, and a
-        // person's `.png` or `.webp` made into one, since not every player
-        // shows those. id3v2.3 because some players still ignore 2.4. No
-        // `-frames:v 1`, for an animated picture or any: the bundled ffmpeg
-        // ends the sound with that one frame, 0.04 s into the song.
-        let jpeg = cover
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("jpeg"));
-        args.extend([
-            "-map".into(),
-            "0:a".into(),
-            "-map".into(),
-            "1:v".into(),
-            "-c:v".into(),
-            if jpeg { "copy" } else { "mjpeg" }.into(),
-            "-id3v2_version".into(),
-            "3".into(),
-            "-metadata:s:v".into(),
-            "title=Album cover".into(),
-            "-metadata:s:v".into(),
-            "comment=Cover (front)".into(),
-        ]);
+        args.extend(with_picture(cover));
     } else {
         args.extend(["-map".into(), "0:a".into()]);
     }
@@ -2601,6 +2593,145 @@ fn conversion_args(
         format!("album={}", probed.album.clone().unwrap_or_default()),
         scratch.to_string_lossy().into_owned(),
     ]);
+    args
+}
+
+/// The sound of the first file, and `cover` as its picture: a JPEG as it is,
+/// and a person's `.png` or `.webp` made into one, since not every player
+/// shows those. id3v2.3 because some players still ignore 2.4. No
+/// `-frames:v 1`, for an animated picture or any: the bundled ffmpeg ends the
+/// sound with that one frame, 0.04 s into the song.
+fn with_picture(cover: &Path) -> Vec<String> {
+    let jpeg = cover
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("jpeg"));
+    vec![
+        "-i".into(),
+        cover.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:a".into(),
+        "-map".into(),
+        "1:v".into(),
+        "-c:v".into(),
+        if jpeg { "copy" } else { "mjpeg" }.into(),
+        "-id3v2_version".into(),
+        "3".into(),
+        "-metadata:s:v".into(),
+        "title=Album cover".into(),
+        "-metadata:s:v".into(),
+        "comment=Cover (front)".into(),
+    ]
+}
+
+/// Give a song its site sent as an MP3 the cover and the tags that one made
+/// into an MP3 here gets (D235). `song` is this job's own download, never a
+/// file it only found (D204).
+///
+/// Its sound is copied and not encoded again. It is whole and playable before
+/// this, so nothing here fails the job but a Pause or a Cancel: whatever else
+/// goes wrong, the song stays as it came. Run twice it does no harm, which a
+/// job that was cut short as it ran will do.
+async fn dress_mp3(
+    app: &AppHandle,
+    url: &str,
+    song: &Path,
+    probed: &Probed,
+    job_id: Option<i64>,
+    older: Option<&Path>,
+) -> Result<()> {
+    goes_on(app, job_id)?;
+    emit(
+        app,
+        job_id,
+        Progress {
+            url: url.into(),
+            stage: "extract",
+            bytes_done: 0,
+            bytes_total: None,
+            speed_bps: None,
+            eta_s: None,
+            note: Some("adding its cover and tags".into()),
+        },
+    );
+    let scratch = song.with_extension(SCRATCH);
+    let beside = fetched_cover(song);
+    let mut cover = beside.as_deref().or(older);
+    let mut tries = 3;
+    loop {
+        let args = dressing_args(song, cover, &scratch, probed);
+        let e = match convert(app, job_id, args, &scratch, song).await {
+            Err(PipelineError::Stopped) => return Err(PipelineError::Stopped),
+            Err(e) => e,
+            Ok(()) => return Ok(()),
+        };
+        // Still there when it could not take the song's name.
+        let _ = std::fs::remove_file(&scratch);
+        // A Pause ends ffmpeg with a code too.
+        goes_on(app, job_id)?;
+        eprintln!("pipeline: a song sent as an MP3 did not take its cover or tags: {e}");
+        if matches!(e, PipelineError::Ffmpeg { .. }) {
+            // Without the picture, which may be what ffmpeg will not read, as
+            // for a conversion. With none, it is the song.
+            if cover.take().is_none() {
+                return Ok(());
+            }
+        } else {
+            // Something has the new file open, a virus scanner most often: the
+            // same again in a moment, since the cover goes when this is over.
+            tries -= 1;
+            if tries == 0 {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+    }
+}
+
+/// What ffmpeg is asked for to dress an MP3 (`dress_mp3`): its own sound at
+/// `scratch`, with `cover` as its picture, or the picture it has when there
+/// is none. A tag the probe has nothing for is left as the file has it: a
+/// link straight to a file names no artist, and the file often does.
+///
+/// `-xerror`, or ffmpeg takes a read that failed for the end of the song and
+/// ends with 0, and what it had by then would take the whole song's place.
+fn dressing_args(
+    song: &Path,
+    cover: Option<&Path>,
+    scratch: &Path,
+    probed: &Probed,
+) -> Vec<String> {
+    let song = song.to_string_lossy();
+    let lead = ["-hide_banner", "-loglevel", "error", "-xerror", "-y"];
+    let mut args: Vec<String> = lead.map(String::from).to_vec();
+    args.extend(["-i", &*song].map(String::from));
+    match cover {
+        Some(cover) => args.extend(with_picture(cover)),
+        None => args.extend(
+            [
+                "-map",
+                "0:a",
+                "-map",
+                "0:v?",
+                "-c:v",
+                "copy",
+                "-id3v2_version",
+                "3",
+            ]
+            .map(String::from),
+        ),
+    }
+    args.extend(["-map_metadata", "0", "-c:a", "copy"].map(String::from));
+    let tags = [
+        ("title", Some(&probed.title)),
+        ("artist", probed.uploader.as_ref()),
+        ("album", probed.album.as_ref()),
+    ];
+    for (name, value) in tags {
+        if let Some(value) = value {
+            args.extend(["-metadata".to_string(), format!("{name}={value}")]);
+        }
+    }
+    args.push(scratch.to_string_lossy().into_owned());
     args
 }
 
@@ -2691,7 +2822,7 @@ fn settle_conversion(
 ///
 /// | on disk | recovery |
 /// |---|---|
-/// | the finished `.mp3` | nothing to do |
+/// | the finished `.mp3` | nothing to fetch; one its site sent gets its cover and tags (D235) |
 /// | the source audio, whole | skip the download, re-extract |
 /// | a `.part` | `--continue` picks up mid-file |
 /// | nothing | fetch from the start |
@@ -2804,6 +2935,11 @@ pub async fn import_job(
         Some(found) if already_mp3 => {
             let source = own_source(mine.as_deref(), &found, &root);
             let made_here = source.is_some();
+            // The site sent this one, and the job may have been cut short
+            // before its cover and tags were in it (D235).
+            if source.as_deref() == Some(found.as_path()) {
+                dress_mp3(app, url, &found, &probed, job_id, older.as_deref()).await?;
+            }
             (found, source, made_here, false)
         }
         // A complete source stream survived — the download is done, only the
@@ -2819,8 +2955,11 @@ pub async fn import_job(
         None => {
             let (fetched, wrote) =
                 download_media(app, url, &probed, job_id, false, with_cover, &root).await?;
-            let mp3 = extract_mp3(app, url, &fetched, &probed, job_id, older.as_deref()).await?;
             let source = own_source(wrote.as_deref(), &fetched, &root);
+            if is_mp3(&fetched) && source.is_some() {
+                dress_mp3(app, url, &fetched, &probed, job_id, older.as_deref()).await?;
+            }
+            let mp3 = extract_mp3(app, url, &fetched, &probed, job_id, older.as_deref()).await?;
             (mp3, source, true, with_cover)
         }
     };
@@ -3270,6 +3409,48 @@ mod tests {
         assert_eq!(asked(None), None);
     }
 
+    /// D235: a song sent as an MP3 gets its cover with its sound copied, not
+    /// encoded a second time. With no cover to give it, the picture in the
+    /// file stays. And a tag the site had nothing for is not written, since
+    /// an empty one takes the file's own away.
+    #[test]
+    fn a_song_sent_as_an_mp3_keeps_its_sound_and_the_tags_nobody_knows_better() {
+        let asked = |cover: Option<&str>, probed: serde_json::Value| {
+            let probed: Probed = serde_json::from_value(probed).unwrap();
+            dressing_args(
+                Path::new("Song [zzz999].mp3"),
+                cover.map(Path::new),
+                Path::new("Song [zzz999].part.mp3"),
+                &probed,
+            )
+            .join(" ")
+        };
+        let known = serde_json::json!({ "id": "zzz999", "title": "Song", "uploader": "Band",
+                                        "album": "First", "extractor": "Bandcamp" });
+        let link = serde_json::json!({ "id": "zzz999", "title": "Song", "extractor": "generic" });
+
+        let covered = asked(Some("Song [zzz999].jpg"), known);
+        for said in [
+            "-i Song [zzz999].mp3 -i Song [zzz999].jpg -map 0:a -map 1:v -c:v copy",
+            "-c:a copy",
+            "-metadata title=Song -metadata artist=Band -metadata album=First",
+        ] {
+            assert!(covered.contains(said), "{covered}");
+        }
+        // A read that fails is an error, and not the end of the song.
+        assert!(covered.contains(" -xerror "));
+        assert!(covered.ends_with(" Song [zzz999].part.mp3"));
+        assert!(!covered.contains("libmp3lame"));
+
+        let bare = asked(None, link);
+        assert!(bare.contains("-map 0:a -map 0:v? -c:v copy"), "{bare}");
+        assert!(bare.contains("title=Song"));
+        assert!(
+            !bare.contains("artist=") && !bare.contains("album="),
+            "{bare}"
+        );
+    }
+
     /// The row records the file a download wrote only when it can be told
     /// which one that is: the one file carrying the id, one folder below the
     /// root. A second copy, wherever under the root it landed while the
@@ -3673,6 +3854,23 @@ mod tests {
         // No query at all is a plain URL, which is a job like any other.
         assert!(names_a_video("https://example.com/song.mp3"));
         assert!(!names_a_video("https://www.youtube.com/watch?v=&list=PL1"));
+        // The short link to a video in a mix has it in the path, and was
+        // refused as a list, so nothing at all was queued.
+        for url in [
+            "https://youtu.be/dQw4w9WgXcQ?list=RDdQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?si=abc&list=PL1",
+            "https://youtu.be/dQw4w9WgXcQ?si=abc",
+        ] {
+            assert!(names_a_video(url), "{url}");
+        }
+        for url in [
+            "https://youtu.be/?list=PL1",
+            "https://www.youtube.com/shorts/aBcDeFgHiJk?list=PL1",
+            "https://www.youtube.com/embed/aBcDeFgHiJk?list=PL1",
+            "https://www.youtube.com/embed/videoseries?list=PL1",
+        ] {
+            assert!(!names_a_video(url), "{url}");
+        }
     }
 
     /// D227: a file is taken for a finished download by its id, so two
@@ -4733,6 +4931,7 @@ mod tests {
                 Some("aBcDeFgHiJk"),
             ),
             ("https://www.youtube.com/playlist?list=PLx", None),
+            ("https://www.youtube.com/embed/videoseries?list=PLx", None),
             ("https://vimeo.com/12345678", None),
             ("not a link", None),
         ] {

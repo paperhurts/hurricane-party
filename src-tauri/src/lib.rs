@@ -73,6 +73,13 @@ fn enqueue_url(
     jobs::enqueue(&app, url.trim(), want_video.unwrap_or(false)).map_err(|e| e.to_string())
 }
 
+/// Whether a link names one video, and not only a list (#137). The library
+/// asks when a pasted list will not be read, and queues the video instead.
+#[tauri::command]
+fn names_a_video(url: String) -> bool {
+    pipeline::validate_url(&url).is_ok_and(|url| pipeline::names_a_video(&url))
+}
+
 /// Read a pasted list without downloading anything (#137): its title, and
 /// every entry with whether the library already has it.
 #[tauri::command]
@@ -2323,6 +2330,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             probe_url,
             enqueue_url,
+            names_a_video,
             probe_playlist,
             enqueue_playlist,
             list_jobs,

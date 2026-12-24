@@ -333,7 +333,7 @@ On launch: `UPDATE jobs SET status='queued' WHERE status='running'` — recover 
 
 | On disk | Recovery |
 |---|---|
-| The finished file: the MP3, or the video for a video download | Nothing to fetch. It is recorded, and fingerprinted, or held to the fingerprint it has already (D142, D228) |
+| The finished file: the MP3, or the video for a video download | Nothing to fetch. A song its site sent as an MP3, fetched by this job, gets its cover and tags first (D235). It is recorded, and fingerprinted, or held to the fingerprint it has already (D142, D228) |
 | The source, whole | No download. ffmpeg runs again from the start; a conversion is written to a `.part.mp3` and takes its name when it is whole, so half an MP3 is never taken for one |
 | A `.part` | yt-dlp with `--continue` carries on from the bytes there |
 | Nothing | Fetch from the start |
@@ -401,7 +401,7 @@ ffmpeg -i "<downloaded file>" [-i cover.jpg -map 1 ...] -map 0:a -map_metadata 0
        -c:a libmp3lame -q:a 2 -metadata title=... -metadata artist=... "<scratch>.mp3"
 ```
 
-Saves bandwidth and a round-trip. When only audio is wanted, the download is already `bestaudio/best` rather than a video, and the same step turns it into the MP3; yt-dlp's own `-x` is not used, so there is one extraction path. The written thumbnail, or a person's own picture of the video that was there before it (D229), becomes the MP3's front cover, and the title and artist come from the probe rather than whatever tags the stream carried.
+Saves bandwidth and a round-trip. When only audio is wanted, the download is already `bestaudio/best` rather than a video, and the same step turns it into the MP3; yt-dlp's own `-x` is not used, so there is one extraction path. The written thumbnail, or a person's own picture of the video that was there before it (D229), becomes the MP3's front cover, and the title and artist come from the probe rather than whatever tags the stream carried. A song its site sends as an MP3 already gets the same cover and tags with its sound copied, not encoded again (D235).
 
 ### The PoToken problem — D25, superseded by D46
 
