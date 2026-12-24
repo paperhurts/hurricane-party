@@ -102,8 +102,9 @@ pub fn link_of(conn: &Connection, file: &Path) -> Result<Option<(String, String)
 
 /// Whether these links can be no two files: they are one link, however it was
 /// typed, or one page with and without a query. Two queries can be two
-/// episodes, and so can one beside none where the link is to a file, whose
-/// every letter may choose it. Two spellings of one page that differ in more
+/// episodes, and so can one beside none where the link is to a file, or ends
+/// as one does: `lesson.html` may be a page with a bare player, and its query
+/// what picks the video. Two spellings of one page that differ in more
 /// are taken for two as well, and a wrong no costs a button where a wrong yes
 /// deletes one file for another.
 fn one_address<'a>(links: impl Iterator<Item = &'a str>, to_files: bool) -> bool {
@@ -123,8 +124,7 @@ fn one_address<'a>(links: impl Iterator<Item = &'a str>, to_files: bool) -> bool
     }
     let to_a_file = |page: &String| {
         let last = page.rsplit('/').next().unwrap_or("");
-        last.rsplit_once('.')
-            .is_some_and(|(_, ext)| !matches!(ext, "htm" | "html"))
+        last.contains('.')
     };
     if pages.len() > 1 {
         return false;
@@ -768,7 +768,7 @@ mod tests {
             ("https://evil.example/dQw4w9WgXcQ.mp3", video),
             ("https://sound.example/a?from=list", "77"),
             ("https://sound.example/a", "77"),
-            ("https://vimeo.example/88?share=copy", "88"),
+            ("http://www.vimeo.example/88?share=copy", "88"),
             ("https://vimeo.example/88", "88"),
             ("https://host.example/lesson-1/video.html", "video-1"),
             ("https://host.example/lesson-2/video.html", "video-1"),
@@ -784,7 +784,9 @@ mod tests {
             ("https://host.example/play", "clip"),
             ("https://host.example/late.php", "late"),
             ("https://host.example/late.php?ep=2", "late"),
-            // One page of a site's, whose links end in `.html`.
+            ("https://host.example/cast", "cast"),
+            ("https://host.example/cast?ep=2", "cast"),
+            // One page of a site's, or two of a course's: no telling.
             ("http://www.film.example/v/22005890.html", "22005890"),
             ("https://film.example/v/22005890.html?ref=a", "22005890"),
             ("https://short.example/99", "99"),
@@ -806,6 +808,8 @@ mod tests {
         };
         let some = |s: &str| Some(s.to_string());
         assert_eq!(link("generic/01 [01].mp3"), None);
+        // On no site, the newest episode's link and one episode's.
+        assert_eq!(link("generic/cast [cast].mp3"), None);
         assert_eq!(
             link("generic/once [once].mp3"),
             some("https://host.example/once.mp3"),
@@ -820,10 +824,7 @@ mod tests {
         // A site's id is one video's, however its link was written.
         assert_eq!(link("sound/A [77].mp3"), some("https://sound.example/a"));
         assert_eq!(link("v/A [88].mp4"), some("https://vimeo.example/88"));
-        assert_eq!(
-            link("Film/A [22005890].mp4"),
-            some("https://film.example/v/22005890.html?ref=a")
-        );
+        assert_eq!(link("Film/A [22005890].mp4"), None);
         // A person's folder is not one of no site's for its first word.
         for folder in ["Unknown Album", "Generic Songs", "unknown"] {
             let own = format!("https://www.youtube.com/watch?v={video}");

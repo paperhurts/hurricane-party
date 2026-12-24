@@ -437,17 +437,30 @@ pub fn other_names(root: &Path, rel: &str, names: &Names) -> Vec<String> {
 
 /// Where the file's name is all that is new, what its row says stays: the
 /// same bytes in other capitals keep the title, the artist and the length
-/// they have, which for a download are its site's (D137, D228). This is for
-/// the watch, which reads no file again that has the size it had. A click on
-/// the folder does, whatever a file is called.
+/// they have, which for a download are its site's (D137, D228). A title that
+/// was the file's name is the new name now. This is for the watch, which
+/// reads no file again that has the size it had. A click on the folder does,
+/// whatever a file is called.
 pub fn only_renamed(conn: &Connection, root_id: i64, f: &mut Found) -> Result<(), DbError> {
+    // Of the row that will be left, the oldest of them (`respell`): its size,
+    // and whether its title is only what the file was called.
+    let mut left: Option<(i64, Option<i64>, bool)> = None;
     for old in &f.known_as {
-        if matches!(had(conn, root_id, old)?, Had::Row { filesize, .. }
-            if filesize.is_some() && filesize == f.filesize)
-        {
-            f.tags = None;
-            break;
+        let row = conn
+            .query_row(
+                "SELECT id, filesize, title FROM media WHERE root_id = ?1 AND relpath = ?2",
+                rusqlite::params![root_id, old],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?;
+        if let Some((id, size, title)) = row {
+            if left.is_none_or(|(oldest, ..)| id < oldest) {
+                left = Some((id, size, title == Tags::from_name(Path::new(old)).title));
+            }
         }
+    }
+    if left.is_some_and(|(_, size, by_name)| !by_name && size.is_some() && size == f.filesize) {
+        f.tags = None;
     }
     Ok(())
 }

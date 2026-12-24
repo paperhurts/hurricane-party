@@ -810,6 +810,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// D228: a title that was only the file's name follows it. And of two rows
+    /// for one file, the one that is left is asked, not the one that goes.
+    #[test]
+    fn a_rename_by_capitals_is_read_where_the_row_says_nothing_of_its_own() {
+        let dir = scratch("capitals-named");
+        std::fs::write(dir.join("abba.mp3"), b"x").unwrap();
+        std::fs::create_dir(dir.join("album")).unwrap();
+        std::fs::write(dir.join("album").join("x.mp3"), b"xx").unwrap();
+        let db = library(&dir);
+        if dir.join("ABBA.mp3").exists() {
+            {
+                let conn = db.0.lock().unwrap();
+                for (id, rel, title, size) in [
+                    (1, PathBuf::from("abba.mp3"), "abba", 1),
+                    (2, Path::new("album").join("x.mp3"), "Old title", 1),
+                    (3, Path::new("Album").join("x.mp3"), "New title", 2),
+                ] {
+                    conn.execute(
+                        "INSERT INTO media (id, root_id, relpath, kind, title, filesize, added_at)
+                         VALUES (?1, 1, ?2, 'audio', ?3, ?4, 0)",
+                        rusqlite::params![id, rel.to_string_lossy(), title, size],
+                    )
+                    .unwrap();
+                }
+            }
+            std::fs::rename(dir.join("abba.mp3"), dir.join("ABBA.mp3")).unwrap();
+            std::fs::rename(dir.join("album"), dir.join("ALBUM")).unwrap();
+            let told = paths(&["abba.mp3", "ABBA.mp3", "album", "ALBUM"]);
+            look(&db, 1, &dir, &told, &free).unwrap();
+            let conn = db.0.lock().unwrap();
+            let mut all = conn
+                .prepare("SELECT id, title, filesize FROM media ORDER BY id")
+                .unwrap();
+            let rows: Vec<(i64, String, i64)> = all
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(rows, [(1, "ABBA".into(), 1), (2, "x".into(), 2)]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// D228: a folder of more files than one batch, renamed by its capitals.
     /// Its old name still opens every file, and a later batch asked by that
     /// one gave them all the old name back.
