@@ -1800,7 +1800,8 @@ fn playlist_from(
 type ProgressLine = (u64, Option<u64>, Option<f64>, Option<u64>, String);
 
 /// How many fragments of a download are in before yt-dlp's estimate of its
-/// total is used: from here on it is at most about a tenth too high.
+/// total is used: by then, of fragments of one size, it is at most about a
+/// tenth too high.
 const SETTLED_FRAGMENTS: f64 = 10.0;
 
 /// One `--progress-template` line. Pipe-delimited and parsed positionally —
