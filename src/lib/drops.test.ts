@@ -58,7 +58,7 @@ describe("every window's page", () => {
   const root = new URL("../../", import.meta.url);
   const pages = readdirSync(root).filter((f) => f.endsWith(".html"));
 
-  it("refuses drops", () => {
+  it("refuses drops, and shows the ring for Tab alone (D233)", () => {
     const entries = pages.flatMap((page) => {
       const html = readFileSync(new URL(page, root), "utf8");
       const src = html.match(/<script type="module" src="\/([^"]+)"/)?.[1];
@@ -69,7 +69,9 @@ describe("every window's page", () => {
     });
     expect(entries.length).toBe(pages.length - 1);
     for (const src of entries) {
-      expect(readFileSync(new URL(src, root), "utf8"), src).toMatch(/^refuseDrops\(\);?$/m);
+      const entry = readFileSync(new URL(src, root), "utf8");
+      expect(entry, src).toMatch(/^refuseDrops\(\);?$/m);
+      expect(entry, src).toMatch(/^ringForTab\(\);?$/m);
     }
   });
 });

@@ -134,6 +134,9 @@ body {
 .sp-glow.glow:active {
   filter: drop-shadow(0 0 3px var(--accent));
 }
+/* The ring for Tab (D233) is on the wrapper for the same reason. */
+[data-tabbing] .chrome .sp-button:focus-visible { outline: none; }
+[data-tabbing] .sp-glow:has(:focus-visible) { outline: 1px solid var(--accent); }
 .sp-button {
   position: absolute;
   inset: 0;
