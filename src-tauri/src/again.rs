@@ -19,6 +19,7 @@
 use crate::db::{self, Db, DbError};
 use crate::{drives, library, pipeline};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -75,20 +76,14 @@ fn track_of(conn: &Connection, id: i64) -> Result<Option<Track>, DbError> {
 ///
 /// Since D227 an id is one video's. Before it, two links to files of one name
 /// had one id between them, and those files and jobs are still here. When two
-/// links claim such an id there is no telling which the file came from, so
-/// there is none: another show's episode is not what a person agreed to. Such
-/// a file lies in a folder of no site's, or was moved out of one, and then a
-/// link that ends in the id tells it. Of any other file a YouTube link that
-/// is this very video goes before a link that only ends in its id.
+/// links claim an id there is no telling which the file came from, so there
+/// is none: another show's episode is not what a person agreed to. A YouTube
+/// link that is this very video does tell it, but for a file in a folder of
+/// no site's, which came from some other page. For the rest the links are
+/// compared (`one_address`), and not the id, which looks the same whoever
+/// made it.
 pub fn link_of(conn: &Connection, file: &Path) -> Result<Option<(String, String)>, DbError> {
     let mut links = claims(conn, file)?;
-    // One link is one, however it was typed.
-    let plain = |url: &str| pipeline::validate_url(url).unwrap_or_else(|_| url.to_string());
-    let of_two = |links: &[(String, String)]| {
-        let mut plain = links.iter().map(|(url, _)| plain(url));
-        let first = plain.next();
-        plain.any(|url| Some(url) != first)
-    };
     let on_no_site = file
         .parent()
         .and_then(|dir| dir.file_name())
@@ -96,13 +91,46 @@ pub fn link_of(conn: &Connection, file: &Path) -> Result<Option<(String, String)
     let own = links
         .iter()
         .position(|(url, id)| pipeline::youtube_video_id(url).as_ref() == Some(id));
-    let made_up = |(url, id): &(String, String)| pipeline::id_is_the_links_end(url, id);
+    let urls = || links.iter().map(|(url, _)| url.as_str());
     match own.filter(|_| !on_no_site) {
         Some(own) => links.swap(0, own),
-        None if of_two(&links) && (on_no_site || links.iter().any(made_up)) => return Ok(None),
+        None if !one_address(urls(), on_no_site) => return Ok(None),
         None => {}
     }
     Ok(links.into_iter().next())
+}
+
+/// Whether these links can be no two files: they are one link, however it was
+/// typed, or one page with and without a query. Two queries can be two
+/// episodes, and so can one beside none where the link is to a file, whose
+/// every letter may choose it. Two spellings of one page that differ in more
+/// are taken for two as well, and a wrong no costs a button where a wrong yes
+/// deletes one file for another.
+fn one_address<'a>(links: impl Iterator<Item = &'a str>, to_files: bool) -> bool {
+    let mut pages = HashSet::new();
+    let mut queries = HashSet::new();
+    for link in links {
+        let link = pipeline::validate_url(link).unwrap_or_else(|_| link.to_string());
+        let link = link.split_once("://").map_or(link.as_str(), |(_, at)| at);
+        let link = ["www.", "m."]
+            .iter()
+            .find_map(|host| link.strip_prefix(host))
+            .unwrap_or(link);
+        let end = link.find(['?', '#']).unwrap_or(link.len());
+        let (page, query) = link.split_at(end);
+        pages.insert(page.trim_end_matches('/').to_string());
+        queries.insert(query.to_string());
+    }
+    let to_a_file = |page: &String| {
+        let last = page.rsplit('/').next().unwrap_or("");
+        last.rsplit_once('.')
+            .is_some_and(|(_, ext)| !matches!(ext, "htm" | "html"))
+    };
+    if pages.len() > 1 {
+        return false;
+    }
+    let bare = queries.contains("") && !to_files && !pages.iter().any(to_a_file);
+    queries.len() <= if bare { 2 } else { 1 }
 }
 
 /// Whether a file came from a download at all, for whoever has to say why it
@@ -744,6 +772,23 @@ mod tests {
             ("https://vimeo.example/88", "88"),
             ("https://host.example/lesson-1/video.html", "video-1"),
             ("https://host.example/lesson-2/video.html", "video-1"),
+            // Ids of the address the page plays, which is in no link.
+            ("https://news.example/story-1/", "master"),
+            ("https://news.example/story-2/", "master"),
+            ("https://host.example/ep-1/download", "download"),
+            ("https://host.example/ep-2/download", "download"),
+            ("https://host.example/get.php?ep=1", "get"),
+            ("https://host.example/get.php?ep=2", "get"),
+            ("https://host.example/play?ep=1", "clip"),
+            ("https://host.example/play?ep=2", "clip"),
+            ("https://host.example/play", "clip"),
+            ("https://host.example/late.php", "late"),
+            ("https://host.example/late.php?ep=2", "late"),
+            // One page of a site's, whose links end in `.html`.
+            ("http://www.film.example/v/22005890.html", "22005890"),
+            ("https://film.example/v/22005890.html?ref=a", "22005890"),
+            ("https://short.example/99", "99"),
+            ("https://film.example/v/99", "99"),
             // One link, as it was typed and as the app writes it.
             ("https://Host.Example:443/My Song.mp3", "My Song"),
             ("https://host.example/My%20Song.mp3", "My Song"),
@@ -775,11 +820,31 @@ mod tests {
         // A site's id is one video's, however its link was written.
         assert_eq!(link("sound/A [77].mp3"), some("https://sound.example/a"));
         assert_eq!(link("v/A [88].mp4"), some("https://vimeo.example/88"));
+        assert_eq!(
+            link("Film/A [22005890].mp4"),
+            some("https://film.example/v/22005890.html?ref=a")
+        );
+        // A person's folder is not one of no site's for its first word.
+        for folder in ["Unknown Album", "Generic Songs", "unknown"] {
+            let own = format!("https://www.youtube.com/watch?v={video}");
+            let at = format!("{folder}/Song [{video}].mp3");
+            assert_eq!(link(&at), Some(own), "{folder}");
+        }
 
         // Pages with a bare player make ids the same way, and a file that was
         // moved out of its folder is no easier to tell.
         assert_eq!(link("html5/Course (1) [video-1].mp4"), None);
-        for moved in ["Show 1/01 [01].mp3", "Course/Course (1) [video-1].mp4"] {
+        for moved in [
+            "Show 1/01 [01].mp3",
+            "Course/Course (1) [video-1].mp4",
+            "Course/Story 1 [master].mp4",
+            "Course/ep 1 [download].mp3",
+            "Course/get [get].mp3",
+            "Course/play [clip].mp4",
+            "Course/late [late].mp3",
+            // Which could be one video, and there is no knowing.
+            "film/A [99].mp4",
+        ] {
             assert_eq!(link(moved), None, "{moved}");
             let file = Path::new("D:/Music").join(moved);
             assert!(from_a_download(&conn, &file).unwrap(), "{moved}");

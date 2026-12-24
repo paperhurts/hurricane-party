@@ -406,8 +406,14 @@ pub fn delete_file(db: &Db, path: &str, out: impl Fn(&str) -> bool) -> Result<()
     let platform = crate::platform::platform();
     let mut others = alike.into_iter().filter(|t| !out(&t.root));
     if let Some(other) = others.find(|t| platform.same_file(&t.path, file)) {
+        // Once out, a track behind a link gives no name to delete by (D227).
+        let then = if crate::localimport::through_link(Path::new(&other.root), &other.rel) {
+            "That one is by way of a link. Take that track out of the library too, and the file can be deleted where it is."
+        } else {
+            "Take that track out of the library too, and the file can go."
+        };
         return Err(DbError::Io(format!(
-            "{path} is still in the library as “{}”, at {}, so nothing was deleted. Take that track out of the library too, and the file can go.",
+            "{path} is still in the library as “{}”, at {}, so nothing was deleted. {then}",
             other.title,
             other.path.display()
         )));
@@ -419,6 +425,7 @@ pub fn delete_file(db: &Db, path: &str, out: impl Fn(&str) -> bool) -> Result<()
 struct Alike {
     title: String,
     root: String,
+    rel: PathBuf,
     path: PathBuf,
 }
 
@@ -433,8 +440,14 @@ fn named_alike(conn: &Connection, file: &Path) -> Result<Vec<Alike>, DbError> {
     )?;
     let rows = st.query_map([], |r| {
         let (title, root, rel) = (r.get(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?);
-        let path = Path::new(&root).join(rel);
-        Ok(Alike { title, root, path })
+        let path = Path::new(&root).join(&rel);
+        let rel = PathBuf::from(rel);
+        Ok(Alike {
+            title,
+            root,
+            rel,
+            path,
+        })
     })?;
     let rows = rows.filter_map(|r| r.ok());
     Ok(rows.filter(|t| name(&t.path) == wanted).collect())
@@ -913,6 +926,17 @@ mod tests {
             remove(&mut conn, other).unwrap();
         }
         assert!(song.is_file());
+
+        // By way of a link, taking it out does not let this file go here: the
+        // name that is left is refused (D227), so nothing says that it does.
+        let fav = music.join("Fav");
+        crate::platform::link_folder(&party, &fav);
+        let other = add(&conn, 1, &Path::new("Fav").join("Song.mp3"), "a favourite");
+        let said = delete_file(&mut conn, &asked).unwrap_err().to_string();
+        assert!(said.contains("a favourite"), "{said}");
+        assert!(said.contains("deleted where it is"), "{said}");
+        remove(&mut conn, other).unwrap();
+        let _ = std::fs::remove_dir(&fav).or_else(|_| std::fs::remove_file(&fav));
 
         // A root that is out is not asked: it could take its time (D218).
         add(&conn, 3, &in_music, "on a drive that is out");

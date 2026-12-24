@@ -435,11 +435,21 @@ pub fn other_names(root: &Path, rel: &str, names: &Names) -> Vec<String> {
         .collect()
 }
 
-/// Whether the disk spells this path as it is written here. A walk has every
-/// name from the disk. A path the watch was told of can be the name a file
-/// had before it was renamed, which on Windows still opens it.
-pub fn as_spelled(path: &Path, rel: &Path) -> bool {
-    path.canonicalize().is_ok_and(|real| real.ends_with(rel))
+/// Where the file's name is all that is new, what its row says stays: the
+/// same bytes in other capitals keep the title, the artist and the length
+/// they have, which for a download are its site's (D137, D228). This is for
+/// the watch, which reads no file again that has the size it had. A click on
+/// the folder does, whatever a file is called.
+pub fn only_renamed(conn: &Connection, root_id: i64, f: &mut Found) -> Result<(), DbError> {
+    for old in &f.known_as {
+        if matches!(had(conn, root_id, old)?, Had::Row { filesize, .. }
+            if filesize.is_some() && filesize == f.filesize)
+        {
+            f.tags = None;
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Call a file by the name the disk has for it now, where the library has it
@@ -594,8 +604,9 @@ pub enum Put {
 /// already there. With no row it goes in by its name, as it always has.
 ///
 /// A file the library has under other capitals gets no row of its own: the
-/// one it has takes the name the disk has now (D228). Where that one was
-/// removed while the file was read, the file stays out with it.
+/// one it has takes the name the disk has now (D228), and that is a change to
+/// it, whatever is left as it was. Where that one was removed while the file
+/// was read, the file stays out with it.
 pub fn put(conn: &Connection, root_id: i64, f: &Found, before: &Had) -> Result<Put, DbError> {
     let mut respelled = false;
     for old in &f.known_as {
@@ -607,6 +618,7 @@ pub fn put(conn: &Connection, root_id: i64, f: &Found, before: &Had) -> Result<P
     }
     let changed = !respelled && now != *before;
     Ok(match now {
+        Had::Row { id, .. } if respelled && f.tags.is_none() => Put::Updated(id),
         Had::Row { id, .. } if changed || f.tags.is_none() => Put::Kept(id),
         _ if changed => Put::LeftOut,
         _ => match upsert(conn, root_id, f)? {

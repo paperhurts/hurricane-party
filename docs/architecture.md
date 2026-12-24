@@ -327,7 +327,7 @@ On launch: `UPDATE jobs SET status='queued' WHERE status='running'` — recover 
 
 | On disk | Recovery |
 |---|---|
-| The finished file: the MP3, or the video for a video download | Nothing to fetch. It is recorded and fingerprinted (D142) |
+| The finished file: the MP3, or the video for a video download | Nothing to fetch. It is recorded, and fingerprinted, or held to the fingerprint it has already (D142, D228) |
 | The source, whole | No download. ffmpeg runs again from the start; a conversion is written to a `.part.mp3` and takes its name when it is whole, so half an MP3 is never taken for one |
 | A `.part` | yt-dlp with `--continue` carries on from the bytes there |
 | Nothing | Fetch from the start |

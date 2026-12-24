@@ -490,12 +490,43 @@ impl WindowPlatform for X11Platform {
     /// By what the file is and not by its path: a stick formatted for Windows
     /// takes `Song.mp3` and `song.mp3` for one file here too, and a path
     /// comes back in the capitals it was asked in.
+    ///
+    /// Two hard links are one file as well, and yet two: deleting one leaves
+    /// the other. So a file with more than one name is the same only by one
+    /// of them, in one folder. The folder is asked what it is too, since a
+    /// drive bound to a second place has two paths for it.
     fn same_file(&self, a: &std::path::Path, b: &std::path::Path) -> bool {
         use std::os::unix::fs::MetadataExt;
-        match (a.metadata(), b.metadata()) {
-            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-            _ => false,
+        let what = |p: &std::path::Path| p.metadata().ok().map(|m| (m.dev(), m.ino()));
+        let Ok(meta) = a.metadata() else {
+            return false;
+        };
+        if what(b) != Some((meta.dev(), meta.ino())) {
+            return false;
         }
+        if meta.is_dir() || meta.nlink() < 2 {
+            return true;
+        }
+        let named = |p: &std::path::Path| {
+            let real = p.canonicalize().ok()?;
+            let name = real.file_name()?.to_string_lossy().to_lowercase();
+            Some((name, what(real.parent()?)?))
+        };
+        named(a).is_some_and(|a| Some(a) == named(b))
+    }
+
+    /// By what each folder on the way lists, for the same reason.
+    fn as_spelled(&self, root: &std::path::Path, rel: &std::path::Path) -> bool {
+        let mut at = root.to_path_buf();
+        rel.components().all(|part| {
+            let listed = std::fs::read_dir(&at).is_ok_and(|names| {
+                names
+                    .flatten()
+                    .any(|entry| entry.file_name() == part.as_os_str())
+            });
+            at.push(part);
+            listed
+        })
     }
 }
 
@@ -525,6 +556,37 @@ mod tests {
         // Not there at all.
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!p.root_here(&dir, None));
+    }
+
+    /// D228: one file by another path is the same; one of its hard links is
+    /// not, since deleting that leaves this.
+    #[test]
+    fn a_hard_link_is_a_file_of_its_own() {
+        let dir = std::env::temp_dir().join("hp-x11-same-file");
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["A", "B"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let (a, b) = (dir.join("A/s.mp3"), dir.join("B/s.mp3"));
+        std::fs::write(&a, b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("A"), dir.join("Way")).unwrap();
+        let way = dir.join("Way/s.mp3");
+        let p = X11Platform;
+        assert!(p.same_file(&a, &way), "one name");
+        std::fs::hard_link(&a, &b).unwrap();
+        std::fs::hard_link(&a, dir.join("A/other.mp3")).unwrap();
+        assert!(p.same_file(&a, &way), "one of three names, by two paths");
+        assert!(!p.same_file(&a, &b));
+        assert!(!p.same_file(&a, &dir.join("A/other.mp3")));
+        assert!(!p.same_file(&a, &dir.join("A/none.mp3")));
+        assert!(p.same_file(&dir.join("A"), &dir.join("Way")), "a folder");
+        assert!(!p.same_file(&dir.join("A"), &dir.join("B")));
+
+        let spelled = |rel: &str| p.as_spelled(&dir, std::path::Path::new(rel));
+        assert!(spelled("A/s.mp3"));
+        assert!(!spelled("a/s.mp3"));
+        assert!(!spelled("A/S.mp3"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

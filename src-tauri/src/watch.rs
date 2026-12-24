@@ -569,7 +569,7 @@ fn take_in(
         // A file the library has already, asked about by the name it had
         // before: the look at the name it has now sees to it.
         let known_as = localimport::other_names(root, &rel.to_string_lossy(), &names);
-        if !known_as.is_empty() && !localimport::as_spelled(f, rel) {
+        if !known_as.is_empty() && !crate::platform::platform().as_spelled(root, rel) {
             continue;
         }
         if in_use(f) {
@@ -587,7 +587,8 @@ fn take_in(
 
     let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction()?;
-    for (f, had) in &found {
+    for (f, had) in &mut found {
+        localimport::only_renamed(&tx, root_id, f)?;
         match localimport::put(&tx, root_id, f, had)? {
             Put::Added(_) => seen.added += 1,
             Put::Updated(_) => seen.updated += 1,
@@ -755,6 +756,87 @@ mod tests {
                     assert_eq!(name(), [(1, new.to_string())], "{heard:?}");
                 }
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228, D137: a download renamed by its capitals, or in a folder that
+    /// was, keeps the title, the artist and the length its site gave it. The
+    /// watch read the file for them, and most files say something else.
+    #[test]
+    fn a_rename_by_capitals_leaves_what_the_row_says() {
+        let dir = scratch("capitals-said");
+        std::fs::create_dir(dir.join("youtube")).unwrap();
+        std::fs::write(dir.join("youtube").join("A [abc].webm"), b"x").unwrap();
+        let db = library(&dir);
+        let old = Path::new("youtube").join("A [abc].webm");
+        let said = || -> (String, String, Option<String>, Option<f64>) {
+            let conn = db.0.lock().unwrap();
+            conn.query_row(
+                "SELECT relpath, title, uploader, duration_s FROM media WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media (id, root_id, relpath, kind, title, uploader, duration_s,
+                                    filesize, added_at)
+                 VALUES (1, 1, ?1, 'video', 'Song', 'The Artist', 200.0, 1, 0)",
+                [old.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        if dir.join("YOUTUBE").exists() {
+            std::fs::rename(dir.join("youtube"), dir.join("YouTube")).unwrap();
+            let seen = look(&db, 1, &dir, &paths(&["youtube", "YouTube"]), &free).unwrap();
+            // Told of as a change, or the windows would keep the old path.
+            assert_eq!((seen.added, seen.updated), (0, 1));
+            let new = Path::new("YouTube").join("A [abc].webm");
+            let as_it_was = ("Song".into(), Some("The Artist".into()), Some(200.0));
+            let (rel, title, artist, length) = said();
+            assert_eq!(rel, new.to_string_lossy());
+            assert_eq!((title, artist, length), as_it_was);
+
+            // Another file by then, it is read as any that has changed.
+            std::fs::write(dir.join(&new), b"xx").unwrap();
+            std::fs::rename(dir.join("YouTube"), dir.join("youtube")).unwrap();
+            let seen = look(&db, 1, &dir, &paths(&["youtube"]), &free).unwrap();
+            assert_eq!((seen.added, seen.updated), (0, 1));
+            assert_eq!(said().1, "A [abc]");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228: a folder of more files than one batch, renamed by its capitals.
+    /// Its old name still opens every file, and a later batch asked by that
+    /// one gave them all the old name back.
+    #[test]
+    fn a_long_folder_renamed_by_its_capitals_has_its_new_name() {
+        let dir = scratch("capitals-long");
+        std::fs::create_dir(dir.join("album")).unwrap();
+        for n in 0..localimport::BATCH + 50 {
+            std::fs::write(dir.join("album").join(format!("{n:03}.mp3")), b"x").unwrap();
+        }
+        let db = library(&dir);
+        look(&db, 1, &dir, &paths(&["album"]), &free).unwrap();
+        if dir.join("ALBUM").exists() {
+            std::fs::rename(dir.join("album"), dir.join("ALBUM")).unwrap();
+            look(&db, 1, &dir, &paths(&["album", "ALBUM"]), &free).unwrap();
+            let conn = db.0.lock().unwrap();
+            let (all, new): (usize, usize) = conn
+                .query_row(
+                    "SELECT count(*), total(relpath GLOB 'ALBUM*') FROM media",
+                    [],
+                    |r| Ok((r.get(0)?, r.get::<_, f64>(1)? as usize)),
+                )
+                .unwrap();
+            assert_eq!(
+                (all, new),
+                (localimport::BATCH + 50, localimport::BATCH + 50)
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

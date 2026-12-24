@@ -434,26 +434,21 @@ fn audio_from_video(app: AppHandle, id: i64) -> Result<FromVideo, String> {
         let from = again::from_a_download(&conn, &file).map_err(|e| e.to_string())?;
         (link.map(|(url, _)| url), from)
     };
-    let no_link = || {
-        if from_a_download {
-            "Two downloads share this video's name, so there is no telling which link to make its audio from."
-        } else {
-            "This video didn't come from a download, so there is no link to make its audio from."
-        }
-        .to_string()
-    };
-    let video_id = pipeline::video_id_of(&file).ok_or_else(no_link)?;
     let url = link
         .or_else(|| {
             // Downloads nest by extractor (`youtube\Song [id].mp4`); a row whose
             // job has been cleared still says where it came from.
-            relpath
-                .split(['\\', '/'])
-                .next()
-                .filter(|dir| dir.eq_ignore_ascii_case("youtube"))
-                .map(|_| format!("https://www.youtube.com/watch?v={video_id}"))
+            let folder = relpath.split(['\\', '/']).next()?;
+            let video_id = pipeline::video_id_of(&file)?;
+            folder
+                .eq_ignore_ascii_case("youtube")
+                .then(|| format!("https://www.youtube.com/watch?v={video_id}"))
         })
-        .ok_or_else(no_link)?;
+        .ok_or(if from_a_download {
+            "Two downloads share this video's name, so there is no telling which link to make its audio from."
+        } else {
+            "This video didn't come from a download, so there is no link to make its audio from."
+        })?;
     let job_id = jobs::enqueue_in(&app, &url, false, Some(root))
         .map_err(|e| e.to_string())?
         .id;

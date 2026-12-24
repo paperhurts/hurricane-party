@@ -108,7 +108,7 @@ pub trait WindowPlatform: Send + Sync {
     /// D217: bring a window to the front with the keyboard, out of the taskbar
     /// if it is there, for a person who started the app again. False when the
     /// window system will not have it, and then the window is where it was:
-    /// Windows flashes its taskbar button instead, and that is the right
+    /// on Windows its taskbar button flashes instead, and that is the right
     /// answer, because any program can ask for this over the pipe. The
     /// toolkit's `set_focus` is not it: on Windows tao presses Alt when it is
     /// refused, to be let through all the same, and a minimised window is one
@@ -319,6 +319,16 @@ pub trait WindowPlatform: Send + Sync {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         }
+    }
+
+    /// Does the disk spell a file's path under `root` as it is written here
+    /// (D228)? A walk has every name from the disk. A path the watch was told
+    /// of can be the name a file had before it was renamed, which still opens
+    /// it where a disk takes two names that differ in capitals for one.
+    fn as_spelled(&self, root: &std::path::Path, rel: &std::path::Path) -> bool {
+        root.join(rel)
+            .canonicalize()
+            .is_ok_and(|real| real.ends_with(rel))
     }
 }
 

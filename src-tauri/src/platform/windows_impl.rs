@@ -13,10 +13,11 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsIconic, PeekMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DPICHANGED,
+    DispatchMessageW, FlashWindowEx, GetCursorPos, GetWindowLongPtrW, IsIconic, PeekMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, FLASHWINFO, FLASHW_TRAY,
+    GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, WM_DPICHANGED,
 };
 
 mod job;
@@ -438,9 +439,22 @@ impl WindowPlatform for Win32Platform {
         // that one is given the front and left in the taskbar. Then
         // SW_RESTORE, not `restore_no_activate`, which leaves a window that
         // has the front already without the keyboard (each measured).
-        // SAFETY: see D54 — caller must not hold the state lock.
+        //
+        // Refused, the taskbar button is flashed outright. Windows does that
+        // by itself for an ordinary window and not for this one, minimised or
+        // only covered (seen by hand, 2026-12-23). A few times, and then it
+        // stays lit until the person comes to it.
+        // SAFETY: see D54 — caller must not hold the state lock. The struct
+        // is on the stack and outlives the call.
         unsafe {
             if !SetForegroundWindow(hwnd(w)).as_bool() {
+                let _ = FlashWindowEx(&FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd: hwnd(w),
+                    dwFlags: FLASHW_TRAY,
+                    uCount: 3,
+                    dwTimeout: 0,
+                });
                 return false;
             }
             if IsIconic(hwnd(w)).as_bool() {

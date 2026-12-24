@@ -1376,7 +1376,7 @@ pub async fn probe(app: &AppHandle, url: &str, job_id: Option<i64>) -> Result<Pr
 fn told_apart(url: &str, probed: Probed) -> Probed {
     let no_site = NO_SITE
         .iter()
-        .any(|(key, _)| probed.extractor.eq_ignore_ascii_case(key));
+        .any(|key| probed.extractor.eq_ignore_ascii_case(key));
     let no_name = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
     if !no_site && !probed.id.contains(no_name) {
         return probed;
@@ -1402,25 +1402,28 @@ fn told_apart(url: &str, probed: Probed) -> Probed {
 }
 
 /// yt-dlp's readers that belong to no site, and take an id from the end of an
-/// address: each by its key, with the first word of the folder its downloads
-/// are in (`%(extractor)s`, D49). A link to a file; and a page whose player is
-/// a bare tag, WordPress's own, or Camtasia's, where `lesson-1/video.html`
-/// and `lesson-2/video.html` are both `video-1`.
-const NO_SITE: [(&str, &str); 6] = [
-    ("Generic", "generic"),
-    ("unknown", "unknown"),
-    ("HTML5MediaEmbed", "html5"),
-    ("WordpressPlaylistEmbed", "wordpress"),
-    ("WordpressMiniAudioPlayerEmbed", "wordpress"),
-    ("CamtasiaEmbed", "CamtasiaEmbed"),
+/// address, by their keys. A link to a file; and a page whose player is a
+/// bare tag, a quoted one, WordPress's own, or Camtasia's, where
+/// `lesson-1/video.html` and `lesson-2/video.html` are both `video-1`. The
+/// last is what the app itself calls an answer that names no reader.
+const NO_SITE: [&str; 7] = [
+    "Generic",
+    "QuotedHTML",
+    "HTML5MediaEmbed",
+    "WordpressPlaylistEmbed",
+    "WordpressMiniAudioPlayerEmbed",
+    "CamtasiaEmbed",
+    "unknown",
 ];
 
-/// Whether a folder of downloads is one that `NO_SITE`'s go to.
+/// Whether a folder of downloads is one that `NO_SITE`'s go to: named by the
+/// reader (`%(extractor)s`, D49), up to the `:` that yt-dlp writes as a wide
+/// one. By the whole of that, since `Unknown Album` is a person's.
 pub(crate) fn is_no_sites_folder(name: &str) -> bool {
-    let word = name.split(|c: char| !c.is_ascii_alphanumeric()).next();
-    NO_SITE
+    let reader = name.split([':', '\u{ff1a}']).next().unwrap_or(name);
+    ["generic", "html5", "wordpress", "CamtasiaEmbed"]
         .iter()
-        .any(|(_, folder)| word.is_some_and(|w| w.eq_ignore_ascii_case(folder)))
+        .any(|folder| reader.eq_ignore_ascii_case(folder))
 }
 
 /// What tells two links apart in an id the app makes: ten digits of the
@@ -1428,23 +1431,6 @@ pub(crate) fn is_no_sites_folder(name: &str) -> bool {
 pub(crate) fn link_digits(url: &str) -> String {
     let link = Sha256::digest(url.as_bytes());
     link.iter().take(5).map(|b| format!("{b:02x}")).collect()
-}
-
-/// Whether an id is no more than the end of its link, as `NO_SITE`'s are: a
-/// file's name without its extension, or the last part of an address and a
-/// number. A site's own link names no file.
-pub(crate) fn id_is_the_links_end(url: &str, id: &str) -> bool {
-    let last = url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let (stem, is_file) = match last.rsplit_once('.') {
-        Some((stem, _)) => (stem, true),
-        None => (last, false),
-    };
-    let stem = percent_encoding::percent_decode_str(stem).decode_utf8_lossy();
-    let numbered = id
-        .strip_prefix(&*stem)
-        .and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    numbered || (is_file && *stem == *id)
 }
 
 /// Where yt-dlp is to write a download: grouped by extractor, flat within it
@@ -1894,6 +1880,7 @@ async fn download_media(
     // Throttle to ~4Hz; the final state is always written on completion below.
     let mut last_persist = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let no_single_before = want_video && single_file(root, &probed.id).is_none();
+    let linked_before = behind_links(root, &probed.id);
     // The file this download wrote, once it can be told which one that is
     // (D204). Looked for as the transfer ends, not only when yt-dlp exits:
     // the tags and the cover are still to come then, and a Pause or a kill
@@ -1960,15 +1947,24 @@ async fn download_media(
     // is known to be this download's is the one handed back; where it could
     // not be told apart from another, the lookup's answer is, as before, and
     // the job then clears nothing away.
-    let out = match &wrote {
-        Some(path) => path.clone(),
-        None => downloaded_output(root, &probed.id, want_video).ok_or_else(|| {
-            PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id))
-        })?,
+    let mut linked_own = false;
+    let found = || downloaded_output(root, &probed.id, want_video);
+    let out = match wrote.clone().or_else(found) {
+        Some(path) => path,
+        None => {
+            let now = behind_links(root, &probed.id);
+            let (path, own) =
+                output_behind_a_link(&linked_before, now, want_video).ok_or_else(|| {
+                    PipelineError::MissingOutput(format!("{} [{}]", root.display(), probed.id))
+                })?;
+            linked_own = own;
+            path
+        }
     };
     // A video that came as one file is this download's own when there was no
     // such file before it (D222).
-    if wrote.is_none() && no_single_before && single_file(root, &probed.id).as_ref() == Some(&out) {
+    let single_own = || no_single_before && single_file(root, &probed.id).as_ref() == Some(&out);
+    if wrote.is_none() && (linked_own || single_own()) {
         wrote = Some(out.clone());
         if let Some(id) = job_id {
             with_db(app, |conn| crate::jobs::set_output(conn, id, &out).ok());
@@ -1989,6 +1985,46 @@ fn single_file(root: &Path, id: &str) -> Option<PathBuf> {
     sole_by_id(root, id, |p| {
         crate::localimport::kind_of(p) == Some("video")
     })
+}
+
+/// Every file with the id in a folder of the root that is itself a link: a
+/// site's folder that a person keeps on a bigger disk (D228). yt-dlp writes
+/// through it, to the one place the template has, a folder below the root.
+fn behind_links(root: &Path, id: &str) -> Vec<PathBuf> {
+    let marker = format!("[{id}]");
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut out: Vec<PathBuf> = entries(root)
+        .filter(is_link)
+        .flat_map(|folder| entries(&folder.path()))
+        .filter(|e| !is_link(e))
+        .map(|e| e.path())
+        .filter(|p| carries(p, &marker) && p.is_file())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Which of the files behind links a download that has ended well is, for one
+/// that is nowhere else: the one that was not there `before`, which is its
+/// own; or one that was, since yt-dlp fetches nothing twice, and then it is
+/// no more its own than any file found.
+fn output_behind_a_link(
+    before: &[PathBuf],
+    mut now: Vec<PathBuf>,
+    want_video: bool,
+) -> Option<(PathBuf, bool)> {
+    now.retain(|p| !want_video || crate::localimport::kind_of(p) == Some("video"));
+    let mut new = now.iter().filter(|p| !before.contains(p));
+    if let (Some(only), None) = (new.next(), new.next()) {
+        return Some((only.clone(), true));
+    }
+    let done = if want_video {
+        is_video_container
+    } else {
+        is_mp3
+    };
+    let first = now.iter().position(|p| done(p)).unwrap_or(0);
+    (!now.is_empty()).then(|| (now.swap_remove(first), false))
 }
 
 /// The file a download just wrote, when it can be told which one that is
@@ -2046,13 +2082,7 @@ fn all_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Vec<PathBu
             }
             if p.is_dir() {
                 walk(&p, marker, keep, depth + 1, out);
-            } else if is_media_ext(&p)
-                && !is_scratch(&p)
-                && keep(&p)
-                && p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|stem| stem.ends_with(marker))
-            {
+            } else if keep(&p) && carries(&p, marker) {
                 out.push(p);
             }
         }
@@ -2137,7 +2167,8 @@ pub(crate) fn is_video_container(p: &Path) -> bool {
 /// What is behind one lies elsewhere, and is found there if that is under the
 /// root. A copy of a video seen through one was handed on and then refused
 /// for lying outside the root, so a download that was whole failed, at every
-/// Retry.
+/// Retry. Only a download that has ended well and is nowhere else is looked
+/// for there (`behind_links`).
 fn is_link(e: &std::fs::DirEntry) -> bool {
     e.file_type().is_ok_and(|t| t.is_symlink())
 }
@@ -2162,15 +2193,7 @@ fn find_by_id_where(root: &Path, id: &str, keep: fn(&Path) -> bool) -> Option<Pa
                 dirs.push(p);
                 continue;
             }
-            // The thumbnail yt-dlp writes shares the stem exactly, so match on
-            // extension too or the "downloaded file" turns out to be a JPEG.
-            if !is_media_ext(&p) || is_scratch(&p) || !keep(&p) {
-                continue;
-            }
-            if p.file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|stem| stem.ends_with(marker))
-            {
+            if keep(&p) && carries(&p, marker) {
                 // Prefer the finished MP3 if both it and its source are here.
                 if is_mp3(&p) {
                     return Some(p);
@@ -2319,6 +2342,14 @@ fn is_media_ext(p: &Path) -> bool {
                 | "wma"
         )
     )
+}
+
+/// Whether a file is a download with this `[id]`. The thumbnail yt-dlp writes
+/// shares the stem exactly, so it goes by the extension too, or the
+/// "downloaded file" turns out to be a JPEG.
+fn carries(p: &Path, marker: &str) -> bool {
+    let stem = p.file_stem().and_then(|s| s.to_str());
+    is_media_ext(p) && !is_scratch(p) && stem.is_some_and(|stem| stem.ends_with(marker))
 }
 
 /// `foo.part.mp3` is a transcode in flight, not a finished track.
@@ -3415,6 +3446,7 @@ mod tests {
         // Two pages with a bare player, whose ids say no more than that.
         for (key, id) in [
             ("HTML5MediaEmbed", "video-1"),
+            ("QuotedHTML", "video"),
             ("WordpressPlaylistEmbed", "video"),
             ("CamtasiaEmbed", "video"),
         ] {
@@ -3471,42 +3503,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// D227: an id that says no more than the end of its link, as the readers
-    /// of no site make them, and one a site gave.
+    /// D227: the folders that downloads of no site's go to, and a person's own
+    /// that only begin like one.
     #[test]
-    fn an_id_that_is_only_the_end_of_its_link_is_told() {
-        for (link, id, only) in [
-            ("https://host.example/show-1/01.mp3", "01", true),
-            (
-                "https://host.example/show-1/My%20Song.mp3?a=b",
-                "My Song",
-                true,
-            ),
-            ("https://host.example/lesson-1/video.html", "video-1", true),
-            (
-                "https://host.example/show-a/episode-1/",
-                "episode-1-1",
-                true,
-            ),
-            ("https://vimeo.example/76979871", "76979871", false),
-            (
-                "https://vimeo.example/76979871?share=copy",
-                "76979871",
-                false,
-            ),
-            ("https://x.example/a/status/123?s=20", "123", false),
-            ("https://host.example/a.mp3", "b", false),
-        ] {
-            assert_eq!(id_is_the_links_end(link, id), only, "{link} {id}");
-        }
+    fn a_folder_of_no_sites_is_told() {
         for (folder, no_sites) in [
             ("generic", true),
             ("html5", true),
             // As yt-dlp writes `wordpress:playlist` for a folder's name.
             ("wordpress\u{ff1a}playlist", true),
+            ("generic\u{ff1a}quoted-html", true),
             ("CamtasiaEmbed", true),
             ("youtube", false),
             ("Show 1", false),
+            ("Unknown Album", false),
+            ("unknown", false),
+            ("Generic Songs", false),
         ] {
             assert_eq!(is_no_sites_folder(folder), no_sites, "{folder}");
         }
@@ -3540,6 +3552,62 @@ mod tests {
         for at in [root.join("a"), root.join("b")] {
             let _ = std::fs::remove_dir(&at).or_else(|_| std::fs::remove_file(&at));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D228: a site's folder that is itself a link, to a bigger disk. yt-dlp
+    /// writes through it, and a download that was whole was not found, and
+    /// failed at every Retry.
+    #[test]
+    fn a_download_into_a_folder_that_is_a_link_is_found_when_it_has_ended() {
+        let dir = std::env::temp_dir().join("hp-228-linked-site");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, big) = (dir.join("root"), dir.join("big"));
+        for folder in [&root, &big] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let site = root.join("youtube");
+        crate::platform::link_folder(&big, &site);
+        let none: &[PathBuf] = &[];
+        let ended = |before: &[PathBuf], video: bool| {
+            output_behind_a_link(before, behind_links(&root, "abc123"), video)
+        };
+        assert_eq!(ended(none, true), None);
+
+        // An audio download's source, with what lies beside it.
+        for name in [
+            "Song [abc123].webm",
+            "Song [abc123].jpg",
+            "Song [abc123].webm.part",
+            "Song [abc123].part.mp3",
+            "Other [xyz].webm",
+        ] {
+            std::fs::write(site.join(name), b"x").unwrap();
+        }
+        let webm = site.join("Song [abc123].webm");
+        assert_eq!(ended(none, false), Some((webm.clone(), true)));
+        // Its own by what clears a source away as well.
+        assert_eq!(
+            own_source(Some(&webm), &webm.with_extension("mp3"), &root),
+            Some(webm.clone())
+        );
+        // It was there before: yt-dlp said so, and it is not this job's.
+        let before = behind_links(&root, "abc123");
+        assert_eq!(ended(&before, false), Some((webm.clone(), false)));
+
+        // The finished one first, for the kind that was asked for.
+        let mp3 = site.join("Song [abc123].mp3");
+        let mp4 = site.join("Song [abc123].mp4");
+        for file in [&mp3, &mp4] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        assert_eq!(ended(&before, false), Some((mp3.clone(), false)), "two new");
+        assert_eq!(ended(&before, true), Some((mp4.clone(), true)));
+        let before = behind_links(&root, "abc123");
+        assert_eq!(ended(&before, true), Some((mp4, false)));
+        assert_eq!(ended(&before, false), Some((mp3, false)));
+
+        let _ = std::fs::remove_dir(&site).or_else(|_| std::fs::remove_file(&site));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
