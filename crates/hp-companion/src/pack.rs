@@ -96,9 +96,22 @@ pub struct Pack {
     /// The same cells at twice the size, from `<sheet>@2x.png` when the pack
     /// has one (D160), for drawing beside 2x chrome from real detail.
     cells2x: Option<BTreeMap<u32, Rgba>>,
-    /// His frames are paintings shrunk to the cell, not pixel art: the 2x
-    /// cells hold more than the 1x ones doubled (D238).
-    painting: bool,
+    /// What the pack's art is, which decides how it is drawn past 2x.
+    art: Art,
+}
+
+/// The kinds of art a pack can be. Nothing in the manifest says which: the
+/// sheets show it (D238).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Art {
+    /// Pixel art at the 1x size: the 2x cells are the 1x ones doubled, or
+    /// there are none.
+    Pixels,
+    /// Pixel art at the 2x size: the 2x cells hold more, and every pixel of
+    /// theirs is there or it is not.
+    BigPixels,
+    /// A painting shrunk to the cell, which leaves its edges half there.
+    Painting,
 }
 
 /// How a cell becomes the size he is drawn at.
@@ -210,9 +223,7 @@ impl Pack {
                 Some(cells.keys().map(|&i| (i, cut2(i))).collect())
             }
         };
-        let painting = cells2x.as_ref().is_some_and(|big: &BTreeMap<u32, Rgba>| {
-            cells.iter().any(|(i, small)| !is_doubled(small, &big[i]))
-        });
+        let art = art(&cells, cells2x.as_ref());
         Ok(Pack {
             name: m.name,
             frame: (fw, fh),
@@ -222,7 +233,7 @@ impl Pack {
             states,
             cells,
             cells2x,
-            painting,
+            art,
         })
     }
 
@@ -238,17 +249,23 @@ impl Pack {
     }
 
     /// The cell to draw at a whole-number `scale`, and how to bring it to that
-    /// size. Pixel art is only ever repeated, whole. A painting has a sheet of
-    /// its own at 1x and at 2x (D160), and past that is smoothed up from the
-    /// 2x cell, the most detail there is (D238).
+    /// size. At 1x and 2x that is the sheet of that size (D160). Past them,
+    /// pixel art is repeated wherever its own pixels go in whole, and anything
+    /// else is smoothed up from the 2x cell, the most detail there is (D238).
     pub fn cell_for(&self, index: u32, scale: u32) -> (&Rgba, Fit) {
         let scale = scale.max(1);
+        let even = scale.is_multiple_of(2);
+        let goes_in_whole = match self.art {
+            Art::Pixels => true,
+            Art::BigPixels => even,
+            Art::Painting => false,
+        };
         match &self.cells2x {
-            Some(big) if self.painting && scale > 2 => {
+            Some(big) if scale > 2 && !goes_in_whole => {
                 let (w, h) = self.frame;
                 (&big[&index], Fit::Smooth(w * scale, h * scale))
             }
-            Some(big) if scale.is_multiple_of(2) => (&big[&index], Fit::Whole(scale / 2)),
+            Some(big) if even => (&big[&index], Fit::Whole(scale / 2)),
             _ => (&self.cells[&index], Fit::Whole(scale)),
         }
     }
@@ -344,6 +361,22 @@ fn decode(bytes: &[u8], max: u32) -> Result<Rgba, String> {
         png::ColorType::Indexed => return Err("the sheet's palette did not expand".into()),
     };
     Ok(Rgba { w, h, px })
+}
+
+/// What the cells a pack shows are, all of them together: he does not change
+/// style from one pose to the next.
+fn art(cells: &BTreeMap<u32, Rgba>, cells2x: Option<&BTreeMap<u32, Rgba>>) -> Art {
+    let Some(big) = cells2x else {
+        return Art::Pixels;
+    };
+    let half_there = |c: &Rgba| c.px.chunks_exact(4).any(|p| p[3] != 0 && p[3] != 255);
+    if cells.iter().all(|(i, small)| is_doubled(small, &big[i])) {
+        Art::Pixels
+    } else if big.values().any(half_there) {
+        Art::Painting
+    } else {
+        Art::BigPixels
+    }
 }
 
 /// Whether `big` is `small` with every pixel doubled, as pixel art's twin is.
@@ -517,19 +550,22 @@ pub(crate) mod tests {
         assert_eq!(p.cell_for(1, 2).0.px[0], 1, "the 2x twin of the same cell");
     }
 
-    /// `sheet`, with one pixel of the cell at `index` lit in the blue channel.
-    fn touched(cols: u32, side: u32, index: u32) -> Vec<u8> {
+    /// `sheet`, with one pixel of the cell at `index` at this alpha and lit in
+    /// the blue channel.
+    fn touched(cols: u32, side: u32, index: u32, alpha: u8) -> Vec<u8> {
         let mut s = decode(&sheet(cols, 1, side), MAX_SHEET_SIDE).unwrap();
-        s.px[(index * side * 4 + 2) as usize] = 9;
+        let at = (index * side * 4) as usize;
+        s.px[at + 2] = 9;
+        s.px[at + 3] = alpha;
         encode(s.w, s.h, &s.px)
     }
 
     #[test]
     fn a_painting_is_drawn_from_its_own_sheets_and_smoothed_past_them() {
-        // One pixel of detail the 1x sheet does not have makes it a painting,
-        // whichever cell is being drawn: he does not change style by pose.
-        let p =
-            Pack::parse_with_2x(&manifest(IDLE), &sheet(8, 1, 4), Some(&touched(8, 8, 1))).unwrap();
+        // One pixel half there that the 1x sheet does not have makes it a
+        // painting, whichever cell is being drawn.
+        let twin = touched(8, 8, 1, 128);
+        let p = Pack::parse_with_2x(&manifest(IDLE), &sheet(8, 1, 4), Some(&twin)).unwrap();
         let w = |scale| {
             let (c, fit) = p.cell_for(0, scale);
             (c.w, fit)
@@ -541,9 +577,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pixel_art_at_the_2x_size_is_repeated_where_it_goes_in_whole() {
+        // The same detail, but no pixel half there: drawn at that size.
+        let twin = touched(8, 8, 1, 255);
+        let p = Pack::parse_with_2x(&manifest(IDLE), &sheet(8, 1, 4), Some(&twin)).unwrap();
+        let w = |scale| {
+            let (c, fit) = p.cell_for(0, scale);
+            (c.w, fit)
+        };
+        assert_eq!(w(1), (4, Fit::Whole(1)));
+        assert_eq!(w(2), (8, Fit::Whole(1)));
+        assert_eq!(w(3), (8, Fit::Smooth(12, 12)), "8 into 12 does not go");
+        assert_eq!(w(4), (8, Fit::Whole(2)));
+        assert_eq!(w(6), (8, Fit::Whole(3)));
+    }
+
+    #[test]
     fn a_cell_no_state_shows_does_not_make_pixel_art_a_painting() {
-        let p =
-            Pack::parse_with_2x(&manifest(IDLE), &sheet(8, 1, 4), Some(&touched(8, 8, 5))).unwrap();
+        let twin = touched(8, 8, 5, 128);
+        let p = Pack::parse_with_2x(&manifest(IDLE), &sheet(8, 1, 4), Some(&twin)).unwrap();
         assert_eq!(p.cell_for(0, 3).1, Fit::Whole(3));
     }
 
@@ -585,7 +637,7 @@ pub(crate) mod tests {
             let s = decode(png, MAX_SHEET_SIDE).unwrap();
             encode(s.w, h, &s.px[..(s.w * h * 4) as usize])
         };
-        let (small, big) = (top(&sheet(8, 1, 4), 2), top(&touched(8, 8, 0), 4));
+        let (small, big) = (top(&sheet(8, 1, 4), 2), top(&touched(8, 8, 0, 128), 4));
         let p = Pack::parse_with_2x(&json, &small, Some(&big)).unwrap();
         assert_eq!(p.cell_for(0, 3).1, Fit::Smooth(12, 6));
     }
