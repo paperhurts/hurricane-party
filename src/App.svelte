@@ -24,6 +24,8 @@
   // riding the warning flag. The art is the one place a literal colour is
   // allowed; everything around him is tokens.
   import surfer from "./assets/capybara-surfing.png";
+  import type { Choice } from "./lib/dropdown";
+  import Dropdown from "./lib/Dropdown.svelte";
 
   type Job = {
     id: number;
@@ -247,6 +249,17 @@
   let search = $state("");
   let kind = $state<Kind>("all");
   let sort = $state<Sort>("added");
+  const SORTS: Choice<Sort>[] = [
+    { value: "added", label: "Recently added" },
+    { value: "title", label: "Title" },
+    { value: "artist", label: "Artist" },
+    { value: "longest", label: "Longest" },
+  ];
+  const KINDS: Choice<Draft["kind"]>[] = [
+    { value: "all", label: "All" },
+    { value: "audio", label: "Audio" },
+    { value: "video", label: "Video" },
+  ];
   let searchEl = $state<HTMLInputElement | null>(null);
   try {
     const v = JSON.parse(localStorage.getItem(VIEW_KEY) ?? "{}");
@@ -2232,12 +2245,7 @@
           {/each}
         </div>
         {#if selectedList == null}
-          <select class="sort" bind:value={sort} title="Sort the library">
-            <option value="added">Recently added</option>
-            <option value="title">Title</option>
-            <option value="artist">Artist</option>
-            <option value="longest">Longest</option>
-          </select>
+          <Dropdown class="sort" choices={SORTS} value={sort} onpick={(v) => (sort = v)} label="Sort the library" title="Sort the library" />
         {/if}
       </div>
       <!-- The selection bar (D84): only while something is checked, so the
@@ -2290,30 +2298,23 @@
           <label class="wide">Words <input type="search" bind:value={draft.words} placeholder="in the title or artist" /></label>
           <label
             >Type
-            <select bind:value={draft.kind}>
-              <option value="all">All</option>
-              <option value="audio">Audio</option>
-              <option value="video">Video</option>
-            </select>
+            <Dropdown choices={KINDS} value={draft.kind} onpick={(v) => (draft!.kind = v)} label="Type" />
           </label>
           <label>Added in the last <input class="num" inputmode="numeric" bind:value={draft.days} /> days</label>
           <label>Longer than <input class="num" inputmode="decimal" bind:value={draft.longerMin} /> min</label>
           <label>Shorter than <input class="num" inputmode="decimal" bind:value={draft.shorterMin} /> min</label>
           <label
             >On
-            <select bind:value={draft.root}>
-              <option value="">any root</option>
-              {#each roots as r (r.id)}<option value={String(r.id)}>{r.label}</option>{/each}
-            </select>
+            <Dropdown
+              choices={[{ value: "", label: "any root" }, ...roots.map((r) => ({ value: String(r.id), label: r.label }))]}
+              value={draft.root}
+              onpick={(v) => (draft!.root = v)}
+              label="On"
+            />
           </label>
           <label
             >Order
-            <select bind:value={draft.sort}>
-              <option value="added">Recently added</option>
-              <option value="title">Title</option>
-              <option value="artist">Artist</option>
-              <option value="longest">Longest</option>
-            </select>
+            <Dropdown choices={SORTS} value={draft.sort} onpick={(v) => (draft!.sort = v)} label="Order" />
           </label>
           <label>Only the first <input class="num" inputmode="numeric" bind:value={draft.limit} /></label>
           <span class="ruleacts">
@@ -2577,8 +2578,7 @@
   /* Not offered, but still read at full strength: the global disabled dim
      would wash an unplugged drive's strike-through out to nearly nothing. */
   .root.gone:disabled { opacity: 1; }
-  select { font: inherit; font-size: 11px; background: var(--surface); color: var(--text);
-           border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); padding: 2px 4px; }
+  main :global(.dropdown) { font-size: 11px; }
 
   form { display: flex; gap: 8px; }
   form input { flex: 1 1 auto; min-width: 0; }
@@ -2703,7 +2703,7 @@
   .findbar .kinds .mini { border-radius: 0; }
   .findbar .kinds .mini + .mini { border-left-color: transparent; }
   .findbar .kinds .sel { border-color: var(--accent); color: var(--accent); }
-  .findbar .sort { flex: 0 0 auto; font-size: 11px; }
+  .findbar :global(.sort) { flex: 0 0 auto; }
   /* A smart playlist's rule, edited above its rows (#165). */
   .ruleedit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 0 0 8px; padding: 8px 9px;
               font-size: 12px; background: var(--surface);

@@ -80,6 +80,8 @@ A crisp 1px stroke at full brightness with a soft halo underneath. Not a blurry 
 
 **Never animate `box-shadow`.** Animate `opacity` on a pre-composited glow layer instead.
 
+**Checkboxes (D179), scrollbars (D180) and dropdowns (D240) are drawn from the tokens**, because an engine paints its own in its own colours, or the desktop's. A dropdown is `src/lib/Dropdown.svelte`, never a `<select>`.
+
 ---
 
 ## Signature element: bonds are visible

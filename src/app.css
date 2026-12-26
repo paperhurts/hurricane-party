@@ -34,7 +34,7 @@ input:focus { outline: none; border-color: var(--accent); }
    ring is off: it comes up around the button last clicked at the next key of
    any kind, a media key too. `data-tabbing` is lib/tabring.ts's. */
 :focus-visible { outline: none; }
-[data-tabbing] :is(a, button, select, [role="button"]):focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+[data-tabbing] :is(a, button, [role="button"]):focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
 /* A checkbox is drawn from the tokens, not by the system (D179): under
    `color-scheme: dark` WebView2 paints its own dark box, a solid square on
    Purricane's white, and accent-color only ever reached the ticked state. The

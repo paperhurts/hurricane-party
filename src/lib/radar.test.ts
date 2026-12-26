@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, alertsStale, CLOCK_SLACK_MS, frameAt, issued, readout, STALE_MS, stackTop, type RadarStatus } from "./radar";
+import { age, alertsStale, CLOCK_SLACK_MS, frameAt, issued, readout, siteChoices, STALE_MS, stackTop, type RadarStatus } from "./radar";
 
 const centre = { label: "KJAX", site: "KJAX", zip: null, lat: 30.48, lon: -81.7, region: "CONUS", state: "FL" };
 const at = Date.parse("2026-09-13T18:44:00Z");
@@ -130,6 +130,21 @@ describe("the radar readout never lets cached data look current (#85)", () => {
     const a = { event: "Hurricane Warning", severity: "Extreme", headline: null, sent: "2026-09-13T14:05:00-04:00", expires: null };
     expect(issued(a, tz)).toBe("issued 14:05 EDT");
     expect(issued({ ...a, sent: null })).toBe("");
+  });
+});
+
+describe("the radars to pick from", () => {
+  const site = (id: string, name: string, state: string) => ({ id, name, state, lat: 0, lon: 0, region: "CONUS" });
+
+  it("stand under their states, after the line for none", () => {
+    const sites = [site("KTBW", "Tampa", "FL"), site("KBMX", "Birmingham", "AL"), site("KJAX", "Jacksonville", "FL")];
+    expect(siteChoices(sites, "Pick…")).toEqual([
+      { value: "", label: "Pick…" },
+      { value: "KBMX", label: "KBMX — Birmingham", group: "AL" },
+      { value: "KTBW", label: "KTBW — Tampa", group: "FL" },
+      { value: "KJAX", label: "KJAX — Jacksonville", group: "FL" },
+    ]);
+    expect(siteChoices([], "Pick…")).toEqual([{ value: "", label: "Pick…" }]);
   });
 });
 
