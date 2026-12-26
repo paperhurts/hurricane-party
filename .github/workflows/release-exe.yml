@@ -1,11 +1,14 @@
-# The shipping exe, built on demand. Not part of the PR gate: it fetches the
-# three pinned sidecars (~290 MB; D46, D47, D133) and takes several minutes.
+# The shipping builds, on demand: the exe for Windows, and a .deb for Linux
+# (D239). Not part of the PR gate: each fetches the three pinned sidecars
+# (~290 MB; D46, D47, D133) and takes several minutes.
 #
 # Run it from the Actions tab (workflow_dispatch) when a merged build is wanted
-# on another machine, or push a v* tag. The artifact is the exe plus the three
-# sidecars Tauri copies beside it: unzip anywhere and run. Windows 11 already
-# ships the WebView2 runtime. Artifacts expire after 14 days to keep the private
-# repo's storage small; re-run the workflow for a fresh one.
+# on another machine, or push a v* tag. The Windows artifact is the exe plus
+# the three sidecars Tauri copies beside it: unzip anywhere and run. Windows 11
+# already ships the WebView2 runtime. The Linux one is the package, and a run
+# is green only when it has been installed, used and removed on Ubuntu 24.04
+# and 26.04. Artifacts expire after 14 days to keep the private repo's storage
+# small; re-run the workflow for a fresh one.
 name: release-exe
 
 on:
@@ -13,14 +16,16 @@ on:
   push:
     tags: ['v*']
 
-# Two jobs, so that the one that builds holds no key. A build runs code from
-# several hundred packages (every build script, every macro, pnpm itself), and
-# a token that can write to this repo, beside that, can replace the zip people
-# download. The build reads and hands its files over; publish has the token,
-# and runs nothing but GitHub's own two actions, 7-Zip and gh.
+# Publishing is a job of its own, so that the ones that build hold no key. A
+# build runs code from several hundred packages (every build script, every
+# macro, pnpm itself), and a token that can write to this repo, beside that,
+# can replace the files people download. The builds read and hand their files
+# over; publish has the token, and runs nothing but GitHub's own two actions,
+# 7-Zip and gh.
 #
 # The actions here are pinned by commit, since a tag can be moved. To take a
-# newer one, change the hash and the version beside it together.
+# newer one, change the hash and the version beside it together. The two Ubuntu
+# images are pinned by digest for the same reason.
 permissions:
   contents: read
 
@@ -102,9 +107,163 @@ jobs:
     outputs:
       artifact: ${{ steps.art.outputs.name }}
 
+  # On the oldest Ubuntu the package is to install on: a program built against
+  # one glibc does not start on an older one. 22.04 would reach further back,
+  # and GitHub takes that image away in April 2027.
+  build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Tauri v2 prerequisites, as ci.yml has them, and dpkg-dev, for
+      # what the package has to ask for.
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev dpkg-dev
+
+      - name: Rust toolchain (pinned by rust-toolchain.toml)
+        run: |
+          rustup show
+          cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+            crates/hp-companion/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock', 'crates/hp-companion/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
+
+      - name: Fetch the pinned sidecars
+        run: tools/fetch-sidecars.sh
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: pnpm
+        run: npm install -g pnpm@9.15.9
+      - name: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm tauri build --no-bundle -- --locked
+
+      # On Linux he compiles and draws nothing until his X11 window is there
+      # (#187), and until then a part of him is code nobody calls, which his
+      # crate makes an error. Only that is let through here; once ci.yml has
+      # the crate on Linux, this can be the same line as on Windows.
+      - name: Build Cap'n Capy
+        run: cargo rustc --release --locked --manifest-path crates/hp-companion/Cargo.toml -- --cap-lints warn
+
+      # A build that is not a release has a version of its own, above the last
+      # release's, below the next one's and above every run before it: apt
+      # does not put in a package of the version that is there already.
+      - name: Pack the .deb
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            version="$version+$GITHUB_RUN_NUMBER.${GITHUB_SHA::7}"
+          fi
+          tools/build-deb.sh "$version" out/hurricane-party-linux.deb
+
+      - name: Artifact name without slashes
+        id: art
+        run: echo "name=hurricane-party-linux-${GITHUB_REF_NAME//\//-}-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.art.outputs.name }}
+          path: out/hurricane-party-linux.deb
+          retention-days: 14
+          if-no-files-found: error
+    outputs:
+      artifact: ${{ steps.art.outputs.name }}
+
+  # Installed the way a person installs it, on an Ubuntu with next to nothing
+  # on it, so that whatever the player needs has to come with the package. The
+  # runner's own image has hundreds of packages more than a new desktop does,
+  # and would hide one that is missing.
+  test-linux:
+    needs: build-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ubuntu: '24.04'
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+          - ubuntu: '26.04'
+            image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    name: test-linux (${{ matrix.ubuntu }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 30
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-linux.outputs.artifact }}
+
+      - name: Install the package
+        run: |
+          apt-get update
+          apt-get install -y ./hurricane-party-linux.deb
+          dpkg-query -W hurricane-party
+          dpkg -L hurricane-party > installed.txt
+
+      # After the package, so that these cannot bring what it forgot to ask for
+      # before it has been installed without it.
+      - name: Install what the test needs
+        run: apt-get install -y xvfb x11-utils pulseaudio pulseaudio-utils python3 desktop-file-utils
+
+      - name: Use it
+        run: |
+          desktop-file-validate /usr/share/applications/hurricane-party.desktop
+          useradd --create-home someone
+          mkdir -m 777 shots
+          runuser -u someone -- python3 tools/test-deb.py --shots shots
+
+      # Ubuntu's own ffmpeg and yt-dlp go in beside it and are still there
+      # when it has gone, and nothing of it is.
+      - name: Remove it
+        run: |
+          grep '^/usr/bin/' installed.txt | diff - <(echo /usr/bin/hurricane-party)
+          apt-get install -y ffmpeg yt-dlp
+          apt-get remove -y hurricane-party
+          grep /hurricane-party installed.txt | while read -r path; do
+            if [ -e "$path" ]; then echo "left behind: $path"; exit 1; fi
+          done
+          dpkg -S /usr/bin/ffmpeg /usr/bin/yt-dlp
+          ffmpeg -version | head -1
+          yt-dlp --version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: shots-ubuntu-${{ matrix.ubuntu }}
+          path: shots/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Both systems or neither: the download links are to the latest release, so
+  # one without the .deb would break the link to it.
   publish:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, build-linux, test-linux]
     runs-on: windows-latest
     # Creating the Release needs write on contents; kicking the pages workflow
     # afterwards needs write on actions.
@@ -125,10 +284,15 @@ jobs:
           name: ${{ needs.build.outputs.artifact }}
           path: out/
 
-      # A tag is a release (#66): the same zip, under a name that never
-      # changes, attached to a GitHub Release so releases/latest/download/…
-      # is a permanent link that needs no login. The notes are the tag's
-      # annotation, then the two lines a stranger needs.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-linux.outputs.artifact }}
+          path: linux/
+
+      # A tag is a release (#66): the same zip and the same .deb, under names
+      # that never change, attached to a GitHub Release so
+      # releases/latest/download/… is a permanent link that needs no login.
+      # The notes are the tag's annotation, then the lines a stranger needs.
       # The awk keeps one blank line between paragraphs and drops the rest:
       # the earlier `sed '/^$/d'` deleted every blank line, and Markdown ran
       # v0.4.1's five paragraphs into one.
@@ -137,15 +301,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           (cd out && 7z a -tzip ../hurricane-party-windows.zip . > /dev/null)
-          ls -la hurricane-party-windows.zip
+          ls -la hurricane-party-windows.zip linux/hurricane-party-linux.deb
           {
             git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | awk 'NF || prev { print } { prev = NF }'
             echo
-            echo '**To run it:** unzip anywhere and start `hurricane-party.exe`. No installer. Windows 11 already has the WebView2 runtime it needs.'
+            echo '**To run it on Windows:** unzip anywhere and start `hurricane-party.exe`. No installer. Windows 11 already has the WebView2 runtime it needs.'
             echo
             echo 'The first time, Windows shows "Windows protected your PC": the exe is not code-signed. Click **More info**, then **Run anyway**. It asks once.'
+            echo
+            echo '**On Linux** (Ubuntu 24.04 or newer, 64-bit PC): download `hurricane-party-linux.deb`, open a terminal in that folder, and run `sudo apt install ./hurricane-party-linux.deb`. Then start it from the app grid.'
           } > notes.md
-          gh release create "$GITHUB_REF_NAME" hurricane-party-windows.zip \
+          gh release create "$GITHUB_REF_NAME" hurricane-party-windows.zip linux/hurricane-party-linux.deb \
             --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
 
       # The download page prints the version and the zip size of the latest
