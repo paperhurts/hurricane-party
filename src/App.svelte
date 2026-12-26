@@ -2475,7 +2475,7 @@
   <!-- The folder downloads go to, and a click opens it in Explorer (#155). -->
   <footer>
     <span>{downloadDir.chosen ? "Downloads go to" : "Library"}</span>
-    <button class="path" onclick={openLibraryFolder} title="Open this folder in Explorer">
+    <button class="path" onclick={openLibraryFolder} title="Open this folder">
       <code>{libraryPath}</code>
     </button>
     {#if !downloadDir.present}
