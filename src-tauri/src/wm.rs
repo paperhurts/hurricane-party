@@ -258,6 +258,9 @@ pub struct WmState {
     /// Height to restore on expand, per window. The playlist can be at any
     /// legal D30 size, so the base height is not the right answer for it.
     pub unshaded_h: BTreeMap<WindowId, Px>,
+    /// D245: the windows brought up to stay docked to one that is rolled up,
+    /// for `send_back`.
+    pub came_up: Vec<CameUp>,
     /// 2x chrome (#47). Integer only: fractional chrome scaling is anti-scope.
     /// A bool rather than a factor so `Default` is 1x without a custom impl.
     pub double: bool,
@@ -323,6 +326,8 @@ pub struct DragState {
     /// on then, so a shaded window that crosses to another scale and back
     /// comes home with its own height (D187).
     pub origin_unshaded: BTreeMap<WindowId, Px>,
+    /// `came_up` when the drag began, in the same scales.
+    pub origin_came_up: Vec<CameUp>,
     /// The scale each moving window was drawn at when the drag began, as the
     /// window system had it (D188): the scale its origin size is in.
     pub origin_scales: BTreeMap<WindowId, f64>,
@@ -337,6 +342,15 @@ impl WmState {
             .get(id.0 as usize)
             .copied()
             .unwrap_or(NativeWindow::NONE)
+    }
+
+    /// Two windows undocked. D244, D245: where one is docked next is the
+    /// person's, so it has no place beside the other to go back to. The
+    /// windows still docked have theirs.
+    fn undock(&mut self, a: WindowId, b: WindowId) -> bool {
+        self.zoom_took.undocked((a, b));
+        self.came_up.retain(|c| !c.between(a, b));
+        self.graph.break_bond(a, b)
     }
 
     /// The chrome zoom the logical constants are multiplied by: 1.0 or 2.0.
@@ -368,7 +382,8 @@ type Pair = (WindowId, WindowId);
 
 /// What is not as it should be in a layout, by the person's own doing: a grip
 /// can leave a docked window behind, or draw the playlist over one, and a
-/// roll-up can do both (#320). A fit neither puts it right nor adds to it.
+/// roll-up can still do both (D245). A fit neither puts it right nor adds to
+/// it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Amiss {
     /// Bonds whose windows do not touch.
@@ -434,9 +449,10 @@ impl Took {
     }
 
     /// Two windows undocked: where they stood along their seam is no more.
-    fn undocked(&mut self, pair: Pair) {
-        self.slid.retain(|(p, ..)| *p != pair);
-        self.was.open.retain(|p| *p != pair);
+    fn undocked(&mut self, (a, b): Pair) {
+        let other = |p: &Pair| *p != (a, b) && *p != (b, a);
+        self.slid.retain(|(p, ..)| other(p));
+        self.was.open.retain(other);
     }
 }
 
@@ -571,7 +587,7 @@ pub fn seed_state(app: &AppHandle) -> tauri::Result<()> {
         }
     }
 
-    layout = land_restored(
+    let (layout, came_up) = land_restored(
         layout,
         &graph,
         &shaded,
@@ -599,12 +615,14 @@ pub fn seed_state(app: &AppHandle) -> tauri::Result<()> {
     s.graph = graph;
     s.shaded = shaded;
     s.unshaded_h = unshaded_h;
+    s.came_up = came_up;
     Ok(())
 }
 
 /// A layout from the database, every window at its unshaded height, brought
 /// onto the displays there are now with what was shaded a strip again.
-/// `scale_of` is the scale a window's size is in.
+/// `scale_of` is the scale a window's size is in. With it, what came up with
+/// the strips.
 fn land_restored(
     layout: Layout,
     graph: &WindowGraph,
@@ -613,7 +631,7 @@ fn land_restored(
     zoom: f64,
     confine: bool,
     scale_of: &dyn Fn(WindowId, &Rect) -> f64,
-) -> Layout {
+) -> (Layout, Vec<CameUp>) {
     // D33 again, and the reason the column records a monitor at all: a layout
     // saved on a display that is no longer attached must not restore into empty
     // space. Same rigid-translation rescue the display watchdog uses, so a
@@ -630,6 +648,7 @@ fn land_restored(
     // one, so this is a fresh collapse from a known-good size rather than a
     // 14 px rect remembered from last time — which is what keeps a resized
     // playlist from being lost across a restart.
+    let down = layout.clone();
     for id in CLASSIC {
         let Some(r) = layout.get(&id).copied().filter(|_| shaded.contains(&id)) else {
             continue;
@@ -637,12 +656,13 @@ fn land_restored(
         let strip = bond::d40::physical(SHADE_H * zoom, scale_of(id, &r));
         apply_shade(&mut layout, graph, id, strip);
     }
+    let came_up = bring_up(&down, &mut layout, graph);
     // D242: a stack saved on a taller display, or before anything fitted it,
     // is made to fit this one.
     if confine {
         layout = fit_layout(&layout, graph, shaded, monitors, zoom, scale_of);
     }
-    layout
+    (layout, came_up)
 }
 
 /// D192: the classic windows just built, laid out again for the scale Windows
@@ -1004,10 +1024,14 @@ fn confirm_layout(app: &AppHandle) {
     emit_state(app);
 }
 
-/// D58: drop every bond the layout the OS reported does not bear out.
+/// D58: drop every bond the layout the OS reported does not bear out. Not one
+/// that is open only while a window is rolled up (D245), which is no
+/// disagreement: with the windows unrolled it holds.
 fn drop_disagreeing(s: &mut WmState) {
+    let down = bond::violations(&s.graph, &expanded(s));
     let stale: Vec<(WindowId, WindowId)> = bond::violations(&s.graph, &s.layout)
         .into_iter()
+        .filter(|(b, _)| down.iter().any(|(d, _)| d == b))
         .map(|(b, why)| {
             eprintln!(
                 "wm: dropping bond {:?}-{:?}, the OS disagrees: {why}",
@@ -1017,7 +1041,7 @@ fn drop_disagreeing(s: &mut WmState) {
         })
         .collect();
     for (a, b) in stale {
-        s.graph.break_bond(a, b);
+        s.undock(a, b);
     }
 }
 
@@ -1527,11 +1551,13 @@ pub fn drag_start(app: &AppHandle, id: WindowId) {
     // The press is the true origin.
     let origin_cursor = s.pressed_at.take().unwrap_or(cursor);
     let origin_unshaded = s.unshaded_h.clone();
+    let origin_came_up = s.came_up.clone();
     s.drag = Some(DragState {
         moving,
         origin_layout,
         origin_cursor,
         origin_unshaded,
+        origin_came_up,
         origin_scales,
         grabbed: id,
     });
@@ -1629,22 +1655,22 @@ fn drag_layout(
     // not where it was before, and the way Windows picks it.
     let zoom = s.zoom();
     let confines = platform::platform().confines_to_work_area();
-    let (targets, layout, unshaded) = settle_scales(&drag.moving, now, &s.monitors, |t| {
+    let (targets, layout, remembered) = settle_scales(&drag.moving, now, &s.monitors, |t| {
         let scales: BTreeMap<WindowId, (f64, f64)> = drag
             .moving
             .iter()
             .filter_map(|id| Some((*id, (*drag.origin_scales.get(id)?, *t.get(id)?))))
             .collect();
-        let (mut layout, unshaded) = fit_to_displays(
+        let (mut layout, remembered) = fit_to_displays(
             &frame,
             &drag.moving,
             &s.graph,
             &s.shaded,
-            &drag.origin_unshaded,
+            (&drag.origin_unshaded, &drag.origin_came_up),
             &scales,
             zoom,
         )
-        .unwrap_or_else(|| (frame.clone(), BTreeMap::new()));
+        .map_or_else(|| (frame.clone(), None), |(l, r)| (l, Some(r)));
         // #101, D88: a title bar never leaves a display's work area; where
         // the window manager confines windows, no part of one does (D182).
         // After the magnet, so a snap cannot put one out of reach either.
@@ -1652,14 +1678,19 @@ fn drag_layout(
         if (cx, cy) != (0, 0) {
             bond::translate_group(&mut layout, &drag.moving, cx, cy);
         }
-        (layout, unshaded)
+        (layout, remembered)
     });
     for id in &drag.moving {
         if let Some(h) = drag.origin_unshaded.get(id) {
             s.unshaded_h.insert(*id, *h);
         }
     }
-    s.unshaded_h.extend(unshaded);
+    s.came_up.clone_from(&drag.origin_came_up);
+    if let Some((unshaded, came_up)) = remembered {
+        s.unshaded_h.extend(unshaded);
+        s.came_up.retain(|c| !drag.moving.contains(&c.id));
+        s.came_up.extend(came_up);
+    }
     s.layout = layout.clone();
     s.drawn_at.extend(&targets);
     Some((layout, targets))
@@ -2153,7 +2184,7 @@ fn follow_scales(
             (f, f)
         }
     };
-    let (layout, graph, unshaded) = rederive_whole(
+    let (layout, graph, (unshaded, came_up)) = rederive_whole(
         s,
         zoom,
         |l, g| {
@@ -2181,6 +2212,7 @@ fn follow_scales(
     };
     let layout = lift_onto_displays(&before, &layout, &graph, &s.monitors, &grew);
     s.unshaded_h.extend(unshaded);
+    s.came_up = came_up;
     s.graph = graph;
     s.layout = layout;
     for id in &follow {
@@ -2612,17 +2644,13 @@ pub fn demagnetize(app: &AppHandle, id: WindowId, edge: Edge) -> bool {
 /// now need; None where there was no bond there to break.
 fn break_seam(s: &mut WmState, id: WindowId, edge: Edge) -> Option<OwnPlan> {
     let b = seam_on(s, id, edge)?;
-    // D244: where it is docked next is the person's. The windows still docked
-    // have their own places to go back to.
-    s.zoom_took.undocked((b.a, b.b));
-    s.graph
-        .break_bond(b.a, b.b)
-        .then(|| plan_ownership(s, Some(id)))
+    s.undock(b.a, b.b).then(|| plan_ownership(s, Some(id)))
 }
 
 // ---- windowshade -------------------------------------------------------------
 
-/// Collapse or expand a window in place, keeping the group flush.
+/// Collapse or expand a window in place, keeping what is under it flush. What
+/// is docked beside it is for `bring_up`.
 ///
 /// The window's **top-left stays put** and only its height changes; everything
 /// bonded below it slides by the difference. That is what makes a shade feel
@@ -2642,21 +2670,138 @@ pub fn apply_shade(layout: &mut Layout, graph: &WindowGraph, id: WindowId, new_h
         return;
     }
 
-    // Take the bottom seam before resizing, while the geometry still agrees
-    // with the graph.
-    let below = graph
+    // Two windows can be docked under one, with a gap between them.
+    let below: BTreeSet<WindowId> = graph
         .bonds
         .iter()
-        .find(|b| b.edge == Edge::Bottom && b.a == id)
-        .map(|b| {
-            let mut side = bond::side_of(graph, b, b.b);
-            side.retain(|s| *s != id);
-            side
-        })
-        .unwrap_or_default();
+        .filter(|b| b.edge == Edge::Bottom && b.a == id)
+        .flat_map(|b| bond::side_of(graph, b, b.b))
+        .filter(|s| *s != id)
+        .collect();
 
     layout.insert(id, Rect { h: new_h, ..r });
+    let below: Vec<WindowId> = below.into_iter().collect();
     bond::translate_group(layout, &below, 0, delta);
+}
+
+/// A window that came up to stay docked beside another, and how far. What
+/// hangs on it came with it (`beyond`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameUp {
+    pub id: WindowId,
+    pub beside: WindowId,
+    pub by: Px,
+}
+
+impl CameUp {
+    fn between(&self, a: WindowId, b: WindowId) -> bool {
+        (self.id, self.beside) == (a, b) || (self.id, self.beside) == (b, a)
+    }
+}
+
+/// How much of two windows is side by side, going down.
+fn alongside(layout: &Layout, a: WindowId, b: WindowId) -> Px {
+    match (layout.get(&a), layout.get(&b)) {
+        (Some(a), Some(b)) => a.bottom().min(b.bottom()) - a.y.max(b.y),
+        _ => 0,
+    }
+}
+
+/// D245, #320: the windows that rolling others up (`apply_shade`) has left
+/// behind, brought up after them. `down` is the layout with none rolled up.
+///
+/// A window docked beside the part of another that is gone comes up, with
+/// whatever hangs on it, by the least that leaves it as much beside the strip
+/// as it was beside the window, or as there is room for. If another window of
+/// the group is in the way it goes just above that one where it is then beside
+/// the strip, and otherwise stops under it. One that is still docked, to the
+/// strip or to any window it does not hang on, stays where it is. What is
+/// returned is for `send_back`.
+fn bring_up(down: &Layout, layout: &mut Layout, graph: &WindowGraph) -> Vec<CameUp> {
+    let mut came = vec![];
+    // One at a time, since each can be in the next one's way, or out of it.
+    while came.len() < 2 * graph.bonds.len() {
+        let next = graph.bonds.iter().filter_map(|b| {
+            let was = alongside(down, b.a, b.b);
+            if !b.edge.is_vertical_seam() || was <= 0 || alongside(layout, b.a, b.b) > 0 {
+                return None;
+            }
+            let (beside, id) = if layout[&b.a].y < layout[&b.b].y {
+                (b.a, b.b)
+            } else {
+                (b.b, b.a)
+            };
+            let with = beyond(graph, b, id, Axis::Down);
+            let (level, by) = up_beside(layout, graph, &with, id, beside, was)?;
+            Some((level, CameUp { id, beside, by }, with))
+        });
+        let Some((_, up, with)) = next.min_by_key(|(level, up, _)| (level.abs(), up.id)) else {
+            break;
+        };
+        bond::translate_group(layout, &with, 0, up.by);
+        came.push(up);
+    }
+    came
+}
+
+/// How far up `id` goes, `with` what hangs on it, to be beside a window whose
+/// foot is above it now, where they were `was` alongside: to be level with it,
+/// and with the other windows in the way. None if it is held where it is, or
+/// can go no further.
+fn up_beside(
+    layout: &Layout,
+    graph: &WindowGraph,
+    with: &[WindowId],
+    id: WindowId,
+    beside: WindowId,
+    was: Px,
+) -> Option<(Px, Px)> {
+    let open = bond::violations(graph, layout);
+    let held = graph
+        .bonds
+        .iter()
+        .any(|x| with.contains(&x.a) != with.contains(&x.b) && !open.iter().any(|(o, _)| o == x));
+    if held {
+        return None;
+    }
+    let (r, to) = (layout[&id], layout[&beside]);
+    let keep = was.min(to.h).min(r.h);
+    let level = to.bottom() - keep - r.y;
+    let mut rest = graph.component(id);
+    rest.retain(|o| !with.contains(o));
+    // Level with it, or just above or below another window.
+    let mut ways = vec![level];
+    for w in with.iter().map(|w| layout[w]) {
+        for o in rest.iter().map(|o| layout[o]) {
+            if w.x < o.right() && o.x < w.right() {
+                ways.extend([o.y - w.bottom(), o.bottom() - w.y]);
+            }
+        }
+    }
+    ways.into_iter()
+        .filter(|by| *by < 0)
+        .filter_map(|by| {
+            let mut l = layout.clone();
+            bond::translate_group(&mut l, with, 0, by);
+            let docked = alongside(&l, id, beside) >= keep;
+            (!bond::any_overlap(&l, with, &rest) && (docked || by > level)).then_some((
+                !docked,
+                (by - level).abs(),
+                by,
+            ))
+        })
+        .min()
+        .map(|(_, _, by)| (level, by))
+}
+
+/// `bring_up` undone, for the windows it moved to be where they were before
+/// anything beside them was rolled up. The windows are still strips.
+fn send_back(layout: &mut Layout, graph: &WindowGraph, came: &[CameUp]) {
+    for c in came {
+        if let Some(b) = graph.bond_between(c.id, c.beside) {
+            bond::translate_group(layout, &beyond(graph, b, c.id, Axis::Down), 0, -c.by);
+        }
+    }
 }
 
 /// The height a window should have right now, in physical px.
@@ -2756,6 +2901,7 @@ pub fn toggle_shade(app: &AppHandle, id: WindowId) {
 fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>, OwnPlan) {
     let shaded = !s.shaded.contains(&id);
     let was = shape_now(s);
+    let down = expanded(s);
     if shaded {
         // Remember the height to come back to before it is overwritten.
         if let Some(h) = s.layout.get(&id).map(|r| r.h) {
@@ -2769,7 +2915,15 @@ fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>
     let h = height_for(s, id, shaded);
     let graph = s.graph.clone();
     let mut layout = s.layout.clone();
+    // D245: what is beside the windows rolled up now is asked afresh, so it
+    // does not matter which went first.
+    send_back(&mut layout, &graph, &s.came_up);
     apply_shade(&mut layout, &graph, id, h);
+    s.came_up = bring_up(&down, &mut layout, &graph);
+    // The window clicked stays where it is.
+    if let Some((r, at)) = layout.get(&id).copied().zip(s.layout.get(&id)) {
+        bond::translate_group(&mut layout, &graph.component(id), at.x - r.x, at.y - r.y);
+    }
 
     // Everything in the component may have moved, plus the window itself.
     let moved = s.graph.component(id);
@@ -2785,7 +2939,7 @@ fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>
             // what a window still rolled up brought together, which comes
             // apart as that one unrolls, and not at 1x, where nothing would
             // put them back.
-            let down = unrolled(&layout, &graph, &s.shaded, &s.unshaded_h);
+            let down = unrolled(&layout, &graph, &s.shaded, &s.unshaded_h, &s.came_up);
             let stays = amiss(&graph, &down).over;
             fit.was.over.retain(|pair| !stays.contains(pair));
         }
@@ -3479,6 +3633,7 @@ pub fn launch_scales(
             bond::d40::physical(SHADE_H * zoom, at),
         );
     }
+    bring_up(layout, &mut placed, graph);
     let mut out = BTreeMap::new();
     for comp in graph.components(&CLASSIC) {
         let group = comp.iter().find_map(|id| read(*id));
@@ -3552,8 +3707,8 @@ fn playlist_fits(r: Rect, scale: f64, zoom: f64) -> bool {
 /// playlist keeping its step count, and the group is re-packed by the walk
 /// a re-zoom uses, its top-left window staying where the pointer put it, so
 /// seams stay flush. Shaded windows are expanded first, from the heights the
-/// drag began with, and collapsed again to the new scale's strip; their
-/// unshaded heights in the new scale come back beside the layout. `scales`
+/// drag began with, and collapsed again to the new scale's strip; what they
+/// come back to in the new scale is returned beside the layout. `scales`
 /// is each moving window's (where it began, where it is now) scale, which
 /// `settle_scales` works out (D188); every moving window has one. None when
 /// no moving window has changed scale, which includes coming back.
@@ -3563,10 +3718,10 @@ pub fn fit_to_displays(
     moving: &[WindowId],
     graph: &WindowGraph,
     shaded: &BTreeSet<WindowId>,
-    origin_unshaded: &BTreeMap<WindowId, Px>,
+    (origin_unshaded, origin_came_up): (&BTreeMap<WindowId, Px>, &[CameUp]),
     scales: &BTreeMap<WindowId, (f64, f64)>,
     zoom: f64,
-) -> Option<(Layout, BTreeMap<WindowId, Px>)> {
+) -> Option<(Layout, Remembered)> {
     let pairs: BTreeMap<WindowId, (f64, f64)> = moving
         .iter()
         .filter_map(|id| Some((*id, *scales.get(id)?)))
@@ -3589,6 +3744,7 @@ pub fn fit_to_displays(
         .copied()
         .filter(|id| shaded.contains(id) && sub.contains_key(id))
         .collect();
+    send_back(&mut sub, &subgraph, origin_came_up);
     for id in &folded {
         if let Some(h) = origin_unshaded.get(id) {
             apply_shade(&mut sub, &subgraph, *id, *h);
@@ -3601,6 +3757,7 @@ pub fn fit_to_displays(
         (zoom, zoom),
         &|r: &Rect| (r.x, r.y),
     );
+    let down = out.clone();
     let mut unshaded = BTreeMap::new();
     for id in &folded {
         let Some(r) = out.get(id).copied() else {
@@ -3615,9 +3772,10 @@ pub fn fit_to_displays(
             bond::d40::physical(SHADE_H * zoom, scale),
         );
     }
+    let came_up = bring_up(&down, &mut out, &subgraph);
     let mut fitted = now.clone();
     fitted.extend(out);
-    Some((fitted, unshaded))
+    Some((fitted, (unshaded, came_up)))
 }
 
 /// D182: re-derive a layout for a new scale, where one scale covers the whole
@@ -3829,9 +3987,10 @@ fn double_state(
     let shown = s.layout.clone();
     give_back(s);
     let had = shape_now(s);
-    let (targets, layout, (graph, unshaded)) =
+    let (targets, layout, (graph, (unshaded, came_up))) =
         rezoom_settled(s, &shown, &from, now, (old_zoom, new_zoom), confine);
     s.unshaded_h.extend(unshaded);
+    s.came_up = came_up;
     s.graph = graph;
     s.layout = layout.clone();
     s.drawn_at.extend(&targets);
@@ -3964,7 +4123,7 @@ fn give_back(s: &mut WmState) {
             if (at - px(*left)).abs() <= 1 {
                 let axis = Axis::along(b.edge);
                 let (dx, dy) = axis.by(px(*had) - at);
-                bond::translate_group(&mut l, &beyond(&s.graph, b, axis), dx, dy);
+                bond::translate_group(&mut l, &beyond(&s.graph, b, b.b, axis), dx, dy);
             }
         }
         // Whichever of two windows it was that slid, the playlist stays.
@@ -3984,6 +4143,7 @@ fn give_back(s: &mut WmState) {
     .find(|l| fit.holds(l)) else {
         return;
     };
+    let down = layout.clone();
     for id in &s.shaded {
         let (Some(r), Some(strip)) = (layout.get(id).copied(), s.layout.get(id)) else {
             continue;
@@ -3991,12 +4151,13 @@ fn give_back(s: &mut WmState) {
         s.unshaded_h.insert(*id, r.h);
         apply_shade(&mut layout, &s.graph, *id, strip.h);
     }
+    s.came_up = bring_up(&down, &mut layout, &s.graph);
     s.layout = layout;
 }
 
-/// The windows that slide with a bond's second one along the seam: its line,
+/// The windows that slide with one of a bond's two along the seam: its line,
 /// and whatever is docked beyond that.
-fn beyond(graph: &WindowGraph, bond: &Bond, axis: Axis) -> Vec<WindowId> {
+fn beyond(graph: &WindowGraph, bond: &Bond, from: WindowId, axis: Axis) -> Vec<WindowId> {
     let lines = lines(graph, &CLASSIC, axis);
     let line = |id: WindowId| lines.iter().find(|l| l.contains(&id));
     let mut cut = graph.clone();
@@ -4007,7 +4168,7 @@ fn beyond(graph: &WindowGraph, bond: &Bond, axis: Axis) -> Vec<WindowId> {
         };
         !across(x.a, x.b) && !across(x.b, x.a)
     });
-    cut.component(bond.b)
+    cut.component(from)
 }
 
 /// A re-zoom of the whole state, settled (D188): each window from the scale
@@ -4022,11 +4183,7 @@ fn rezoom_settled(
     now: &BTreeMap<WindowId, f64>,
     (old_zoom, new_zoom): (f64, f64),
     confine: bool,
-) -> (
-    BTreeMap<WindowId, f64>,
-    Layout,
-    (WindowGraph, BTreeMap<WindowId, Px>),
-) {
+) -> (BTreeMap<WindowId, f64>, Layout, (WindowGraph, Remembered)) {
     settle_scales(&CLASSIC, now, &s.monitors, |t| {
         let (l, g, u) = rederive_whole(
             s,
@@ -4254,19 +4411,22 @@ fn rederive_state(
     let (monitors, fallback) = (s.monitors.clone(), s.scale);
     let scale_of =
         |_: WindowId, r: &Rect| monitor_at(&monitors, r.x, r.y).map_or(fallback, |m| m.scale);
-    let (mut layout, graph, unshaded) = rederive_whole(s, new_zoom, rederive, &scale_of, confine);
+    let (mut layout, graph, (unshaded, came_up)) =
+        rederive_whole(s, new_zoom, rederive, &scale_of, confine);
     if confine {
         layout = fit_layout(&layout, &graph, &s.shaded, &monitors, new_zoom, &scale_of);
     }
     s.unshaded_h.extend(unshaded);
+    s.came_up = came_up;
     s.graph = graph;
     s.layout = layout.clone();
     layout
 }
 
-/// The layout with every rolled-up window at the height it remembers.
+/// The layout with every rolled-up window at the height it remembers, and what
+/// came up with them back in its place.
 fn expanded(s: &WmState) -> Layout {
-    unrolled(&s.layout, &s.graph, &s.shaded, &s.unshaded_h)
+    unrolled(&s.layout, &s.graph, &s.shaded, &s.unshaded_h, &s.came_up)
 }
 
 fn unrolled(
@@ -4274,8 +4434,10 @@ fn unrolled(
     graph: &WindowGraph,
     shaded: &BTreeSet<WindowId>,
     heights: &BTreeMap<WindowId, Px>,
+    came_up: &[CameUp],
 ) -> Layout {
     let mut layout = layout.clone();
+    send_back(&mut layout, graph, came_up);
     for id in shaded {
         if let Some(h) = heights.get(id).copied() {
             apply_shade(&mut layout, graph, *id, h);
@@ -4284,8 +4446,12 @@ fn unrolled(
     layout
 }
 
+/// What rolled-up windows come back to: the unshaded heights, and the windows
+/// that came up with them.
+type Remembered = (BTreeMap<WindowId, Px>, Vec<CameUp>);
+
 /// `rederive_state` without the state changed: the new layout and graph,
-/// and the unshaded heights of the shaded windows. `strip` is the scale a
+/// and what the shaded windows come back to. `strip` is the scale a
 /// shaded window's strip is drawn at, from where it lands. A re-zoom (#47)
 /// tries it more than once (D188), so it changes nothing itself. `confine`
 /// is whether the window manager keeps windows wholly in the work area. Then
@@ -4298,7 +4464,7 @@ fn rederive_whole(
     rederive: impl FnOnce(&Layout, &WindowGraph) -> (Layout, WindowGraph),
     strip: &dyn Fn(WindowId, &Rect) -> f64,
     confine: bool,
-) -> (Layout, WindowGraph, BTreeMap<WindowId, Px>) {
+) -> (Layout, WindowGraph, Remembered) {
     let (rederived, graph) = rederive(&expanded(s), &s.graph);
     // A group that grew may now hang off the display; same rescue as a
     // topology change, so it comes back rigidly with its bonds intact.
@@ -4306,6 +4472,7 @@ fn rederive_whole(
     if !confine {
         layout = reach_layout(&layout, &graph, &s.monitors, new_zoom);
     }
+    let down = layout.clone();
     let mut unshaded = BTreeMap::new();
     for id in &s.shaded {
         let Some(r) = layout.get(id).copied() else {
@@ -4319,7 +4486,8 @@ fn rederive_whole(
             bond::d40::physical(SHADE_H * new_zoom, strip(*id, &r)),
         );
     }
-    (layout, graph, unshaded)
+    let came_up = bring_up(&down, &mut layout, &graph);
+    (layout, graph, (unshaded, came_up))
 }
 
 // ---- rescue -----------------------------------------------------------------
@@ -5498,7 +5666,7 @@ pub fn save(
     layout: &Layout,
     graph: &WindowGraph,
     shaded: &BTreeSet<WindowId>,
-    unshaded_h: &BTreeMap<WindowId, Px>,
+    (unshaded_h, came_up): (&BTreeMap<WindowId, Px>, &[CameUp]),
     monitors: &[MonitorInfo],
     drawn_at: &BTreeMap<WindowId, f64>,
 ) -> Result<(), rusqlite::Error> {
@@ -5509,15 +5677,7 @@ pub fn save(
     // the playlist's top edge would not meet, and register() would correctly
     // drop the bond between them. Expanding first keeps the two halves
     // describing the same layout, and load() re-collapses from it.
-    let mut expanded = layout.clone();
-    for id in CLASSIC {
-        if !shaded.contains(&id) {
-            continue;
-        }
-        if let Some(h) = unshaded_h.get(&id).copied() {
-            apply_shade(&mut expanded, graph, id, h);
-        }
-    }
+    let expanded = unrolled(layout, graph, shaded, unshaded_h, came_up);
 
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -5568,7 +5728,7 @@ pub fn save_now(app: &AppHandle) {
     let Some(db) = app.try_state::<crate::db::Db>() else {
         return;
     };
-    let (layout, graph, shaded, unshaded_h, monitors, double, drawn_at) = {
+    let (layout, graph, shaded, unshaded_h, came_up, monitors, double, drawn_at) = {
         let state = app.state::<Wm>();
         let s = state.0.lock().unwrap();
         (
@@ -5576,6 +5736,7 @@ pub fn save_now(app: &AppHandle) {
             s.graph.clone(),
             s.shaded.clone(),
             s.unshaded_h.clone(),
+            s.came_up.clone(),
             s.monitors.clone(),
             s.double,
             // D191: kept only where each display has its own scale; where
@@ -5594,7 +5755,7 @@ pub fn save_now(app: &AppHandle) {
         &layout,
         &graph,
         &shaded,
-        &unshaded_h,
+        (&unshaded_h, &came_up),
         &monitors,
         &drawn_at,
     ) {
@@ -6134,6 +6295,7 @@ mod tests {
             origin_layout: s.layout.clone(),
             origin_cursor: (0, 0),
             origin_unshaded: BTreeMap::new(),
+            origin_came_up: vec![],
             origin_scales: BTreeMap::new(),
             grabbed: EQ,
         };
@@ -6963,6 +7125,7 @@ mod tests {
             origin_layout: away,
             origin_cursor: (0, 0),
             origin_unshaded: BTreeMap::new(),
+            origin_came_up: vec![],
             origin_scales: BTreeMap::new(),
             grabbed: PLAYLIST,
         };
@@ -7816,7 +7979,8 @@ mod tests {
             assert_eq!(fit_dropped(&mut s, MAIN), None);
             assert_eq!(s.layout, layout);
             let (g, m) = (&s.graph, &s.monitors);
-            let landed = land_restored(layout.clone(), g, &s.shaded, m, 2.0, true, &|_, _| 1.0);
+            let (landed, _) =
+                land_restored(layout.clone(), g, &s.shaded, m, 2.0, true, &|_, _| 1.0);
             assert_eq!(landed, layout, "nor is it at the next launch");
             for id in [MAIN, EQ] {
                 shade(&mut s, id, true);
@@ -8262,6 +8426,7 @@ mod tests {
                 confine,
                 &|_, _| 1.0,
             )
+            .0
         };
         assert_eq!(land(stored, true), left);
 
@@ -8318,7 +8483,7 @@ mod tests {
 
     /// Two windows rolled up and down again at 1x, in either order. While the
     /// playlist is a strip the EQ is up under Main, and Main unrolls over it
-    /// (#320). That comes right as the playlist unrolls, so nothing is moved
+    /// (D245). That comes right as the playlist unrolls, so nothing is moved
     /// for it: at 1x nothing would move it back.
     #[test]
     fn rolled_up_and_down_again_at_1x_nothing_has_moved() {
@@ -8706,6 +8871,284 @@ mod tests {
         assert_eq!((r.w, r.h), (413, 522));
     }
 
+    // ---- what comes up with a window that is rolled up (#320, D245) ----------
+
+    /// Each of these windows rolled up or down in turn, on a system that
+    /// confines windows and on one that does not.
+    fn rolled(s: &mut WmState, ids: &[WindowId], confine: bool) {
+        for id in ids {
+            shade(s, *id, confine);
+        }
+    }
+
+    /// The windows docked together, none apart and none over another.
+    fn whole(s: &WmState) {
+        let open = bond::violations(&s.graph, &s.layout);
+        assert!(open.is_empty(), "{open:?} {:?}", s.layout);
+        let over = bond::overlapping_pairs(&s.layout, &CLASSIC);
+        assert!(over.is_empty(), "{over:?} {:?}", s.layout);
+    }
+
+    /// Main docked low on the side of a long playlist. Rolled up, the playlist
+    /// has no low side, and Main comes up beside the strip with whatever is
+    /// under it. Rolled down, both go back to where they were.
+    #[test]
+    fn a_window_docked_beside_the_foot_comes_up_with_it_and_goes_back() {
+        for confine in [true, false] {
+            for x in [775, 225] {
+                let mut s = docked((x, 564), (x, 680), Rect::new(500, 100, 275, 580));
+                let before = s.layout.clone();
+                rolled(&mut s, &[PLAYLIST], confine);
+                whole(&s);
+                assert_eq!(s.layout[&PLAYLIST], Rect::new(500, 100, 275, 14));
+                assert_eq!(s.layout[&MAIN], Rect::new(x, 100, 275, 116));
+                assert_eq!(s.layout[&EQ], Rect::new(x, 216, 275, 116));
+                rolled(&mut s, &[PLAYLIST], confine);
+                assert_eq!(s.layout, before);
+            }
+        }
+    }
+
+    /// A window with only its corner beside the playlist's foot has no more
+    /// than that beside the strip.
+    #[test]
+    fn a_window_that_comes_up_is_no_further_alongside_than_it_was() {
+        let mut s = docked((575, 675), (300, 680), Rect::new(300, 100, 275, 580));
+        s.graph.break_bond(MAIN, EQ);
+        rolled(&mut s, &[PLAYLIST], false);
+        assert_eq!(s.layout[&MAIN].y, 114 - 5);
+        assert_eq!(s.layout[&EQ].y, 114);
+    }
+
+    /// Main and the EQ side by side under a wide playlist, with a gap between
+    /// them, are each docked to it alone. Both come up.
+    #[test]
+    fn both_windows_under_a_playlist_come_up() {
+        for confine in [true, false] {
+            for (main, eq) in [(300, 700), (700, 300)] {
+                let playlist = Rect::new(300, 100, 675, 377);
+                let mut s = docked((main, 477), (eq, 477), playlist);
+                assert_eq!(s.graph.bonds.len(), 2);
+                let before = s.layout.clone();
+                rolled(&mut s, &[PLAYLIST], confine);
+                whole(&s);
+                assert_eq!((s.layout[&MAIN].y, s.layout[&EQ].y), (114, 114));
+                rolled(&mut s, &[PLAYLIST], confine);
+                assert_eq!(s.layout, before);
+            }
+        }
+    }
+
+    /// The EQ under the playlist reaches in under Main, which is docked low
+    /// beside it. The EQ comes up to the strip, so Main comes up above that.
+    #[test]
+    fn a_window_that_comes_up_does_not_land_on_another() {
+        let mut s = docked((575, 540), (400, 677), Rect::new(300, 300, 275, 377));
+        let before = s.layout.clone();
+        rolled(&mut s, &[PLAYLIST], false);
+        whole(&s);
+        assert_eq!(s.layout[&EQ].y, 314);
+        assert_eq!(s.layout[&MAIN].bottom(), 314);
+        rolled(&mut s, &[PLAYLIST], false);
+        assert_eq!(s.layout, before);
+    }
+
+    /// What is still docked without moving stays: Main level with the top of
+    /// the playlist, and Main under an EQ that is.
+    #[test]
+    fn a_window_that_stays_docked_stays_where_it_is() {
+        for (main, eq) in [((575, 100), (25, 100)), ((575, 216), (575, 100))] {
+            let mut s = docked(main, eq, Rect::new(300, 100, 275, 580));
+            let before = s.layout.clone();
+            rolled(&mut s, &[PLAYLIST], false);
+            assert_eq!(s.layout[&MAIN], before[&MAIN]);
+            assert_eq!(s.layout[&EQ], before[&EQ]);
+            rolled(&mut s, &[PLAYLIST], false);
+            assert_eq!(s.layout, before);
+        }
+    }
+
+    /// It is not the playlist's rule alone. Main rolled up brings up a playlist
+    /// docked low beside it.
+    #[test]
+    fn any_window_rolled_up_brings_up_what_is_beside_it() {
+        let mut s = docked((300, 100), (300, 216), Rect::new(575, 180, 275, 377));
+        s.graph.break_bond(EQ, PLAYLIST);
+        let before = s.layout.clone();
+        rolled(&mut s, &[MAIN], false);
+        assert_eq!(s.layout[&PLAYLIST], Rect::new(575, 100, 275, 377));
+        rolled(&mut s, &[MAIN], false);
+        assert_eq!(s.layout, before);
+    }
+
+    /// The windows rolled up in one order and down in any other are as they
+    /// were, and the strips are the same whichever went first.
+    #[test]
+    fn rolled_up_and_down_in_any_order_they_come_back() {
+        let orders = [
+            [MAIN, EQ, PLAYLIST],
+            [MAIN, PLAYLIST, EQ],
+            [EQ, MAIN, PLAYLIST],
+            [EQ, PLAYLIST, MAIN],
+            [PLAYLIST, MAIN, EQ],
+            [PLAYLIST, EQ, MAIN],
+        ];
+        for eq in [(575, 680), (300, 680), (850, 600)] {
+            let start = || docked((575, 564), eq, Rect::new(300, 100, 275, 580));
+            let before = start().layout;
+            let mut strips = None;
+            for up in orders {
+                for down in orders {
+                    let mut s = start();
+                    rolled(&mut s, &up, false);
+                    whole(&s);
+                    assert_eq!(*strips.get_or_insert(s.layout.clone()), s.layout, "{up:?}");
+                    rolled(&mut s, &down, false);
+                    assert_eq!(s.layout, before, "{up:?} {down:?}");
+                }
+            }
+        }
+    }
+
+    /// 2x pressed while the playlist is a strip: Main is still beside it, and
+    /// goes back to its place as the playlist unrolls, at either size.
+    #[test]
+    fn what_came_up_goes_back_at_the_other_zoom_too() {
+        for confine in [true, false] {
+            let mut s = docked((575, 332), (575, 448), Rect::new(300, 100, 275, 348));
+            let before = s.layout.clone();
+            let now = BTreeMap::new();
+            rolled(&mut s, &[PLAYLIST], confine);
+            let strips = s.layout.clone();
+            double_state(&mut s, true, &now, confine);
+            whole(&s);
+            let l = &s.layout;
+            assert_eq!(l[&MAIN].y, l[&PLAYLIST].y);
+            rolled(&mut s, &[PLAYLIST], confine);
+            whole(&s);
+            assert_eq!(s.layout[&MAIN].y - s.layout[&PLAYLIST].y, 2 * 232);
+            rolled(&mut s, &[PLAYLIST], confine);
+            double_state(&mut s, false, &now, confine);
+            assert_eq!(s.layout, strips);
+            rolled(&mut s, &[PLAYLIST], confine);
+            assert_eq!(s.layout, before);
+        }
+    }
+
+    /// Quit with the playlist a strip and Main up beside it. The next launch
+    /// has the same strips on the screen, every bond, and Main's place.
+    #[test]
+    fn what_came_up_comes_back_from_the_database() {
+        let mut s = docked((575, 564), (575, 680), Rect::new(300, 100, 275, 580));
+        let before = s.layout.clone();
+        rolled(&mut s, &[PLAYLIST], false);
+        let c = memory_db();
+        save(
+            &c,
+            &s.layout,
+            &s.graph,
+            &s.shaded,
+            (&s.unshaded_h, &s.came_up),
+            &s.monitors,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let r = load(&c).unwrap();
+        assert_eq!(r.layout, before, "saved as if nothing were rolled up");
+        let (layout, came_up) = land_restored(
+            r.layout,
+            &r.graph,
+            &r.shaded,
+            &s.monitors,
+            1.0,
+            false,
+            &|_, _| 1.0,
+        );
+        assert_eq!(layout, s.layout);
+        let mut again = WmState {
+            layout,
+            graph: r.graph,
+            shaded: r.shaded,
+            unshaded_h: r.unshaded_h,
+            came_up,
+            monitors: s.monitors.clone(),
+            scale: 1.0,
+            ..Default::default()
+        };
+        drop_disagreeing(&mut again);
+        assert_eq!(again.graph.bonds.len(), s.graph.bonds.len());
+        rolled(&mut again, &[PLAYLIST], false);
+        assert_eq!(again.layout, before);
+    }
+
+    /// Undocked while it is up beside the strip, a window is where the person
+    /// left it, and docked again it has no old place to go to.
+    #[test]
+    fn a_window_undocked_while_it_is_up_is_not_sent_back() {
+        let mut s = docked((575, 564), (850, 564), Rect::new(300, 100, 275, 580));
+        rolled(&mut s, &[PLAYLIST], false);
+        assert_eq!(s.layout[&MAIN].y, 100);
+        break_seam(&mut s, MAIN, Edge::Left).unwrap();
+        s.graph = touching(&s.layout);
+        assert!(s.graph.bond_between(MAIN, PLAYLIST).is_some());
+        rolled(&mut s, &[PLAYLIST], false);
+        assert_eq!(s.layout[&MAIN].y, 100);
+    }
+
+    /// Carried across to a display at another scale while the playlist is a
+    /// strip, Main's place goes with it, in that display's pixels.
+    #[test]
+    fn what_came_up_crosses_to_a_display_at_another_scale() {
+        let mut s = docked((575, 564), (575, 680), Rect::new(300, 100, 275, 580));
+        rolled(&mut s, &[PLAYLIST], false);
+        let scales = CLASSIC.iter().map(|id| (*id, (1.0, 1.5))).collect();
+        let (layout, (heights, came_up)) = fit_to_displays(
+            &s.layout,
+            &CLASSIC,
+            &s.graph,
+            &s.shaded,
+            (&s.unshaded_h, &s.came_up),
+            &scales,
+            1.0,
+        )
+        .unwrap();
+        assert!(bond::violations(&s.graph, &layout).is_empty());
+        let down = unrolled(&layout, &s.graph, &s.shaded, &heights, &came_up);
+        assert_eq!(down[&PLAYLIST].h, 870);
+        assert_eq!(down[&MAIN].y - down[&PLAYLIST].y, 464 * 3 / 2);
+        assert_eq!(down[&EQ].y, down[&MAIN].bottom());
+    }
+
+    /// Two on the same side, docked to the playlist alone. The nearer comes up
+    /// beside the strip, and the other as far as the foot of that one. All
+    /// three are still docked after a launch, and go back where they were.
+    #[test]
+    fn two_that_come_up_on_one_side_do_not_land_on_each_other() {
+        for main in [200, 100] {
+            let mut s = docked((575, main), (575, 500), Rect::new(300, 100, 275, 580));
+            assert_eq!(s.graph.bonds.len(), 2);
+            let before = s.layout.clone();
+            rolled(&mut s, &[PLAYLIST], false);
+            assert_eq!((s.layout[&MAIN].y, s.layout[&EQ].y), (100, 216));
+            drop_disagreeing(&mut s);
+            assert_eq!(s.graph.bonds.len(), 2);
+            rolled(&mut s, &[PLAYLIST], false);
+            assert_eq!(s.layout, before);
+        }
+    }
+
+    /// What the OS has moved is a disagreement, rolled up or not (D58).
+    #[test]
+    fn a_window_the_os_put_elsewhere_is_undocked_beside_a_strip_too() {
+        let mut s = docked((575, 564), (300, 680), Rect::new(300, 100, 275, 580));
+        rolled(&mut s, &[PLAYLIST], false);
+        s.layout.get_mut(&MAIN).unwrap().x += 9;
+        drop_disagreeing(&mut s);
+        assert!(s.graph.bond_between(MAIN, PLAYLIST).is_none());
+        assert!(s.graph.bond_between(EQ, PLAYLIST).is_some());
+        assert_eq!(s.came_up, vec![]);
+    }
+
     // ---- a drag across scales (D187) ----------------------------------------
 
     /// The owner's Windows desk: DISPLAY1 2560 x 1080 at 100 %, primary, and
@@ -8742,7 +9185,7 @@ mod tests {
             &CLASSIC,
             g,
             &BTreeSet::new(),
-            &BTreeMap::new(),
+            (&BTreeMap::new(), &[]),
             &by_area(origin, now),
             zoom,
         )
@@ -8766,11 +9209,11 @@ mod tests {
                 &CLASSIC,
                 g,
                 &BTreeSet::new(),
-                &BTreeMap::new(),
+                (&BTreeMap::new(), &[]),
                 &scales,
                 zoom,
             )
-            .unwrap_or_else(|| (frame.clone(), BTreeMap::new()))
+            .unwrap_or_else(|| (frame.clone(), Remembered::default()))
         });
         (t, l)
     }
@@ -8960,7 +9403,7 @@ mod tests {
                 &CLASSIC,
                 &g,
                 &BTreeSet::new(),
-                &BTreeMap::new(),
+                (&BTreeMap::new(), &[]),
                 &scales,
                 2.0,
             )
@@ -9164,6 +9607,7 @@ mod tests {
             origin_layout: s.layout.clone(),
             origin_cursor: (0, 0),
             origin_unshaded: BTreeMap::new(),
+            origin_came_up: vec![],
             origin_scales: BTreeMap::new(),
             grabbed: MAIN,
         });
@@ -9550,12 +9994,12 @@ mod tests {
         apply_shade(&mut now, &g, MAIN, 14);
         let mut start = origin.clone();
         apply_shade(&mut start, &g, MAIN, 14);
-        let (out, heights) = fit_to_displays(
+        let (out, (heights, _)) = fit_to_displays(
             &now,
             &CLASSIC,
             &g,
             &shaded,
-            &unshaded,
+            (&unshaded, &[]),
             &by_area(&start, &now),
             1.0,
         )
@@ -10001,7 +10445,7 @@ mod tests {
             &s.layout,
             &s.graph,
             &s.shaded,
-            &s.unshaded_h,
+            (&s.unshaded_h, &s.came_up),
             &s.monitors,
             &s.drawn_at,
         )
@@ -10023,7 +10467,7 @@ mod tests {
             &s.layout,
             &s.graph,
             &s.shaded,
-            &s.unshaded_h,
+            (&s.unshaded_h, &s.came_up),
             &s.monitors,
             &s.drawn_at,
         )
@@ -10059,7 +10503,7 @@ mod tests {
             &s.layout,
             &s.graph,
             &s.shaded,
-            &s.unshaded_h,
+            (&s.unshaded_h, &s.came_up),
             &s.monitors,
             &s.drawn_at,
         )
@@ -10106,7 +10550,7 @@ mod tests {
             &s.layout,
             &s.graph,
             &s.shaded,
-            &s.unshaded_h,
+            (&s.unshaded_h, &s.came_up),
             &s.monitors,
             &s.drawn_at,
         )
@@ -10129,7 +10573,7 @@ mod tests {
             &s.layout,
             &s.graph,
             &s.shaded,
-            &s.unshaded_h,
+            (&s.unshaded_h, &s.came_up),
             &s.monitors,
             &s.drawn_at,
         )
@@ -10141,7 +10585,7 @@ mod tests {
             &s.layout,
             &s.graph,
             &s.shaded,
-            &s.unshaded_h,
+            (&s.unshaded_h, &s.came_up),
             &s.monitors,
             &s.drawn_at,
         )
@@ -10159,7 +10603,7 @@ mod tests {
                 &s.layout,
                 &s.graph,
                 &s.shaded,
-                &s.unshaded_h,
+                (&s.unshaded_h, &s.came_up),
                 &s.monitors,
                 &s.drawn_at,
             )
@@ -10193,7 +10637,7 @@ mod tests {
             &s.layout,
             &s.graph,
             &s.shaded,
-            &s.unshaded_h,
+            (&s.unshaded_h, &s.came_up),
             &s.monitors,
             &s.drawn_at,
         )
@@ -10212,7 +10656,7 @@ mod tests {
             &s.layout,
             &s.graph,
             &s.shaded,
-            &s.unshaded_h,
+            (&s.unshaded_h, &s.came_up),
             &s.monitors,
             &s.drawn_at,
         )
