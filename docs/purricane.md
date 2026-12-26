@@ -141,6 +141,7 @@ Useful beyond kittens — any external overlay, LED positioning, or second-scree
 
 - Transparent, always-on-top, undecorated windows — one per kitten
 - Windows: `WS_EX_LAYERED` for per-pixel alpha, toggling `WS_EX_TRANSPARENT` so a kitten is click-through while idle and clickable when you want to pet it. **This toggle is the fiddly part**; budget for it
+- Linux, under XWayland (D241): a 32-bit override-redirect window, which the window manager neither focuses nor moves, with its input shape cut to the pixels that are drawn, so there is no toggle. A Wayland program's window is not one X knows of, so a companion cannot tell when one is in front of the window it stands on
 - Screen bounds change when displays connect and disconnect. Kittens must not strand offscreen
 - Beat detection is free from the viz stream's `flags` bit
 

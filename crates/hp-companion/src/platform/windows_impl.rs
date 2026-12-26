@@ -436,6 +436,17 @@ pub fn open_pipe(name: &str, write: bool) -> std::io::Result<std::fs::File> {
         .open(name)
 }
 
+/// What opens one of the player's pipes: on Windows, its name.
+#[cfg(test)]
+pub fn endpoint(name: &str) -> String {
+    name.to_string()
+}
+
+/// Whether `subscribe_viz` answered with a stream of the player's (D217).
+pub fn is_stream(answer: &str) -> bool {
+    hp_control::viz::is_pipe_name(answer)
+}
+
 /// The player's process id, from its end of the control pipe.
 pub fn pipe_server(pipe: &std::fs::File) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;

@@ -31,6 +31,15 @@ windows = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Linux, as an X11 client under XWayland like the player (#187, D241). x11rb
+# speaks the protocol itself: no libX11 to load, and a request that fails (a
+# window of the player's that has just gone) is an answer, where Xlib's
+# default is to end the program. `cursor` is the desktop's own hand cursor.
+# libc for who is at the other end of a socket, and whose folder it is in.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["shape", "randr", "cursor"] }
+libc = "0.2"
+
 # Warnings are errors, as in the app and hp-control. Not a workspace member, so
 # it gets its own fmt, clippy and test in /land and CI.
 [lints.rust]
