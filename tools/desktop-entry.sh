@@ -6,8 +6,10 @@
 # showed a generic one. This writes one for this user, pointing at a build in
 # this checkout, run under XWayland as D181 asks.
 #
-# Linux only: Windows takes the icon from the exe. A packaged Linux build
-# would install its own entry; this is for the build in this checkout.
+# Linux only: Windows takes the icon from the exe. This is for the build in
+# this checkout. The .deb (tools/build-deb.sh) has an entry of its own, under
+# the same name, and the one written here wins over it: --remove this one to
+# start an installed player from the app grid.
 #
 # Usage: tools/desktop-entry.sh [path/to/hurricane-party]   (default: the debug build)
 #        tools/desktop-entry.sh --remove
