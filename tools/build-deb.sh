@@ -42,9 +42,11 @@ for name in yt-dlp ffmpeg deno; do
 done
 
 # The sidecars' licences go with them (D133), and the companions that ship
-# (packs.rs SHIPPED, D164) are the folders in skins/companions.
+# (packs.rs SHIPPED, D164), by name, as release-exe copies them for Windows.
 cp "$root"/licenses/* "$lib/licenses/"
-cp -r "$root"/skins/companions/* "$lib/companions/"
+for name in captain wee-man senor-bones; do
+  cp -r "$root/skins/companions/$name" "$lib/companions/"
+done
 chmod -R u=rwX,go=rX "$lib/licenses" "$lib/companions"
 
 # Its windows place themselves, and a Wayland program may not (D181).
@@ -108,16 +110,19 @@ linked=$(cd "$work/shlibs" && dpkg-shlibdeps -O -e"$lib/hurricane-party" -e"$lib
 # What they look for only once they run, which nothing above can see.
 #   WebKitGTK plays through GStreamer, whose decoders are packages of their
 #   own. A download is the best picture there is (H.264, VP9 or AV1, with AAC
-#   or Opus), so: good has VP9 and MP3, bad has AV1 and the H.264 parser,
-#   libav has H.264 and AAC. pulseaudio is the way to the speakers, through
-#   PipeWire's own PulseAudio too.
+#   or Opus), so: good has VP9 and MP3, and the way to the speakers, bad has
+#   AV1 and the H.264 parser, libav has H.264 and AAC.
 #   The library's tray icon is appindicator's (D87), Open folder is xdg-open,
 #   the radar checks its site's certificate against ca-certificates, and
 #   yt-dlp needs zlib.
 found="gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad"
-found="$found, gstreamer1.0-libav, gstreamer1.0-pulseaudio"
+found="$found, gstreamer1.0-libav"
 found="$found, libayatana-appindicator3-1, xdg-utils, ca-certificates, zlib1g"
 
+# Maintainer is meant to be an email address. The repo is public and holds
+# none, and nothing reads the field but a person. XWayland is recommended and
+# not required: apt puts it in all the same, and an X11 desktop has no use for
+# it.
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: hurricane-party
 Version: $version

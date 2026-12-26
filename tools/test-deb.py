@@ -11,7 +11,9 @@ and touches no real library. Then, from outside:
   - it has every companion that ships, and starts the one that is switched on;
   - it downloads four files from a server in here, which takes its yt-dlp and
     its ffmpeg, and plays each: an MP3, and videos in H.264, VP9 and AV1,
-    which are what a download can be.
+    which are what a download can be. Each is heard at the sound server, and
+    each video is one colour, looked for on the screen: with no decoder for
+    the picture, WebKit plays the sound of a video and says nothing.
 
 The release-exe workflow runs it on a clean Ubuntu that has the package, and
 xvfb, x11-utils, pulseaudio and python3 for this script. Where the
@@ -22,7 +24,9 @@ package is only unpacked (dpkg-deb -x), say where:
 Standard library only. Exits 1 at the first thing that is wrong.
 """
 import argparse
+import array
 import contextlib
+import ctypes
 import functools
 import hashlib
 import http.server
@@ -44,14 +48,14 @@ import time
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SCREEN = "1600x1000"
 SIDECARS = ("yt-dlp", "ffmpeg", "deno")
-# name, whether it is downloaded as video, and how ffmpeg makes it.
-SOUND = ["-f", "lavfi", "-i", "sine=frequency=440:duration=12"]
-PICTURE = ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=12"]
+COMPANIONS = ["captain", "senor-bones", "wee-man"]  # packs.rs SHIPPED
+# What each file is: the colour of its picture, when it is a video, and how
+# ffmpeg encodes it.
 CLIPS = {
-    "song.wav": (False, [*SOUND]),
-    "h264.mp4": (True, [*PICTURE, *SOUND, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"]),
-    "vp9.mp4": (True, [*PICTURE, *SOUND, "-c:v", "libvpx-vp9", "-cpu-used", "8", "-c:a", "libopus"]),
-    "av1.mp4": (True, [*PICTURE, *SOUND, "-c:v", "libsvtav1", "-preset", "12", "-c:a", "libopus"]),
+    "song.wav": (None, []),
+    "h264.mp4": ("c02020", ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"]),
+    "vp9.mp4": ("20c020", ["-c:v", "libvpx-vp9", "-cpu-used", "8", "-c:a", "libopus"]),
+    "av1.mp4": ("2020c0", ["-c:v", "libsvtav1", "-preset", "12", "-c:a", "libopus"]),
 }
 
 
@@ -137,8 +141,28 @@ def loudest(player):
         return max(header.unpack(frames.read(header.size))[6] for _ in range(60))
 
 
-def plays(player, media, sound):
-    """Play one track of the library, and see its clock move."""
+def on_screen(ffmpeg, env, colour):
+    """Is a tenth of the screen this colour, or near enough?"""
+    grab = subprocess.run([ffmpeg, "-v", "error", "-f", "x11grab", "-video_size", SCREEN,
+                           "-i", env["DISPLAY"], "-frames:v", "1", "-vf", "scale=160:100:flags=neighbor",
+                           "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                          capture_output=True, timeout=30).stdout
+    want = bytes.fromhex(colour)
+    near = sum(all(abs(a - b) < 48 for a, b in zip(grab[i:i + 3], want))
+               for i in range(0, len(grab), 3))
+    return near >= 1600
+
+
+def heard(env):
+    """The loudest sample in a second of what the sound server plays."""
+    ear = subprocess.run("timeout 10 parec --device=@DEFAULT_MONITOR@ --format=s16le --channels=1"
+                         " --rate=8000 --latency-msec=50 | head -c 16000",
+                         shell=True, env=env, capture_output=True).stdout
+    return max(map(abs, array.array("h", ear)), default=0)
+
+
+def plays(player, media, colour, ffmpeg, env, sound):
+    """Play one track of the library: its clock moves, and it is seen and heard."""
     ident, kind, name = media
     player.ask("play", media_id=ident)
 
@@ -148,11 +172,12 @@ def plays(player, media, sound):
                 and now.get("media_id") == ident and now["pos_s"] >= 2)
 
     until(f"{name} plays ({kind})", 30, moving)
-    if kind == "audio":
+    if colour:
+        until("its picture is on the screen", 5, lambda: on_screen(ffmpeg, env, colour))
+    else:
         check(loudest(player) > 0, "the analyser hears it")
     if sound:
-        check(said("pactl", "list", "short", "sink-inputs", env=sound).stdout.strip(),
-              "its sound reaches the sound server")
+        until("its sound reaches the sound server", 5, lambda: heard(env) > 200)
 
 
 def shot(ffmpeg, env, folder, name):
@@ -177,9 +202,8 @@ def sidecars(home):
 
 
 def companions(home):
-    ship = sorted(p.name for p in (REPO / "skins/companions").iterdir())
     have = sorted(p.name for p in (home / "companions").iterdir())
-    check(have == ship, f"the companions that ship are there: {', '.join(have)}")
+    check(have == COMPANIONS, f"the companions that ship are there: {', '.join(have)}")
     for name in have:
         run = said(home / "hp-companion", "--check", "--pack", home / "companions" / name)
         check(run.stdout.startswith("ok: "), f"hp-companion reads {name}: {run.stdout.strip()}")
@@ -273,6 +297,9 @@ def run(a, home, entry, ffmpeg, command, env, log, tmp, later):
         return up >= {"library", "main", "eq", "playlist"}
 
     until("its four windows are up", 20, shown)
+    # Neither is asked for before a person closes the library or opens a folder.
+    check(ctypes.CDLL("libayatana-appindicator3.so.1"), "the library its tray icon needs is there")
+    check(shutil.which("xdg-open"), "so is xdg-open")
     until("status: nothing is playing", 20,
           lambda: player.ask("status")["state"] in ("stopped", "paused"))
     tree = said("xwininfo", "-root", "-tree", env=env).stdout
@@ -282,9 +309,13 @@ def run(a, home, entry, ffmpeg, command, env, log, tmp, later):
     stopping.close()
 
     print("downloads, by its own yt-dlp and ffmpeg")
-    makers = [subprocess.Popen([ffmpeg, "-v", "error", *how, str(tmp / "clips" / name)],
-                               env=env | {"SVT_LOG": "1"})
-              for name, (_, how) in CLIPS.items()]
+    makers = []
+    for name, (colour, how) in CLIPS.items():
+        inputs = ["-f", "lavfi", "-i", "sine=frequency=440:duration=15"]
+        if colour:
+            inputs += ["-f", "lavfi", "-i", f"color=0x{colour}:size=320x180:rate=24:duration=15"]
+        makers.append(subprocess.Popen([ffmpeg, "-v", "error", *inputs, *how, tmp / "clips" / name],
+                                       env=env | {"SVT_LOG": "1"}))
     check(all(m.wait(60) == 0 for m in makers), "made the clips to download")
     quiet = type("Quiet", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *_: None})
     site = http.server.ThreadingHTTPServer(
@@ -297,10 +328,11 @@ def run(a, home, entry, ffmpeg, command, env, log, tmp, later):
     data = tmp / ".local/share/dev.paperhurts.hurricane-party/hurricane-party.db"
     now = int(time.time())
     with contextlib.closing(sqlite3.connect(data)) as db, db:
-        for name, (video, _) in CLIPS.items():
+        for name, (colour, _) in CLIPS.items():
             db.execute("INSERT INTO jobs (url, want_video, want_audio, status, created_at, updated_at)"
                        " VALUES (?, ?, ?, 'queued', ?, ?)",
-                       (f"http://127.0.0.1:{site.server_port}/{name}", video, not video, now, now))
+                       (f"http://127.0.0.1:{site.server_port}/{name}", bool(colour), not colour,
+                        now, now))
         db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('companion.on', '1')")
 
     player = Player(command, env, log)
@@ -323,9 +355,11 @@ def run(a, home, entry, ffmpeg, command, env, log, tmp, later):
     check(names == [".mp3", ".mp4", ".mp4", ".mp4"], f"in the library: {[p for _, _, p in library]}")
 
     print("playing")
+    colours = {pathlib.Path(name).stem: colour for name, (colour, _) in CLIPS.items()}
     for media in library:
-        plays(player, media, None if a.no_sound else env)
-        shot(ffmpeg, env, a.shots, f"2-{pathlib.Path(media[2]).stem}")
+        clip = pathlib.Path(media[2]).name.split(" ")[0]
+        plays(player, media, colours[clip], ffmpeg, env, not a.no_sound)
+        shot(ffmpeg, env, a.shots, f"2-{clip}")
 
 
 if __name__ == "__main__":

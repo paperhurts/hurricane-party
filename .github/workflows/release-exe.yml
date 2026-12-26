@@ -1,14 +1,14 @@
 # The shipping builds, on demand: the exe for Windows, and a .deb for Linux
 # (D239). Not part of the PR gate: each fetches the three pinned sidecars
-# (~290 MB; D46, D47, D133) and takes several minutes.
+# (~250 MB; D46, D47, D133) and takes several minutes.
 #
 # Run it from the Actions tab (workflow_dispatch) when a merged build is wanted
 # on another machine, or push a v* tag. The Windows artifact is the exe plus
 # the three sidecars Tauri copies beside it: unzip anywhere and run. Windows 11
 # already ships the WebView2 runtime. The Linux one is the package, and a run
 # is green only when it has been installed, used and removed on Ubuntu 24.04
-# and 26.04. Artifacts expire after 14 days to keep the private repo's storage
-# small; re-run the workflow for a fresh one.
+# and 26.04. Artifacts expire after 14 days; re-run the workflow for a fresh
+# one.
 name: release-exe
 
 on:
@@ -118,6 +118,25 @@ jobs:
         with:
           persist-credentials: false
 
+      # A release is what its tag says. Any other build is named so that apt
+      # puts it in over the release before it and over every run before it,
+      # and the next release over it: 1.5.3+22 comes after 1.5.3, and 1.5.4~23
+      # before 1.5.4.
+      - name: Version
+        id: version
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+              echo "the tag is $GITHUB_REF_NAME and package.json says $version"; exit 1
+            fi
+          else
+            released=$(git ls-remote --tags origin "refs/tags/v$version")
+            if [ -n "$released" ]; then mark=+; else mark='~'; fi
+            version="$version$mark$GITHUB_RUN_NUMBER.${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+
       # The Tauri v2 prerequisites, as ci.yml has them, and dpkg-dev, for
       # what the package has to ask for.
       - name: System packages
@@ -157,21 +176,15 @@ jobs:
 
       # On Linux he compiles and draws nothing until his X11 window is there
       # (#187), and until then a part of him is code nobody calls, which his
-      # crate makes an error. Only that is let through here; once ci.yml has
-      # the crate on Linux, this can be the same line as on Windows.
+      # crate makes an error. The cap lets his warnings through, here only.
+      # Once ci.yml has the crate on Linux, make this the line Windows has.
       - name: Build Cap'n Capy
         run: cargo rustc --release --locked --manifest-path crates/hp-companion/Cargo.toml -- --cap-lints warn
 
-      # A build that is not a release has a version of its own, above the last
-      # release's, below the next one's and above every run before it: apt
-      # does not put in a package of the version that is there already.
       - name: Pack the .deb
-        run: |
-          version=$(node -p 'require("./package.json").version')
-          if [ "$GITHUB_REF_TYPE" != tag ]; then
-            version="$version+$GITHUB_RUN_NUMBER.${GITHUB_SHA::7}"
-          fi
-          tools/build-deb.sh "$version" out/hurricane-party-linux.deb
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: tools/build-deb.sh "$VERSION" out/hurricane-party-linux.deb
 
       - name: Artifact name without slashes
         id: art
@@ -262,7 +275,7 @@ jobs:
   # Both systems or neither: the download links are to the latest release, so
   # one without the .deb would break the link to it.
   publish:
-    if: github.ref_type == 'tag'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, build-linux, test-linux]
     runs-on: windows-latest
     # Creating the Release needs write on contents; kicking the pages workflow
@@ -309,7 +322,7 @@ jobs:
             echo
             echo 'The first time, Windows shows "Windows protected your PC": the exe is not code-signed. Click **More info**, then **Run anyway**. It asks once.'
             echo
-            echo '**On Linux** (Ubuntu 24.04 or newer, 64-bit PC): download `hurricane-party-linux.deb`, open a terminal in that folder, and run `sudo apt install ./hurricane-party-linux.deb`. Then start it from the app grid.'
+            echo '**On Linux** (Ubuntu 24.04 or newer, 64-bit PC): delete an older `hurricane-party-linux.deb` if you have one, download this one, open a terminal in that folder, and run `sudo apt install ./hurricane-party-linux.deb`. Then start it from the app grid.'
           } > notes.md
           gh release create "$GITHUB_REF_NAME" hurricane-party-windows.zip linux/hurricane-party-linux.deb \
             --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

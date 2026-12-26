@@ -85,9 +85,11 @@ sudo apt install ./hurricane-party-linux.deb
 ```
 
 apt fetches the system libraries it needs, so be online for that. Then start it from the
-app grid. A newer file installs over an older one the same way, and
-`sudo apt remove hurricane-party` takes the program away. Neither touches your library,
-skins or companions, which are in `~/.local/share/dev.paperhurts.hurricane-party`.
+app grid. A newer file installs over an older one the same way; delete the old file before
+you download it, or the browser gives the new one another name. `sudo apt remove
+hurricane-party` takes the program away. Neither touches your library, skins or companions,
+which are in `~/.local/share/dev.paperhurts.hurricane-party`.
+The companions do not appear on Linux yet (#187).
 
 **To test a branch:** the `release-exe` workflow (Actions tab → *Run workflow* on the
 branch) builds the same zip and `.deb` and uploads them as artifacts, which need a GitHub
@@ -123,7 +125,8 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --check              # format che
 
 ## Driving it from outside
 
-The app listens on a named pipe, `\\.\pipe\hurricane-party`, while it runs. Anything that
+The app listens on a named pipe, `\\.\pipe\hurricane-party`, while it runs; on Linux it is
+a Unix socket, `$XDG_RUNTIME_DIR/hurricane-party.sock` (D195). Anything that
 can open a pipe can drive the transport and read what is playing, and a second pipe
 streams the spectrum analyser as binary frames for things like an LED wall. There is no
 plugin loader and never will be (D8): this is the whole external surface, and it runs in
