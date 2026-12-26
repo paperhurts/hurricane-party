@@ -1,5 +1,5 @@
-//! Not Windows: compiles, draws nothing. The player is Windows-first, and so is
-//! he; a macOS or Linux companion is #187's question, not this file's.
+//! Neither Windows nor Linux: compiles, draws nothing. A macOS companion is
+//! #187's question, not this file's.
 
 use crate::brain::{Seen, Spot};
 use crate::perch::Rect;
@@ -16,6 +16,15 @@ pub fn open_pipe(name: &str, write: bool) -> std::io::Result<std::fs::File> {
         .read(true)
         .write(write)
         .open(name)
+}
+
+#[cfg(test)]
+pub fn endpoint(name: &str) -> String {
+    name.to_string()
+}
+
+pub fn is_stream(answer: &str) -> bool {
+    hp_control::viz::is_pipe_name(answer)
 }
 
 pub fn pipe_server(_pipe: &std::fs::File) -> Option<u32> {

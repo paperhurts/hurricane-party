@@ -252,12 +252,13 @@ pub trait WindowPlatform: Send + Sync {
 
     /// Ask any running desktop companion to leave (#192, D161), whoever
     /// started it: set the named event it watches
-    /// (`hp_control::COMPANION_LEAVE_EVENT`). When none is running the event
-    /// does not exist, and there is nothing to do.
+    /// (`hp_control::COMPANION_LEAVE_EVENT`), or on Linux write to the socket
+    /// it listens on under that name (D241). When none is running there is
+    /// nothing to set, and nothing to do.
     fn ask_companion_to_leave(&self);
 
-    /// Whether any companion is running: its leave event exists while one
-    /// does (D161). Switching companions waits on this, since only one may
+    /// Whether any companion is running: its leave event exists, or its
+    /// socket answers, while one does (D161). Switching companions waits on this, since only one may
     /// run and a new one would otherwise meet the old and leave (D162).
     fn companion_is_running(&self) -> bool;
 

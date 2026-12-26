@@ -1,9 +1,8 @@
 //! Linux, as an X11 client: under XWayland on a Wayland desktop (D181), or on
 //! an X session. Measured on GNOME by the spike (`spike-linux.md`, D182).
 //!
-//! The window calls are X's; processes, folders and drives are Linux's own,
-//! in `procs`, `tree` and `drives`. The companion's leave event is still the
-//! stub's until the port reaches the companion.
+//! The window calls are X's; processes, folders, drives and the companion's
+//! leave socket are Linux's own, in `procs`, `tree`, `drives` and `companion`.
 //!
 //! Xlib is loaded at run time through `x11-dl`, and each thread opens its own
 //! connection: Xlib is not thread-safe without `XInitThreads`, and the window
@@ -19,6 +18,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 use x11_dl::xlib;
 
+mod companion;
 mod drives;
 mod procs;
 mod tree;
@@ -425,11 +425,11 @@ impl WindowPlatform for X11Platform {
     }
 
     fn ask_companion_to_leave(&self) {
-        StubPlatform.ask_companion_to_leave()
+        companion::ask_to_leave()
     }
 
     fn companion_is_running(&self) -> bool {
-        StubPlatform.companion_is_running()
+        companion::is_running()
     }
 
     fn run_quiet(
