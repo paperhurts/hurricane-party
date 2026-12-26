@@ -3718,9 +3718,12 @@ fn double_state(
 ) -> (Layout, BTreeMap<WindowId, f64>) {
     let (old_zoom, new_zoom) = if on { (1.0, 2.0) } else { (2.0, 1.0) };
     let from = laid_out_at(s, now);
+    // Which display a group is on is asked of what is on the screen, not of
+    // the playlist with its height given back, which never was.
+    let shown = s.layout.clone();
     let had = give_back(s);
     let (targets, layout, (graph, unshaded)) =
-        rezoom_settled(s, &from, now, (old_zoom, new_zoom), confine);
+        rezoom_settled(s, &shown, &from, now, (old_zoom, new_zoom), confine);
     s.unshaded_h.extend(unshaded);
     s.graph = graph;
     s.layout = layout.clone();
@@ -3785,6 +3788,7 @@ fn taken(s: &WmState, had: Option<i32>) -> Option<(i32, i32)> {
 #[allow(clippy::type_complexity)]
 fn rezoom_settled(
     s: &WmState,
+    shown: &Layout,
     from: &BTreeMap<WindowId, f64>,
     now: &BTreeMap<WindowId, f64>,
     (old_zoom, new_zoom): (f64, f64),
@@ -3817,11 +3821,11 @@ fn rezoom_settled(
             // D243: fitted to the display it was on, and only then judged by
             // where it is.
             let at = |id: WindowId, _: &Rect| t.get(&id).copied().unwrap_or(s.scale);
-            let l = fit_on_home_display(&s.layout, &l, &g, &s.shaded, &s.monitors, new_zoom, &at);
+            let l = fit_on_home_display(shown, &l, &g, &s.shaded, &s.monitors, new_zoom, &at);
             fit_layout(&l, &g, &s.shaded, &s.monitors, new_zoom, &at)
         } else {
-            let l = keep_on_home_display(&s.layout, &l, &g, &s.monitors);
-            lift_onto_displays(&s.layout, &l, &g, &s.monitors, &|_| true)
+            let l = keep_on_home_display(shown, &l, &g, &s.monitors);
+            lift_onto_displays(shown, &l, &g, &s.monitors, &|_| true)
         };
         (l, (g, u))
     })
@@ -4383,7 +4387,20 @@ fn fit_layout(
     if let Some(scale) = out.get(&PLAYLIST).map(|r| scale_of(PLAYLIST, r)) {
         fit_playlist(&mut out, graph, &group, shaded, monitors, zoom, scale);
     }
-    keep_layout_in_reach(&out, graph, monitors, zoom, true)
+    let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
+    for comp in graph.components(&CLASSIC) {
+        // Twice, since the first can bring a group to where it could slide on
+        // to the next display, and there is more room to judge it by. Not at
+        // all once every window is on a screen (D243).
+        for _ in 0..2 {
+            if wholly_on(&out, &comp, &works) {
+                break;
+            }
+            let (dx, dy) = confine_clamp(&out, &comp, monitors);
+            bond::translate_group(&mut out, &comp, dx, dy);
+        }
+    }
+    out
 }
 
 /// The scale the playlist's size is in, as `height_for` reads it.
@@ -6834,6 +6851,26 @@ mod tests {
         left_alone(&s);
     }
 
+    /// Which display a stack is on is asked of the stack on the screen, not
+    /// of the taller one it is about to be again.
+    #[test]
+    fn a_stack_given_its_height_back_stays_on_its_display() {
+        let mut s = on_the_laptop(1.0, 10, 200);
+        press_2x(&mut s, true);
+        let below = Rect::new(0, 1080, 1920, 1080);
+        s.monitors.push(MonitorInfo {
+            rect: below,
+            scale: 1.0,
+            work: below,
+        });
+        // 615 of its 1044 px on the laptop, and 429 on the one below.
+        let m = s.layout[&MAIN];
+        bond::translate_group(&mut s.layout, &CLASSIC, 942 - m.x, 465 - m.y);
+        press_2x(&mut s, false);
+        assert_eq!(s.layout[&PLAYLIST].h, playlist_height(10, 1.0, 1.0));
+        assert_eq!((s.layout[&MAIN].x, s.layout[&MAIN].y), (942, 465));
+    }
+
     /// Why D202 left the re-zoom for later: it lays out with every shaded
     /// window expanded. A shaded playlist keeps its height, and only what is
     /// on the screen counts against the work area.
@@ -7103,7 +7140,46 @@ mod tests {
             assert!(bond::violations(&s.graph, &s.layout).is_empty());
             assert_eq!(fit_dropped(&mut s, MAIN), None);
             assert_eq!(s.layout, layout);
+            let (g, m) = (&s.graph, &s.monitors);
+            let landed = land_restored(layout.clone(), g, &s.shaded, m, 2.0, true, &|_, _| 1.0);
+            assert_eq!(landed, layout, "nor is it at the next launch");
         }
+    }
+
+    /// Two displays, one over the other, and a long playlist docked to the
+    /// side of an EQ near their right edge. At 2x it is taller than either,
+    /// and fits the two together: once it is in from the edge.
+    #[test]
+    fn a_doubled_group_brought_in_from_the_side_is_judged_again() {
+        let mut layout = Layout::new();
+        layout.insert(MAIN, Rect::new(1586, 1508, 275, 14));
+        layout.insert(EQ, Rect::new(1586, 1522, 275, 116));
+        layout.insert(PLAYLIST, Rect::new(1311, 916, 275, 754));
+        let mut graph = WindowGraph::new();
+        graph.insert(Bond::new(MAIN, EQ, Edge::Bottom, (1586, 1861)));
+        graph.insert(Bond::new(PLAYLIST, EQ, Edge::Right, (1522, 1638)));
+        let below = Rect::new(0, 1080, 1920, 1080);
+        let mut monitors = gnome();
+        monitors.push(MonitorInfo {
+            rect: below,
+            scale: 1.0,
+            work: below,
+        });
+        let mut s = WmState {
+            layout,
+            graph,
+            monitors,
+            scale: 1.0,
+            shaded: BTreeSet::from([MAIN]),
+            unshaded_h: BTreeMap::from([(MAIN, 116)]),
+            ..Default::default()
+        };
+        assert!(bond::violations(&s.graph, &s.layout).is_empty());
+        press_2x(&mut s, true);
+        assert!(bond::violations(&s.graph, &s.layout).is_empty());
+        let works: Vec<Rect> = s.monitors.iter().map(|m| m.work).collect();
+        assert!(wholly_on(&s.layout, &CLASSIC, &works), "{:?}", s.layout);
+        assert_eq!(s.layout[&PLAYLIST].h, 1508, "and it keeps its length");
     }
 
     /// D243: a stack at the foot of the screen with its playlist a strip fits
@@ -7312,7 +7388,7 @@ mod tests {
             ..Default::default()
         };
         let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.5)).collect();
-        let (t, out, (g2, _)) = rezoom_settled(&s, &now, &now, (1.0, 2.0), false);
+        let (t, out, (g2, _)) = rezoom_settled(&s, &s.layout, &now, &now, (1.0, 2.0), false);
         assert!(t.values().all(|s| *s == 1.5), "{t:?}");
         for id in CLASSIC {
             assert_eq!((out[&id].w, out[&id].h), (825, 348), "{id:?}");
@@ -7335,7 +7411,7 @@ mod tests {
             ..Default::default()
         };
         let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.0)).collect();
-        let (t, out, (g2, _)) = rezoom_settled(&s, &now, &now, (1.0, 2.0), false);
+        let (t, out, (g2, _)) = rezoom_settled(&s, &s.layout, &now, &now, (1.0, 2.0), false);
         assert!(t.values().all(|s| *s == 1.0), "{t:?}");
         assert_eq!(out[&PLAYLIST].bottom(), 1080, "lifted, not shoved right");
         // D200: and moved left, wholly onto DISPLAY1, rather than 150 px over
@@ -7360,7 +7436,7 @@ mod tests {
             ..Default::default()
         };
         let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.0)).collect();
-        let (t, out, (g2, _)) = rezoom_settled(&s, &now, &now, (1.0, 2.0), false);
+        let (t, out, (g2, _)) = rezoom_settled(&s, &s.layout, &now, &now, (1.0, 2.0), false);
         assert!(t.values().all(|s| *s == 1.0), "{t:?}");
         for id in CLASSIC {
             assert_eq!(out[&id].w, 550, "{id:?}");
@@ -7378,7 +7454,7 @@ mod tests {
             double: true,
             ..Default::default()
         };
-        let (_, small, _) = rezoom_settled(&back, &now, &now, (2.0, 1.0), false);
+        let (_, small, _) = rezoom_settled(&back, &back.layout, &now, &now, (2.0, 1.0), false);
         assert_eq!(small[&MAIN].x, out[&MAIN].x);
     }
 
@@ -7504,7 +7580,7 @@ mod tests {
         };
         let from: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.5)).collect();
         let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.0)).collect();
-        let (t, out, (g2, _)) = rezoom_settled(&s, &from, &now, (1.0, 2.0), false);
+        let (t, out, (g2, _)) = rezoom_settled(&s, &s.layout, &from, &now, (1.0, 2.0), false);
         assert!(t.values().all(|s| *s == 1.0), "{t:?}");
         for id in CLASSIC {
             assert_eq!((out[&id].w, out[&id].h), (550, 232), "{id:?}");
