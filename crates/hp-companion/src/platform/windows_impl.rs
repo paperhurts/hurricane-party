@@ -333,10 +333,13 @@ impl Surface {
         // SAFETY: queries about windows by handle and about a point on the
         // screen; a handle that has gone answers false, zero or null.
         unsafe {
+            // Closed while it was down, as the library is to the tray, it is
+            // hidden, and Windows goes on calling it minimised too: that one
+            // is not coming back with a restore.
             if IsIconic(perch).as_bool() {
                 return Seen {
                     covered: false,
-                    minimised: true,
+                    minimised: IsWindowVisible(perch).as_bool(),
                 };
             }
             let (x, y) = spot.at;
@@ -655,6 +658,10 @@ mod tests {
             },
             "found while it was up, so known when it is down"
         );
+        unsafe {
+            let _ = super::ShowWindow(hwnd, super::SW_HIDE);
+        }
+        assert_eq!(surface.look(&spot), Seen::default(), "closed while down");
         unsafe {
             let _ = DestroyWindow(hwnd);
         }

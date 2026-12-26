@@ -5,7 +5,7 @@
 #
 #   tools/fetch-sidecars.sh
 #   pnpm tauri build --no-bundle -- --locked
-#   cargo rustc --release --locked --manifest-path crates/hp-companion/Cargo.toml -- --cap-lints warn
+#   cargo build --release --locked --manifest-path crates/hp-companion/Cargo.toml
 #   tools/build-deb.sh [version] [out.deb]
 #
 # Not Tauri's own .deb. That puts the player and every sidecar in /usr/bin,

@@ -174,12 +174,8 @@ jobs:
       - name: Build
         run: pnpm tauri build --no-bundle -- --locked
 
-      # On Linux he compiles and draws nothing until his X11 window is there
-      # (#187), and until then a part of him is code nobody calls, which his
-      # crate makes an error. The cap lets his warnings through, here only.
-      # Once ci.yml has the crate on Linux, make this the line Windows has.
       - name: Build Cap'n Capy
-        run: cargo rustc --release --locked --manifest-path crates/hp-companion/Cargo.toml -- --cap-lints warn
+        run: cargo build --release --locked --manifest-path crates/hp-companion/Cargo.toml
 
       - name: Pack the .deb
         env:
@@ -322,7 +318,7 @@ jobs:
             echo
             echo 'The first time, Windows shows "Windows protected your PC": the exe is not code-signed. Click **More info**, then **Run anyway**. It asks once.'
             echo
-            echo '**On Linux** (Ubuntu 24.04 or newer, 64-bit PC): delete an older `hurricane-party-linux.deb` if you have one, download this one, open a terminal in that folder, and run `sudo apt install ./hurricane-party-linux.deb`. Then start it from the app grid.'
+            echo '**On Linux** (Ubuntu 24.04 or newer, 64-bit PC): close the player if it is running (closing its library is not enough) and delete an older `hurricane-party-linux.deb` if you have one. Download this one, open a terminal in that folder, and run `sudo apt install ./hurricane-party-linux.deb`. Then start it from the app grid.'
           } > notes.md
           gh release create "$GITHUB_REF_NAME" hurricane-party-windows.zip linux/hurricane-party-linux.deb \
             --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
