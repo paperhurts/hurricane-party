@@ -356,24 +356,36 @@ impl WmState {
     /// windows still docked have theirs.
     fn undock(&mut self, a: WindowId, b: WindowId) -> bool {
         self.zoom_took.undocked((a, b));
+        let down = bond::violations(&self.graph, &expanded(self));
+        let group = self.graph.component(a);
         if !self.graph.break_bond(a, b) {
             return false;
         }
-        let sides = [self.graph.component(a), self.graph.component(b)];
-        if sides[0] != sides[1] {
-            for side in &sides {
-                regroup(self, side);
-            }
-            // Not back on top of the other, which has gone nowhere.
-            let on = |l: &Layout| {
-                sides[0]
-                    .iter()
-                    .any(|w| bond::any_overlap(l, &[*w], &sides[1]))
+        // Undocked is what comes apart on the screen. A seam that only a strip
+        // holds open is not there to be seen, or to be broken.
+        let shown = on_the_screen(self, &group, (a, b));
+        let (ours, theirs) = (shown.component(a), shown.component(b));
+        if !ours.contains(&b) {
+            let across = |x: &Bond| {
+                ours.contains(&x.a) && theirs.contains(&x.b)
+                    || ours.contains(&x.b) && theirs.contains(&x.a)
             };
-            if on(&expanded(self)) && !on(&self.layout) {
-                for side in &sides {
-                    forget(self, side);
-                }
+            let unseen = |x: &Bond| across(x) && !down.iter().any(|(d, _)| d == x);
+            self.graph.bonds.retain(|x| !unseen(x));
+        }
+        for side in self.graph.components(&group) {
+            tell(self, &side);
+        }
+        let sides = [self.graph.component(a), self.graph.component(b)];
+        // Not back on top of the other, which has gone nowhere.
+        let on = |l: &Layout| {
+            sides[0]
+                .iter()
+                .any(|w| bond::any_overlap(l, &[*w], &sides[1]))
+        };
+        if sides[0] != sides[1] && on(&expanded(self)) && !on(&self.layout) {
+            for side in &sides {
+                forget(self, side);
             }
         }
         true
@@ -680,6 +692,10 @@ fn land_restored(
         .map(|(id, r)| (*id, bond::d40::physical(SHADE_H * zoom, scale_of(*id, r))))
         .collect();
     let (mut layout, up) = rolled_up(&layout, graph, &strips, confine.then_some(monitors));
+    // D245: what came up can stand above where anything did.
+    if !confine {
+        layout = reach_layout(&layout, graph, monitors, zoom);
+    }
     // D242: a stack saved on a taller display, or before anything fitted it,
     // is made to fit this one.
     if confine {
@@ -2684,8 +2700,7 @@ fn alongside(a: &Rect, b: &Rect) -> Px {
 }
 
 /// D245: how far up a group stands with some of it rolled up to `strips`,
-/// from `down`, the layout with nothing rolled up. `around` has the windows
-/// that are not in the group where they are.
+/// from `down`, the layout with nothing rolled up.
 ///
 /// **In a line** (`lines`) whatever is under a rolled-up window comes up with
 /// its foot. **From one line to the next**, a line goes as far as the window
@@ -2693,15 +2708,17 @@ fn alongside(a: &Rect, b: &Rect) -> Px {
 /// the least, as long as it is then still beside any of them. If it is beside
 /// none of them, the part it was docked to being gone, it comes up level with
 /// a strip (#320), by the least that leaves it as much beside that as it was
-/// beside the window, or as there is room for. If a window is in the way it
-/// stops against the foot of that one. Without `come` it is left behind.
+/// beside the window, or as there is room for. If a window of the group is in the way it
+/// stops against the foot of that one, even if that is lower than it stood.
+/// Without `come` it is left behind.
 ///
-/// What a line does for another never depends on what is rolled up in itself.
-/// So a window stays put as it is rolled up or down, in whatever order they
-/// go, and with none rolled up the group is where it was.
+/// What is done to a line never depends on what is rolled up in itself, nor on
+/// anything outside the group. So a window stays put as it is rolled up or
+/// down, in whatever order they go, and with none rolled up the group is where
+/// it was. A window that is not docked to it can be covered, as it can by
+/// anything that moves.
 fn raised(
     down: &Layout,
-    around: &Layout,
     graph: &WindowGraph,
     group: &[WindowId],
     strips: &BTreeMap<WindowId, Px>,
@@ -2818,29 +2835,25 @@ fn raised(
             .iter()
             .map(|w| down[w].translated(0, -up(*w, &outside)));
         let mine: Vec<(Rect, WindowId)> = mine.zip(with.iter().copied()).collect();
-        let theirs: Vec<(Rect, Option<WindowId>)> = around
+        let theirs: Vec<(Rect, WindowId)> = group
             .iter()
-            .filter(|(o, _)| !with.contains(o) && !later.contains(o))
-            .map(|(o, r)| match group.contains(o) {
-                true => {
-                    let up = own[o] + up(*o, &|_| true);
-                    let h = height(*o);
-                    (
-                        Rect {
-                            h,
-                            ..down[o].translated(0, -up)
-                        },
-                        Some(*o),
-                    )
-                }
-                false => (*r, None),
+            .filter(|o| !with.contains(o) && !later.contains(o))
+            .map(|o| {
+                let up = own[o] + up(*o, &|_| true);
+                let h = height(*o);
+                (
+                    Rect {
+                        h,
+                        ..down[o].translated(0, -up)
+                    },
+                    *o,
+                )
             })
             .collect();
         let in_the_way = |by: Px| {
             mine.iter().any(|(r, w)| {
                 theirs.iter().any(|(t, o)| {
-                    r.translated(0, by).intersects(*t)
-                        && !o.is_some_and(|o| down[&o].intersects(down[w]))
+                    r.translated(0, by).intersects(*t) && !down[o].intersects(down[w])
                 })
             })
         };
@@ -2869,15 +2882,36 @@ fn raised(
 /// `on` is the displays where the window manager confines windows. A group
 /// that would be off the screens with what comes up in it, and is on them
 /// without, leaves that behind: a narrow display over a wide one.
+///
+/// `since` is what was rolled up before, and how far up the windows stand for
+/// that, where it is one click that has changed it. Then they move by what the
+/// click changes. Undocked and docked in between, they need not stand where
+/// they would have been put, and the window clicked is not to jump there. With
+/// none rolled up any more they are as they are with none rolled up, from
+/// where the last one is.
 fn roll_up_group(
     down: &Layout,
     layout: &mut Layout,
     graph: &WindowGraph,
     group: &[WindowId],
     strips: &BTreeMap<WindowId, Px>,
+    since: Option<(&BTreeMap<WindowId, Px>, &Raised)>,
     on: Option<&[MonitorInfo]>,
 ) -> Raised {
-    let put = |layout: &Layout, up: &Raised| {
+    let up = |come: bool| {
+        let mut up = raised(down, graph, group, strips, come);
+        let rolled_up = group.iter().any(|id| strips.contains_key(id));
+        if let Some((strips, is)) = since {
+            let was = raised(down, graph, group, strips, come);
+            let by = |id: &WindowId| is.get(id).copied().unwrap_or(0) - was[id];
+            let last = group.iter().find(|id| strips.contains_key(id));
+            for (id, up) in &mut up {
+                *up += by(last.filter(|_| !rolled_up).unwrap_or(id));
+            }
+        }
+        up
+    };
+    let put = |up: &Raised| {
         let mut l = layout.clone();
         for (id, up) in up {
             let h = strips.get(id).copied().unwrap_or(down[id].h);
@@ -2891,21 +2925,29 @@ fn roll_up_group(
         }
         l
     };
-    let up = raised(down, layout, graph, group, strips, true);
-    let all = put(layout, &up);
-    if let Some(monitors) = on {
+    // Left behind once, it is until the click that would bring it up again.
+    let behind = since.is_some_and(|(strips, is)| {
+        let was = |come: bool| raised(down, graph, group, strips, come);
+        let stands = |w: Raised| {
+            w.iter()
+                .all(|(id, up)| is.get(id).copied().unwrap_or(0) == *up)
+        };
+        !stands(was(true)) && stands(was(false))
+    });
+    let all = up(!behind);
+    let (mut chosen, mut to) = (put(&all), all);
+    if let Some(monitors) = on.filter(|_| !behind) {
         let falls = |l: &Layout| on_screens(&brought_back(l, group, monitors), group, monitors);
-        if !falls(&all) {
-            let up = raised(down, layout, graph, group, strips, false);
-            let less = put(layout, &up);
-            if falls(&less) {
-                *layout = less;
-                return up;
+        if !falls(&chosen) {
+            let less = up(false);
+            let l = put(&less);
+            if falls(&l) {
+                (chosen, to) = (l, less);
             }
         }
     }
-    *layout = all;
-    up
+    *layout = chosen;
+    to
 }
 
 /// The whole layout with the windows in `strips` rolled up to those heights,
@@ -2918,15 +2960,11 @@ fn rolled_up(
     on: Option<&[MonitorInfo]>,
 ) -> (Layout, Raised) {
     let mut layout = down.clone();
-    for (id, h) in strips {
-        if let Some(r) = layout.get_mut(id) {
-            r.h = *h;
-        }
-    }
     let ids: Vec<WindowId> = down.keys().copied().collect();
     let mut up = Raised::new();
     for group in graph.components(&ids) {
-        up.extend(roll_up_group(down, &mut layout, graph, &group, strips, on));
+        let to = roll_up_group(down, &mut layout, graph, &group, strips, None, on);
+        up.extend(to);
     }
     (layout, up)
 }
@@ -2949,28 +2987,58 @@ fn unrolled(
     down
 }
 
-/// A group whose bonds have just changed, with something rolled up in it or not
-/// any more. Its windows stay where they are, and so does its unrolled shape,
-/// told from where the windows are to be found in the group it is now.
-fn regroup(s: &mut WmState, group: &[WindowId]) {
+/// The bonds of a group that are to be seen, two of its windows undocked:
+/// those whose windows touch. One that touches none it is docked to, having
+/// stopped under another that came up before it, is held by that one.
+fn on_the_screen(s: &WmState, group: &[WindowId], undocked: Pair) -> WindowGraph {
+    let mut shown = s.graph.clone();
+    for (b, _) in bond::violations(&s.graph, &s.layout) {
+        shown.break_bond(b.a, b.b);
+    }
+    let held = shown.clone();
+    for id in group.iter().filter(|id| held.component(**id).len() == 1) {
+        let mut rest = group.to_vec();
+        rest.retain(|o| o != id);
+        for b in bonds_after_drag(&s.layout, &[*id], &rest) {
+            if b.pair() != undocked && b.pair() != (undocked.1, undocked.0) {
+                shown.insert(b);
+            }
+        }
+    }
+    shown
+}
+
+/// A group whose bonds have just changed told how far up its windows are
+/// (`raised`). They stay where they are, and so does its unrolled shape where
+/// that comes to the same with the bonds it has now. Where it does not, it is
+/// the one that has the windows where they are.
+fn tell(s: &mut WmState, group: &[WindowId]) {
     let strips = s.strips();
     let Some(first) = group.iter().find(|id| strips.contains_key(id)) else {
         s.raised.retain(|id, _| !group.contains(id));
         return;
     };
-    let down = expanded(s);
-    let up = raised(&down, &s.layout, &s.graph, group, &strips, true);
-    let by = up[first] - s.raised.get(first).copied().unwrap_or(0);
-    for id in group {
-        *s.raised.entry(*id).or_default() += by;
+    let of = |up: &Raised| unrolled(&s.layout, &s.shaded, &s.unshaded_h, up);
+    let told = |up: &Raised| raised(&of(up), &s.graph, group, &strips, true);
+    let over = |up: &Raised| bond::overlapping_pairs(&of(up), group).len();
+    let next = told(&s.raised);
+    let mut up = next.clone();
+    for _ in group {
+        up = told(&up);
     }
+    if told(&up) != up || over(&up) > over(&s.raised) {
+        // None does: as it was, but for where it is told from.
+        let by = next[first] - s.raised.get(first).copied().unwrap_or(0);
+        let was = |id: &WindowId| s.raised.get(id).copied().unwrap_or(0);
+        up = group.iter().map(|id| (*id, was(id) + by)).collect();
+    }
+    s.raised.extend(up);
 }
 
 /// A group whose windows have come up, and are where they are now for good:
 /// only what is in line with a rolled-up window has anywhere to go back to.
 fn forget(s: &mut WmState, group: &[WindowId]) {
-    let down = expanded(s);
-    let up = raised(&down, &s.layout, &s.graph, group, &s.strips(), false);
+    let up = raised(&expanded(s), &s.graph, group, &s.strips(), false);
     s.raised.extend(up);
 }
 
@@ -2978,8 +3046,9 @@ fn forget(s: &mut WmState, group: &[WindowId]) {
 /// rolled up in it has to be told where it is once that is unrolled: under the
 /// foot of a window it is docked under, and beside one that came up, wherever
 /// that goes back to. Where two bonds say otherwise, by the one that lays no
-/// window over another and keeps the most of them. The rest do not hold with
-/// the windows unrolled, and are not made.
+/// window over another, has them stand where they do now (`raised`), and keeps
+/// the most bonds. The rest do not hold with the windows unrolled, and are not
+/// made.
 fn dock(s: &mut WmState, moving: &[WindowId], bonds: &[Bond]) {
     let mut group = moving.to_vec();
     let mut left = bonds.to_vec();
@@ -3008,18 +3077,25 @@ fn dock(s: &mut WmState, moving: &[WindowId], bonds: &[Bond]) {
                 -by
             }
         });
+        let strips = s.strips();
+        let both: Vec<WindowId> = group.iter().chain(&theirs).copied().collect();
         let judged = ways.map(|by| {
             let mut l = down.clone();
             bond::translate_group(&mut l, &theirs, 0, by);
             let over = theirs
                 .iter()
                 .filter(|t| bond::any_overlap(&l, &[**t], &group));
-            let mut made = WindowGraph::new();
-            made.bonds.clone_from(&new);
-            (over.count(), bond::violations(&made, &l), by)
+            let mut made = s.graph.clone();
+            made.bonds.extend(&new);
+            let mut open = bond::violations(&made, &l);
+            open.retain(|(o, _)| new.contains(o));
+            made.bonds.retain(|b| !open.iter().any(|(o, _)| o == b));
+            let up = raised(&l, &made, &both, &strips, true);
+            let off = |id: &WindowId| l[id].y - up[id] - s.layout[id].y;
+            let moves = both.iter().any(|id| off(id) != off(&both[0]));
+            ((over.count(), moves, open.len(), by), open)
         });
-        let Some((_, open, by)) = judged.min_by_key(|(over, open, by)| (*over, open.len(), *by))
-        else {
+        let Some(((.., by), open)) = judged.min_by_key(|(key, _)| *key) else {
             break;
         };
         for id in &theirs {
@@ -3033,7 +3109,9 @@ fn dock(s: &mut WmState, moving: &[WindowId], bonds: &[Bond]) {
     for b in left {
         s.graph.insert(b);
     }
-    regroup(s, &s.graph.component(moving[0]));
+    if !bonds.is_empty() {
+        tell(s, &s.graph.component(moving[0]));
+    }
 }
 
 /// The height a window should have right now, in physical px.
@@ -3133,7 +3211,8 @@ pub fn toggle_shade(app: &AppHandle, id: WindowId) {
 fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>, OwnPlan) {
     let shaded = !s.shaded.contains(&id);
     let was = shape_now(s);
-    let mut strips = s.strips();
+    let since = s.strips();
+    let mut strips = since.clone();
     let h = height_for(s, id, shaded);
     if shaded {
         // Remember the height to come back to before it is overwritten.
@@ -3157,8 +3236,12 @@ fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>
     let graph = s.graph.clone();
     let mut layout = s.layout.clone();
     let on = confine.then_some(&s.monitors[..]);
-    let up = roll_up_group(&down, &mut layout, &graph, &moved, &strips, on);
+    let since = Some((&since, &s.raised));
+    let up = roll_up_group(&down, &mut layout, &graph, &moved, &strips, since, on);
     s.raised.extend(up);
+    if !moved.iter().any(|id| s.shaded.contains(id)) {
+        s.raised.retain(|id, _| !moved.contains(id));
+    }
     // D202: an unshade that makes the group taller than the work area takes
     // it out of the playlist, where windows are confined, and slides the
     // windows docked beside it (D244).
@@ -4685,7 +4768,11 @@ fn rederive_whole(
         })
         .collect();
     let on = confine.then_some(&s.monitors[..]);
-    let (layout, up) = rolled_up(&layout, &graph, &strips, on);
+    let (mut layout, up) = rolled_up(&layout, &graph, &strips, on);
+    if !confine {
+        // What came up can stand above where anything did.
+        layout = reach_layout(&layout, &graph, &s.monitors, new_zoom);
+    }
     let heights = folded.into_iter().map(|(id, r)| (id, r.h)).collect();
     (layout, graph, (heights, up))
 }
@@ -9463,39 +9550,171 @@ mod tests {
         }
     }
 
-    /// Two came up together. One undocked from the strip while they are up
-    /// still goes back with the other, and one undocked from the other does
-    /// not end under it.
+    /// Two came up together, both docked to the playlist, and on the screen
+    /// only Main touches its strip. That seam undocked, the two are free of the
+    /// playlist, and stay where they are as it unrolls.
     #[test]
-    fn undocking_one_of_two_that_came_up_leaves_the_other_its_place() {
+    fn a_stack_undocked_by_the_one_seam_there_is_to_see_is_free() {
         let mut s = docked((575, 400), (575, 516), Rect::new(300, 100, 275, 580));
-        let before = s.layout.clone();
+        rolled(&mut s, &[PLAYLIST], false);
+        let strips = s.layout.clone();
+        break_seam(&mut s, MAIN, Edge::Left).unwrap();
+        assert_eq!(s.graph.component(PLAYLIST), vec![PLAYLIST]);
+        assert_eq!(s.graph.component(MAIN), vec![MAIN, EQ]);
+        rolled(&mut s, &[PLAYLIST], false);
+        assert_eq!(s.layout[&PLAYLIST], Rect::new(300, 100, 275, 580));
+        assert_eq!(
+            (s.layout[&MAIN], s.layout[&EQ]),
+            (strips[&MAIN], strips[&EQ])
+        );
+        // So is the EQ that stopped under a Main it is not docked to.
+        let mut s = docked((575, 200), (575, 500), Rect::new(300, 100, 275, 580));
         rolled(&mut s, &[PLAYLIST], false);
         break_seam(&mut s, MAIN, Edge::Left).unwrap();
-        rolled(&mut s, &[PLAYLIST], false);
-        assert_eq!(s.layout, before);
-
-        let mut s = docked((575, 250), (575, 366), Rect::new(300, 100, 275, 203));
-        rolled(&mut s, &[PLAYLIST], false);
-        break_seam(&mut s, MAIN, Edge::Bottom).unwrap();
-        rolled(&mut s, &[PLAYLIST], false);
-        assert!(bond::overlapping_pairs(&s.layout, &CLASSIC).is_empty());
-        assert_eq!(s.layout[&PLAYLIST].h, 203);
+        assert_eq!(s.graph.component(PLAYLIST), vec![PLAYLIST]);
     }
 
-    /// An undocked EQ stands where Main would come up to. Main stops under it.
+    /// Undocked from each other while up, neither ends over the other. Where
+    /// there is room, the one still docked goes back.
     #[test]
-    fn a_window_that_comes_up_does_not_cover_an_undocked_one() {
-        for confine in [true, false] {
-            let mut s = docked((575, 564), (575, 100), Rect::new(300, 100, 275, 580));
-            break_seam(&mut s, EQ, Edge::Left).unwrap();
+    fn undocked_from_each_other_while_up_neither_lands_on_the_other() {
+        for (main, eq, playlist, back) in [
+            ((575, 250), (575, 366), Rect::new(300, 100, 275, 203), 100),
+            ((575, 564), (575, 680), Rect::new(300, 100, 275, 580), 564),
+        ] {
+            let mut s = docked(main, eq, playlist);
+            s.graph.break_bond(EQ, PLAYLIST);
+            rolled(&mut s, &[PLAYLIST], false);
+            let up = s.layout[&EQ];
+            break_seam(&mut s, MAIN, Edge::Bottom).unwrap();
+            rolled(&mut s, &[PLAYLIST], false);
+            assert!(bond::overlapping_pairs(&s.layout, &CLASSIC).is_empty());
+            assert_eq!((s.layout[&MAIN].y, s.layout[&EQ]), (back, up));
+            assert_eq!(s.layout[&PLAYLIST], playlist);
+        }
+    }
+
+    /// Whatever is undocked or put down in between, the window clicked stays
+    /// where it is, and so does all of it at a launch.
+    fn still(s: &mut WmState, clicks: &[WindowId], confine: bool) {
+        let shown = s.layout.clone();
+        let (again, _) = land_restored(
+            expanded(s),
+            &s.graph,
+            &s.shaded,
+            &s.monitors,
+            s.zoom(),
+            confine,
+            &|_, _| 1.0,
+        );
+        assert_eq!(again, shown, "at a launch");
+        for id in clicks {
+            let y = s.layout[id].y;
+            rolled(s, &[*id], confine);
+            assert_eq!(s.layout[id].y, y, "{id:?} was clicked, {:?}", s.layout);
+        }
+    }
+
+    #[test]
+    fn nothing_jumps_after_a_seam_is_undocked_while_something_is_up() {
+        for confine in [false, true] {
+            // One seam of three, and the playlist only a strip beside the two.
+            for y in [32, 300] {
+                let mut s = docked((300, y), (300, y + 116), Rect::new(575, y, 275, 580));
+                rolled(&mut s, &[PLAYLIST], confine);
+                break_seam(&mut s, MAIN, Edge::Right).unwrap();
+                still(&mut s, &[MAIN, PLAYLIST, MAIN], confine);
+            }
+            // One seam of three, and all three still docked.
+            let mut s = docked((300, 300), (300, 416), Rect::new(575, 300, 275, 377));
+            rolled(&mut s, &[MAIN], confine);
+            break_seam(&mut s, MAIN, Edge::Right).unwrap();
+            let playlist = s.layout[&PLAYLIST];
+            still(&mut s, &[EQ], confine);
+            assert_eq!(s.layout[&PLAYLIST], playlist);
+            let mut s = docked((300, 300), (575, 366), Rect::new(300, 416, 275, 464));
+            rolled(&mut s, &[MAIN], confine);
+            break_seam(&mut s, MAIN, Edge::Right).unwrap();
+            still(&mut s, &[EQ, MAIN, EQ], confine);
+            // What was under a strip, which is right under it still.
+            let mut s = docked((575, 564), (575, 680), Rect::new(300, 200, 275, 480));
+            rolled(&mut s, &[PLAYLIST, MAIN], confine);
+            break_seam(&mut s, EQ, Edge::Top).unwrap();
+            still(&mut s, &[PLAYLIST, MAIN], confine);
+            assert_eq!((s.layout[&PLAYLIST].y, s.layout[&MAIN].y), (200, 564));
+            let mut s = docked((300, 654), (575, 600), Rect::new(419, 770, 275, 232));
+            rolled(&mut s, &[MAIN, EQ], confine);
+            break_seam(&mut s, PLAYLIST, Edge::Top).unwrap();
+            still(&mut s, &[EQ, MAIN], confine);
+            // The seam of a stack, both windows of it docked to the playlist.
+            let mut s = docked((582, 563), (582, 447), Rect::new(857, 458, 625, 290));
             let before = s.layout.clone();
-            rolled(&mut s, &[PLAYLIST], confine);
-            assert_eq!(s.layout[&EQ], before[&EQ]);
-            assert_eq!(s.layout[&MAIN].y, 216);
-            rolled(&mut s, &[PLAYLIST], confine);
+            rolled(&mut s, &[EQ], confine);
+            break_seam(&mut s, MAIN, Edge::Top).unwrap();
+            for id in [MAIN, MAIN, EQ] {
+                let y = s.layout[&id].y;
+                rolled(&mut s, &[id], confine);
+                assert_eq!(s.layout[&id].y, y, "{id:?} was clicked");
+            }
             assert_eq!(s.layout, before);
         }
+    }
+
+    /// Main dropped beside a stack whose top window is a strip, its top level
+    /// with that: it is docked to that one, and stays level with it.
+    #[test]
+    fn a_window_docked_level_with_a_strip_stays_as_it_is_clicked() {
+        for confine in [false, true] {
+            let mut s = docked((575, 100), (300, 100), Rect::new(300, 216, 275, 377));
+            s.graph.isolate(MAIN);
+            s.layout.get_mut(&MAIN).unwrap().x = 1000;
+            rolled(&mut s, &[EQ], confine);
+            dropped(&mut s, MAIN, Rect::new(575, 100, 275, 116));
+            assert_eq!(s.graph.component(MAIN), CLASSIC);
+            still(&mut s, &[MAIN, EQ, MAIN], confine);
+            whole(&s);
+            assert_eq!(s.layout[&MAIN].y, 100);
+        }
+    }
+
+    /// A window that is not docked is not in the group's way, wherever it is
+    /// and wherever it is taken. What comes up can cover it, and goes back.
+    #[test]
+    fn a_window_that_is_not_docked_has_no_say_in_what_comes_up() {
+        for confine in [false, true] {
+            for eq in [(575, 100), (600, 150), (600, 500), (1200, 700)] {
+                let mut s = docked((575, 564), (850, 564), Rect::new(300, 100, 275, 580));
+                s.graph.isolate(EQ);
+                s.layout.insert(EQ, Rect::new(eq.0, eq.1, 275, 116));
+                let before = s.layout.clone();
+                rolled(&mut s, &[PLAYLIST], confine);
+                assert_eq!(s.layout[&MAIN].y, 100);
+                rolled(&mut s, &[EQ], confine);
+                still(&mut s, &[MAIN], confine);
+                dropped(&mut s, EQ, Rect::new(1200, 300, 275, 14));
+                still(&mut s, &[MAIN, PLAYLIST], confine);
+                assert_eq!(s.layout[&MAIN], before[&MAIN]);
+                assert_eq!(s.layout[&PLAYLIST], before[&PLAYLIST]);
+            }
+        }
+    }
+
+    /// Windows at 2x: Main docked by the foot of the playlist, partly off the
+    /// screen, and the EQ on top of Main. A launch brings the group in by where
+    /// they are unrolled, and then by where they are.
+    #[test]
+    fn a_launch_leaves_every_title_bar_of_the_strips_in_reach() {
+        let mut desk = mon(0, 0, 1920, 1080, 1.0);
+        desk.work.h = 1040;
+        let mut s = doubled(
+            Rect::new(828, 950, 550, 232),
+            Rect::new(1010, 718, 550, 232),
+            Rect::new(278, 0, 550, 986),
+            vec![desk],
+        );
+        rolled(&mut s, &[PLAYLIST], false);
+        assert_eq!(reach_clamp(&s.layout, &CLASSIC, &s.monitors, 2.0), (0, 0));
+        still(&mut s, &[], false);
     }
 
     /// Windows at 2x: a playlist wider than the monitor lies across it and the
@@ -9539,6 +9758,12 @@ mod tests {
         assert!(on_screens(&s.layout, &CLASSIC, &s.monitors));
         rolled(&mut s, &[MAIN, MAIN, PLAYLIST], true);
         assert_eq!(s.layout, before);
+        // Carried down to where there is room, it does not jump as it is clicked.
+        rolled(&mut s, &[PLAYLIST], true);
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, 400);
+        let y = s.layout[&MAIN].y;
+        rolled(&mut s, &[MAIN], true);
+        assert_eq!(s.layout[&MAIN].y, y);
     }
 
     /// Kept through a reconcile (D190), a change of X's one scale (D182), and
