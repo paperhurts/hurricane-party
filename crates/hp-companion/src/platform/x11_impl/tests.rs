@@ -1,5 +1,6 @@
 use super::*;
 use crate::brain::UNDERFOOT;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::COPY_DEPTH_FROM_PARENT;
 
 /// A picture from rows of text: `#` is him, `.` is nothing, `-` is a pixel
@@ -113,7 +114,13 @@ fn work_areas_are_read_four_numbers_at_a_time() {
 //
 // These need one: the desktop's, or Xvfb (`xvfb-run`, as CI has it). Without
 // one they say so and pass. Their windows are off every screen, nobody
-// manages them, and no pointer is moved.
+// manages them, and no pointer is moved. Each test has a height of its own,
+// and each run a column, so two at once on one desktop are not in each
+// other's way.
+
+fn column() -> i32 {
+    -32000 + (std::process::id() % 40) as i32 * 400
+}
 
 fn have_x() -> bool {
     let have = std::env::var_os("DISPLAY").is_some();
@@ -195,7 +202,7 @@ fn the_players_window_is_found_by_its_rectangle_and_seen_minimised() {
     }
     let d = desk().unwrap();
     let pid = a_player(0);
-    let rect = (-20000, -20000, 300, 100);
+    let rect = (column(), -20000, 300, 100);
     let (x, y, w, h) = rect;
     let win = a_window(&d, rect, pid, "library");
     assert_eq!(d.player_window(pid, rect), Some(win));
@@ -233,7 +240,7 @@ fn a_window_in_front_of_his_covers_it_unless_it_is_always_on_top() {
     }
     let d = desk().unwrap();
     let pid = a_player(2);
-    let rect = (-20000, -19000, 300, 100);
+    let rect = (column(), -19000, 300, 100);
     let (x, y, ..) = rect;
     a_window(&d, rect, pid, "eq");
     let mut him = Surface::new().unwrap();
@@ -245,13 +252,19 @@ fn a_window_in_front_of_his_covers_it_unless_it_is_always_on_top() {
     };
     let other = a_window(&d, (x - 50, y - 50, 200, 100), a_player(3), "other");
     assert_eq!(him.look(&spot), COVERED);
-    set(
-        &d,
-        other,
-        d.atoms._NET_WM_STATE,
-        &[d.atoms._NET_WM_STATE_ABOVE],
-    );
-    assert_eq!(him.look(&spot), EMPTY, "always on top: his own layer");
+    // Said until it holds: a window manager that is there writes this too,
+    // a moment after it first sees the window.
+    let above = (0..200).any(|_| {
+        std::thread::sleep(Duration::from_millis(5));
+        set(
+            &d,
+            other,
+            d.atoms._NET_WM_STATE,
+            &[d.atoms._NET_WM_STATE_ABOVE],
+        );
+        him.look(&spot) == EMPTY
+    });
+    assert!(above, "always on top: his own layer");
     set(&d, other, d.atoms._NET_WM_STATE, &[]);
     assert_eq!(him.look(&spot), COVERED);
     d.conn
@@ -286,7 +299,7 @@ fn a_window_hidden_with_main_is_minimised_and_one_closed_is_not() {
     }
     let d = desk().unwrap();
     let pid = a_player(4);
-    let rect = (-20000, -18000, 300, 100);
+    let rect = (column(), -18000, 300, 100);
     let (x, y, ..) = rect;
     let main = a_window(&d, (x, y - 200, 300, 100), pid, MAIN_TITLE);
     let eq = a_window(&d, rect, pid, "hurricane-party — eq");
@@ -320,6 +333,110 @@ fn a_window_hidden_with_main_is_minimised_and_one_closed_is_not() {
     d.conn.map_window(eq).unwrap();
     d.conn.sync().unwrap();
     assert_eq!(him.look(&spot), EMPTY, "both back");
+
+    // Main on another workspace is not minimised, though Mutter gives it
+    // the same `WM_STATE`; the EQ closed under him is closed.
+    set(&d, main, d.atoms._NET_WM_DESKTOP, &[d.workspace() + 1]);
+    state(&d, main, 3);
+    d.conn.unmap_window(eq).unwrap();
+    d.conn.sync().unwrap();
+    assert_eq!(him.look(&spot), EMPTY, "closed, with Main elsewhere");
+    // Minimised there, it says so in the other way.
+    set(
+        &d,
+        main,
+        d.atoms._NET_WM_STATE,
+        &[d.atoms._NET_WM_STATE_HIDDEN],
+    );
+    assert_eq!(him.look(&spot), MINIMISED);
+}
+
+/// The library goes to the tray by being hidden, as the EQ does with Main,
+/// and Main being minimised at the time has nothing to do with it.
+#[test]
+fn the_library_put_in_the_tray_while_main_is_down_is_gone() {
+    if !have_x() {
+        return;
+    }
+    let d = desk().unwrap();
+    let pid = a_player(5);
+    let rect = (column(), -17000, 300, 100);
+    let (x, y, ..) = rect;
+    let main = a_window(&d, (x, y - 200, 300, 100), pid, MAIN_TITLE);
+    let library = a_window(&d, rect, pid, "library");
+    let mut him = Surface::new().unwrap();
+    him.player(pid);
+    let spot = Spot {
+        id: "library",
+        rect,
+        at: (x + 10, y + UNDERFOOT),
+    };
+    state(&d, main, 3);
+    assert_eq!(him.look(&spot), EMPTY);
+    d.conn.unmap_window(library).unwrap();
+    d.conn.sync().unwrap();
+    assert_eq!(him.look(&spot), EMPTY);
+}
+
+/// Mutter has a window on another workspace mapped, and iconic.
+#[test]
+fn he_goes_with_his_window_to_another_workspace_and_does_not_land_on_one_there() {
+    if !have_x() {
+        return;
+    }
+    let d = desk().unwrap();
+    let pid = a_player(6);
+    let rect = (column(), -16000, 300, 100);
+    let (x, y, ..) = rect;
+    let win = a_window(&d, rect, pid, MAIN_TITLE);
+    let here = d.workspace();
+    let mut him = Surface::new().unwrap();
+    him.player(pid);
+    let spot = Spot {
+        id: "main",
+        rect,
+        at: (x + 10, y + UNDERFOOT),
+    };
+    let put = |on: u32, as_state: u32| {
+        set(&d, win, d.atoms._NET_WM_DESKTOP, &[on]);
+        state(&d, win, as_state);
+    };
+    put(here, 1);
+    assert_eq!(him.look(&spot), EMPTY);
+    put(here + 1, 3);
+    assert_eq!(him.look(&spot), MINIMISED, "he was on it: he goes with it");
+    put(here, 1);
+    assert_eq!(him.look(&spot), EMPTY, "back");
+    // Off it a while, and dropped where it is on the other workspace.
+    put(here + 1, 3);
+    him.perch.as_mut().unwrap().looked -= BEEN_OFF * 2;
+    assert_eq!(him.look(&spot), COVERED, "there is nothing under him here");
+    assert_eq!(him.look(&spot), COVERED);
+    put(u32::MAX, 1);
+    assert_eq!(him.look(&spot), EMPTY, "on every workspace");
+}
+
+#[test]
+fn hidden_in_the_hand_he_is_told_he_is_let_go() {
+    if !have_x() {
+        return;
+    }
+    let mut him = Surface::new().unwrap();
+    him.present(&picture(&["#"]), column(), -13000).unwrap();
+    him.pressed = true;
+    him.hide();
+    assert_eq!(him.hands(), [Hand::Cancel]);
+    assert_eq!(him.hands(), [], "once");
+}
+
+fn on_his_window(d: &Desk, him: &Surface, img: &Bgra) -> Vec<u8> {
+    let (w, h) = (img.w as u16, img.h as u16);
+    d.conn
+        .get_image(ImageFormat::Z_PIXMAP, him.win, 0, 0, w, h, u32::MAX)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .data
 }
 
 #[test]
@@ -338,32 +455,29 @@ fn he_is_drawn_as_he_is_and_catches_the_pointer_only_there() {
             .flat_map(|i| [i as u8, (i >> 8) as u8, 7, 255])
             .collect(),
     };
-    for (img, at) in [(&small, (-15000, -15000)), (&large, (-15000, -14000))] {
+    // Kept whole off the screen, as a desktop that composites keeps every
+    // window, so what is read back below is his window and not the screen.
+    d.conn
+        .composite_redirect_window(him.win, Redirect::AUTOMATIC)
+        .unwrap()
+        .check()
+        .unwrap();
+    for (img, at) in [(&small, (column(), -15000)), (&large, (column(), -14000))] {
         him.present(img, at.0, at.1).unwrap();
-        d.conn.sync().unwrap();
         let g = d.conn.get_geometry(him.win).unwrap().reply().unwrap();
         assert_eq!((g.x as i32, g.y as i32, g.depth), (at.0, at.1, 32));
         assert_eq!((g.width as u32, g.height as u32), (img.w, img.h));
-        let (pixmap, _) = him.drawn.as_ref().unwrap();
-        let got = d
-            .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                *pixmap,
-                0,
-                0,
-                img.w as u16,
-                img.h as u16,
-                u32::MAX,
-            )
-            .unwrap()
-            .reply()
-            .unwrap();
-        assert!(got.data == img.px, "the server has other pixels");
+        assert!(on_his_window(&d, &him, img) == img.px, "as he is drawn");
+        // Wiped, and put back when X asks.
+        d.conn.clear_area(true, him.win, 0, 0, 0, 0).unwrap();
+        d.conn.sync().unwrap();
+        assert!(on_his_window(&d, &him, img) != img.px, "wiped");
+        him.hands();
+        assert!(on_his_window(&d, &him, img) == img.px, "put back");
     }
-    him.present(&small, -15000, -15000).unwrap();
+    him.present(&small, column(), -15000).unwrap();
     d.conn.sync().unwrap();
-    let hit = |x, y| d.window_at((-15000 + x, -15000 + y)) == Some(him.win);
+    let hit = |x, y| d.window_at((column() + x, -15000 + y)) == Some(him.win);
     assert!(hit(1, 1), "his fur");
     assert!(hit(2, 2), "a pixel that only just shows");
     assert!(!hit(0, 0), "an empty corner");

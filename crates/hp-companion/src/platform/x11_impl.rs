@@ -32,8 +32,8 @@ use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ButtonIndex, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc,
     ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    ImageFormat, KeyButMask, MapState, Pixmap, PropMode, Rectangle, StackMode, VisualClass,
-    Visualid, Window, WindowClass,
+    ImageFormat, MapState, Pixmap, PropMode, Rectangle, StackMode, VisualClass, Visualid, Window,
+    WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -51,8 +51,14 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// How far (physical pixels, each edge) a window's own rectangle may be from
 /// the layout's and still be the one it describes: rounding, no more.
 const SLACK: i32 = 4;
-/// How long a window that has just left the screen is given to turn out to be
-/// one Main's minimise took with it. The player hides it and minimises Main in
+/// Not looked at for this long, a window found for his perch is not the one he
+/// is on now, though it is where it was: he has been off it and is back.
+const BEEN_OFF: Duration = Duration::from_secs(1);
+/// The windows Main's minimise hides, having no taskbar button to go to
+/// (D182). Any other that leaves the screen was closed, or put in the tray.
+const HIDDEN_WITH_MAIN: [&str; 2] = ["eq", "playlist"];
+/// How long one of those that has just left the screen is given to turn out to
+/// have gone with Main. The player hides it and minimises Main in
 /// one go; Mutter marks Main minimised a few milliseconds later.
 const GOING_DOWN: Duration = Duration::from_millis(150);
 /// Main's title, which the player gives it and nothing changes (`wm.rs`).
@@ -66,6 +72,7 @@ x11rb::atom_manager! {
         _NET_WM_PID,
         _NET_WM_STATE,
         _NET_WM_STATE_ABOVE,
+        _NET_WM_STATE_HIDDEN,
         _NET_WM_DESKTOP,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_DOCK,
@@ -139,18 +146,29 @@ impl Desk {
         Some(attrs.map_state == MapState::VIEWABLE)
     }
 
-    /// ICCCM: `WM_STATE` is IconicState (3). Not the map state, since Mutter
-    /// keeps a minimised X window mapped.
-    fn iconic(&self, w: Window) -> bool {
-        self.number(w, self.atoms.WM_STATE) == Some(3)
+    /// Whether the window is minimised, wherever it is. Not by its map state,
+    /// since Mutter keeps a minimised X window mapped. By ICCCM's `WM_STATE`,
+    /// IconicState (3), but Mutter says that of a window on a workspace that
+    /// is not showing as well; EWMH's word for the one and not the other is
+    /// `_NET_WM_STATE_HIDDEN`.
+    fn minimised(&self, w: Window) -> bool {
+        self.numbers(w, self.atoms._NET_WM_STATE)
+            .contains(&self.atoms._NET_WM_STATE_HIDDEN)
+            || (self.number(w, self.atoms.WM_STATE) == Some(3) && !self.elsewhere(w))
     }
 
     /// Whether the window is on a workspace that is not the one showing. One
-    /// on every workspace says so with the largest number there is.
+    /// on every workspace says so with the largest number there is. Mutter
+    /// does not say which is showing until it first changes, and starts on
+    /// the first.
     fn elsewhere(&self, w: Window) -> bool {
         let on = self.number(w, self.atoms._NET_WM_DESKTOP);
-        let now = self.number(self.root, self.atoms._NET_CURRENT_DESKTOP);
-        matches!((on, now), (Some(on), Some(now)) if on != u32::MAX && on != now)
+        on.is_some_and(|on| on != u32::MAX && on != self.workspace())
+    }
+
+    fn workspace(&self) -> u32 {
+        self.number(self.root, self.atoms._NET_CURRENT_DESKTOP)
+            .unwrap_or(0)
     }
 
     fn children(&self, w: Window) -> Vec<Window> {
@@ -262,7 +280,7 @@ impl Desk {
     fn player_window(&self, pid: u32, rect: (i32, i32, i32, i32)) -> Option<Window> {
         self.windows_of(pid)
             .into_iter()
-            .filter(|w| self.viewable(*w) == Some(true) && !self.iconic(*w))
+            .filter(|w| self.viewable(*w) == Some(true) && !self.minimised(*w))
             .filter_map(|w| Some((off_by(self.rect_of(w)?, rect)?, w)))
             .min_by_key(|(off, _)| *off)
             .map(|(_, w)| w)
@@ -274,7 +292,7 @@ impl Desk {
     fn main_is_down(&self, pid: u32) -> bool {
         self.windows_of(pid)
             .into_iter()
-            .any(|w| self.title(w) == MAIN_TITLE.as_bytes() && self.iconic(w))
+            .any(|w| self.title(w) == MAIN_TITLE.as_bytes() && self.minimised(w))
     }
 }
 
@@ -343,6 +361,8 @@ pub struct Surface {
     shown: bool,
     /// The button is down on him.
     pressed: bool,
+    /// It was when he was hidden, and he has still to be told he is let go.
+    dropped: bool,
     /// The player's process: its windows are the ones he stands on.
     player: Option<u32>,
     /// The player's window found for his perch, kept while he is on it.
@@ -358,7 +378,11 @@ struct Found {
     top: Option<Window>,
     /// It was on screen when last looked at.
     up: bool,
+    /// It has been on the workspace that is showing since he got on it.
+    here: bool,
+    /// When it was found, and when it was last looked at.
     at: Instant,
+    looked: Instant,
 }
 
 /// What a request can come back with: the connection gone, or a refusal.
@@ -414,6 +438,7 @@ impl Surface {
             drawn: None,
             shown: false,
             pressed: false,
+            dropped: false,
             player: None,
             perch: None,
         };
@@ -559,24 +584,23 @@ impl Surface {
             let _ = c.flush();
             self.shown = false;
             // X lets go of the pointer with the window, and says nothing.
-            self.pressed = false;
+            self.dropped = std::mem::take(&mut self.pressed);
         }
     }
 
     /// The pointer on him since the last call.
+    ///
+    /// A release always comes, but not always soon. Under XWayland the desktop
+    /// can take the pointer in the middle of a drag (the overview, a locked
+    /// screen), and X is told that the button is up only once the pointer is
+    /// back over an X window: until then he hangs where he was, and then he is
+    /// dropped there. Nor does X know better if it is asked.
     pub fn hands(&mut self) -> Vec<Hand> {
         let mut heard = Vec::new();
-        self.listen(&mut heard);
-        if self.pressed && !self.still_held() {
-            // Let go, and the release never came: the desktop took the
-            // pointer mid-drag (the overview, a lock screen). Unless it is
-            // here by now, behind the answer.
-            self.listen(&mut heard);
-            if self.pressed {
-                self.pressed = false;
-                heard.push(Hand::Cancel);
-            }
+        if std::mem::take(&mut self.dropped) {
+            heard.push(Hand::Cancel);
         }
+        self.listen(&mut heard);
         heard
     }
 
@@ -608,15 +632,6 @@ impl Surface {
         }
     }
 
-    fn still_held(&self) -> bool {
-        self.desk
-            .conn
-            .query_pointer(self.desk.root)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some_and(|p| p.mask.contains(KeyButMask::BUTTON1))
-    }
-
     /// The player's process, from the socket. A new one is a new player, with
     /// new windows.
     pub fn player(&mut self, pid: u32) {
@@ -631,37 +646,47 @@ impl Surface {
     /// under his feet. Nothing, when that window cannot be found.
     ///
     /// A window on a workspace that is not showing is off the screen without
-    /// having gone, so he goes with it as if it were minimised, and is back
-    /// where he stood when the workspace is. On the floor he is his own, and
-    /// on every workspace (D168).
+    /// having gone. If the person went to another workspace while he was on
+    /// it, he goes with it as if it were minimised, and is back where he stood
+    /// when they are. If it was on another when he got there, falling past an
+    /// edge the layout has and the screen does not, he is standing on nothing.
+    /// On the floor he is his own, and on every workspace (D168).
     pub fn look(&mut self, spot: &Spot) -> Seen {
         let gone = Seen {
             covered: false,
             minimised: true,
         };
+        let nothing = Seen {
+            covered: true,
+            minimised: false,
+        };
         let Some(perch) = self.perch_window(spot) else {
             return Seen::default();
         };
         let d = self.desk.clone();
-        if d.iconic(perch) || d.elsewhere(perch) {
+        let Some(f) = &mut self.perch else {
+            return Seen::default();
+        };
+        if d.minimised(perch) {
             return gone;
         }
+        if d.elsewhere(perch) {
+            return if f.here { gone } else { nothing };
+        }
+        f.here = true;
         let up = d.viewable(perch) == Some(true);
-        let was_up = match &mut self.perch {
-            Some(f) => std::mem::replace(&mut f.up, up),
-            None => false,
-        };
+        let was_up = std::mem::replace(&mut f.up, up);
         if !up {
-            let down = self.went_down_with_main(was_up);
-            return if down { gone } else { Seen::default() };
+            let with_main = HIDDEN_WITH_MAIN.contains(&spot.id) && self.went_down_with_main(was_up);
+            return if with_main { gone } else { Seen::default() };
         }
         let Some(top) = d.window_at(spot.at) else {
             return Seen::default();
         };
-        Seen {
-            covered: top != self.win && !self.is_perch(perch, top) && !d.pinned(top),
-            minimised: false,
+        if top == self.win || self.is_perch(perch, top) || d.pinned(top) {
+            return Seen::default();
         }
+        nothing
     }
 
     /// Whether his window, which is off the screen, went with Main's minimise
@@ -701,8 +726,9 @@ impl Surface {
     /// The player's window for `spot`, found once while he is on it and kept.
     /// Only one that is up is found, which it is when he lands on it.
     fn perch_window(&mut self, spot: &Spot) -> Option<Window> {
-        if let Some(f) = &self.perch {
-            if f.id == spot.id && f.rect == spot.rect {
+        if let Some(f) = &mut self.perch {
+            let off = std::mem::replace(&mut f.looked, Instant::now()).elapsed() > BEEN_OFF;
+            if f.id == spot.id && f.rect == spot.rect && !off {
                 match f.win {
                     Some(w) if self.desk.viewable(w).is_some() => return Some(w),
                     None if f.at.elapsed() < LOOK_AGAIN => return None,
@@ -719,7 +745,9 @@ impl Surface {
             win,
             top: None,
             up: win.is_some(),
+            here: false,
             at: Instant::now(),
+            looked: Instant::now(),
         });
         win
     }
@@ -750,9 +778,7 @@ impl Desk {
     /// both and says nothing about the bars on either; so it cuts only the
     /// first monitor.
     fn work_areas(&self) -> Vec<Rect> {
-        let now = self
-            .number(self.root, self.atoms._NET_CURRENT_DESKTOP)
-            .unwrap_or(0);
+        let now = self.workspace();
         let per_monitor = self
             .conn
             .intern_atom(true, format!("_GTK_WORKAREAS_D{now}").as_bytes())

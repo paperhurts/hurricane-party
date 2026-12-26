@@ -164,7 +164,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/hp-control/Cargo.toml
       # Under Xvfb: without an X server the tests of his window have nothing to
-      # make one on, say so, and pass.
+      # make one on, say so, and pass. -noreset, since it would otherwise start
+      # over when one test's connection closes, under another's that is opening.
       - name: cargo test (hp-companion)
         if: ${{ !cancelled() }}
-        run: xvfb-run -a cargo test --manifest-path crates/hp-companion/Cargo.toml
+        run: xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" cargo test --manifest-path crates/hp-companion/Cargo.toml

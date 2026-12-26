@@ -40,6 +40,10 @@ windows = { version = "0.61", features = [
 x11rb = { version = "0.13", features = ["shape", "randr", "cursor"] }
 libc = "0.2"
 
+# To read his window back in a test.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13", features = ["composite"] }
+
 # Warnings are errors, as in the app and hp-control. Not a workspace member, so
 # it gets its own fmt, clippy and test in /land and CI.
 [lints.rust]
