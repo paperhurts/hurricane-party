@@ -713,7 +713,7 @@
       class:lit={uiPlaying}
       onpointerdown={eat}
       onclick={uiToggle}
-      title={uiPlaying ? "Pause" : "Play"}>{uiPlaying ? "‖" : "▶"}</button
+      title={uiPlaying ? "Pause" : "Play"}>{#if uiPlaying}<i class="bars"></i>{:else}▶{/if}</button
     >
     <button class="sb" onpointerdown={eat} onclick={() => step(1)} title="Next">▶▶</button>
     <span class="sep"></span>

@@ -91,7 +91,7 @@
   // Two different things, kept apart on purpose. `current` is this window's
   // cursor: the row the user last played, audio or video, and the one next
   // and prev step from. `nowId` is which audio track Main holds and whether
-  // it is sounding, for the row's ‖ glyph. Merging them is how skipping onto
+  // it is sounding, for the row's pause bars. Merging them is how skipping onto
   // a video got stuck: Main paused, reported the MP3, and the cursor snapped
   // back to it.
   let current = $state<MediaRow | null>(null);
@@ -2377,7 +2377,9 @@
           {:else if t.kind === "video"}
             <button class="play" onclick={() => playFromView(t)}>▣</button>
           {:else if nowId === t.id}
-            <button class="play" onclick={toggle}>{isPlaying ? "‖" : "▶"}</button>
+            <button class="play" onclick={toggle} aria-label={isPlaying ? "Pause" : "Play"}
+              >{#if isPlaying}<i class="bars"></i>{:else}▶{/if}</button
+            >
           {:else}
             <button class="play" onclick={() => playFromView(t)}>▶</button>
           {/if}
@@ -2647,6 +2649,10 @@
      row was most of what made the list look like a control panel. */
   .play { padding: 1px 5px; font-size: 11px; border-color: transparent;
           color: color-mix(in srgb, var(--text) 40%, transparent); }
+  /* Pause, drawn as the mini-player's is (#264), in the eleven pixels the play
+     glyph takes, so the title beside it stays put when the row starts. */
+  .play .bars { display: inline-block; box-sizing: border-box; width: 7px; height: 8px; margin: 0 2px;
+                border: solid currentColor; border-width: 0 2px; pointer-events: none; }
   .tracks li:hover .play:not(:disabled) { color: var(--accent); }
   .mini { padding: 1px 7px; font-size: 11px; border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
   .mini.ghost { border-color: transparent; color: color-mix(in srgb, var(--text) 55%, transparent); }
