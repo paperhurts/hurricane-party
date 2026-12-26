@@ -637,6 +637,12 @@ async fn set_download_dir(app: AppHandle, path: String) -> Result<DownloadDir, S
 #[tauri::command]
 async fn open_library_folder(app: AppHandle) -> Result<(), String> {
     let dir = pipeline::library_root(&app).map_err(|e| e.to_string())?;
+    show_folder(&app, dir).await
+}
+
+/// Open one of the app's own folders in Explorer. Never a command itself: the
+/// commands that use it each say which folder, and none takes one from a page.
+async fn show_folder(app: &AppHandle, dir: std::path::PathBuf) -> Result<(), String> {
     let path = dir.to_string_lossy().into_owned();
     if !off_the_windows(move || drives::here(&path, None))
         .await
@@ -1979,6 +1985,21 @@ fn list_companions(app: AppHandle) -> Vec<packs::PackInfo> {
     all
 }
 
+/// Open the folder the imported companions are kept in. It is not the
+/// `companions` folder beside the exe, which holds the ones that ship: a
+/// person who looked for theirs in there took them for lost. Before the first
+/// import there is no folder yet, so it is made, as an import would.
+#[tauri::command]
+async fn open_companions_folder(app: AppHandle) -> Result<(), String> {
+    let dir = companions_dir(&app);
+    let made = dir.clone();
+    off_the_windows(move || std::fs::create_dir_all(&made))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    show_folder(&app, dir).await
+}
+
 #[tauri::command]
 fn get_companion_pick(app: AppHandle) -> String {
     let state = app.state::<Db>();
@@ -2462,6 +2483,7 @@ pub fn run() {
             get_companion,
             set_companion,
             list_companions,
+            open_companions_folder,
             get_companion_pick,
             set_companion_pick,
             remove_companion,
