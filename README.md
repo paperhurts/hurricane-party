@@ -54,6 +54,7 @@ GDK_BACKEND=x11 ./target/debug/hurricane-party
 
 For its icon in the dock and a place in the app grid, `tools/desktop-entry.sh` writes a
 `.desktop` file for this user that starts that build (`--remove` takes it away; #268).
+While it is there, the app grid starts that build and not an installed one.
 
 | Sidecar | Why | Decision |
 |---|---|---|
@@ -74,10 +75,25 @@ the three that ship; the ones you import are in
 Windows 11 already has the WebView2 runtime. The first run trips SmartScreen because the
 exe is not signed: *More info*, then *Run anyway*.
 
+**On Linux:** from the first release after v1.5.3, the
+[latest release](https://github.com/paperhurts/hurricane-party/releases/latest) also has
+`hurricane-party-linux.deb`, for Ubuntu 24.04 or newer on an Intel or AMD PC (D239). Close
+the player if it is running, open a terminal in the folder the file is in, and:
+
+```sh
+sudo apt install ./hurricane-party-linux.deb
+```
+
+apt fetches the system libraries it needs, so be online for that. Then start it from the
+app grid. A newer file installs over an older one the same way, and
+`sudo apt remove hurricane-party` takes the program away. Neither touches your library,
+skins or companions, which are in `~/.local/share/dev.paperhurts.hurricane-party`.
+
 **To test a branch:** the `release-exe` workflow (Actions tab → *Run workflow* on the
-branch) builds the same zip and uploads it as an artifact, which needs a GitHub login
-and expires after 14 days. Pushing a `v*` tag runs it too and publishes the result as a
-Release with the stable asset name the download page links to (#66).
+branch) builds the same zip and `.deb` and uploads them as artifacts, which need a GitHub
+login and expire after 14 days. It also installs the `.deb` on two versions of Ubuntu,
+plays downloads with it and removes it again. Pushing a `v*` tag runs it too and publishes
+the result as a Release with the stable asset names the download page links to (#66).
 
 ## Commands
 
@@ -95,6 +111,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\purricane-sheet.ps1   
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-test-wsz.ps1  # a synthetic classic .wsz with every sprite labelled, for testing the importer
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-odd-imports.ps1  # the odd skins and companions an importer must refuse or take, into .sid/, and what each should do (D207)
 pnpm tauri build --no-bundle                                # release binary, no installer
+tools/build-deb.sh                                          # Linux: pack a release build into the .deb (its first lines have the steps)
+python3 tools/test-deb.py                                   # Linux: use the installed .deb on a hidden screen, as release-exe does
 
 cargo test --manifest-path src-tauri/Cargo.toml --lib               # app tests
 cargo test --manifest-path crates/hp-control/Cargo.toml             # protocol tests
@@ -143,7 +161,7 @@ the two remaining Claude Code commands, are in `CLAUDE.md`.
 | `skins/purricane/` | The skin the Purricane theme wears, laid out from the designer's screens (D132) |
 | `docs/` | Specs. `decisions.md` wins over everything |
 | `design/screens/` | Claude Design prototypes. **Visual reference only** — the prototype is not the spec |
-| `tools/` | Prerequisite check, sidecar fetch, dev launcher, git hooks, control-pipe and viz harnesses, screenshot and real-input helpers, the Eyewall sheet generator, a test `.wsz` maker, icon background remover, companion sheet packer |
+| `tools/` | Prerequisite check, sidecar fetch, dev launcher, git hooks, control-pipe and viz harnesses, screenshot and real-input helpers, the Eyewall sheet generator, a test `.wsz` maker, icon background remover, companion sheet packer, the Linux package and its test |
 | `design/icon/` | The capybara. Icon source and README art |
 | `.github/` | CI, the on-demand release build, issue and PR templates |
 | `.claude/` | Claude Code skills, hooks, and agents for the workflow in `CLAUDE.md` |
@@ -152,7 +170,8 @@ the two remaining Claude Code commands, are in `CLAUDE.md`.
 Data lives in `%APPDATA%\dev.paperhurts.hurricane-party\` — `hurricane-party.db`,
 the `.lock` beside it that keeps a second player off it (D217), `library/`,
 `skins/` (every skin imported or made), and `cookies.txt` once you have
-exported one from a browser (D113). Deleting that directory is a clean reset.
+exported one from a browser (D113). On Linux it is
+`~/.local/share/dev.paperhurts.hurricane-party/`. Deleting that directory is a clean reset.
 
 ## Where the project is
 
