@@ -600,6 +600,9 @@ body {
   box-sizing: border-box;
   border: solid currentColor;
   border-width: 0 2px;
+  /* The press is the button's. These go when the song stops, and a press on
+   * something gone before it is let go is no click at all. */
+  pointer-events: none;
 }
 .shade .sb:hover {
   color: var(--accent);

@@ -2652,7 +2652,7 @@
   /* Pause, drawn as the mini-player's is (#264), in the eleven pixels the play
      glyph takes, so the title beside it stays put when the row starts. */
   .play .bars { display: inline-block; box-sizing: border-box; width: 7px; height: 8px; margin: 0 2px;
-                border: solid currentColor; border-width: 0 2px; }
+                border: solid currentColor; border-width: 0 2px; pointer-events: none; }
   .tracks li:hover .play:not(:disabled) { color: var(--accent); }
   .mini { padding: 1px 7px; font-size: 11px; border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
   .mini.ghost { border-color: transparent; color: color-mix(in srgb, var(--text) 55%, transparent); }

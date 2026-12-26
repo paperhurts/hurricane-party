@@ -200,6 +200,31 @@ mod tests {
     }
 
     #[test]
+    fn smoothing_leans_on_the_nearer_pixel_and_no_colour_outshines_its_alpha() {
+        // White, black, white at half strength, then nothing.
+        let c = Rgba {
+            w: 4,
+            h: 1,
+            px: [
+                [255, 255, 255, 255],
+                [0, 0, 0, 255],
+                [255, 255, 255, 128],
+                [0; 4],
+            ]
+            .concat(),
+        };
+        let b = render(&c, Fit::Smooth(8, 1), false);
+        let (blue, alpha): (Vec<u8>, Vec<u8>) = b.px.chunks_exact(4).map(|p| (p[0], p[3])).unzip();
+        assert!(blue[0] > 250 && blue[1] > 150, "white: {blue:?}");
+        assert!(blue[2] < 100 && blue[3] < 60, "black: {blue:?}");
+        assert!(alpha[2] > 250 && alpha[7] < 10, "solid to clear: {alpha:?}");
+        assert!(
+            blue.iter().zip(&alpha).all(|(b, a)| b <= a),
+            "{blue:?} over {alpha:?}"
+        );
+    }
+
+    #[test]
     fn a_smoothed_flip_is_the_mirror_of_the_smoothed_picture() {
         let c = Rgba {
             w: 4,

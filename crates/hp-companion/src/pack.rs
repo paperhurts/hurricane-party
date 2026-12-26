@@ -347,10 +347,15 @@ fn decode(bytes: &[u8], max: u32) -> Result<Rgba, String> {
 }
 
 /// Whether `big` is `small` with every pixel doubled, as pixel art's twin is.
-/// The colour under a fully transparent pixel is nobody's business.
+/// It may sit one pixel to either side: the importer centres a pose on each
+/// sheet by itself, and half a pixel on one is a whole one on the other
+/// (D165). The colour under a fully transparent pixel is nobody's business.
 fn is_doubled(small: &Rgba, big: &Rgba) -> bool {
-    let at = |c: &Rgba, x: u32, y: u32| {
-        let i = ((y * c.w + x) * 4) as usize;
+    let at = |c: &Rgba, x: i64, y: u32| {
+        if x < 0 || x >= c.w as i64 {
+            return [0; 4];
+        }
+        let i = ((y * c.w + x as u32) * 4) as usize;
         let p = [c.px[i], c.px[i + 1], c.px[i + 2], c.px[i + 3]];
         if p[3] == 0 {
             [0; 4]
@@ -358,7 +363,11 @@ fn is_doubled(small: &Rgba, big: &Rgba) -> bool {
             p
         }
     };
-    (0..big.h).all(|y| (0..big.w).all(|x| at(big, x, y) == at(small, x / 2, y / 2)))
+    [0, -1, 1].into_iter().any(|aside| {
+        (0..big.h).all(|y| {
+            (0..big.w as i64).all(|x| at(big, x, y) == at(small, (x - aside).div_euclid(2), y / 2))
+        })
+    })
 }
 
 fn cut(sheet: &Rgba, x: u32, y: u32, w: u32, h: u32) -> Rgba {
@@ -536,6 +545,49 @@ pub(crate) mod tests {
         let p =
             Pack::parse_with_2x(&manifest(IDLE), &sheet(8, 1, 4), Some(&touched(8, 8, 5))).unwrap();
         assert_eq!(p.cell_for(0, 3).1, Fit::Whole(3));
+    }
+
+    /// A 6 x 6 cell with a pose two pixels wide in it, and that cell doubled
+    /// with the pose moved `aside` pixels.
+    fn pose_and_twin(aside: i64) -> (Rgba, Rgba) {
+        let draw = |side: i64, on: &dyn Fn(i64) -> Option<i64>| Rgba {
+            w: side as u32,
+            h: side as u32,
+            px: (0..side * side)
+                .flat_map(|i| match on(i % side) {
+                    Some(n) => [60 * n as u8, 50, 7, 255],
+                    None => [0; 4],
+                })
+                .collect(),
+        };
+        let pose = |x: i64| (2..4).contains(&x).then_some(x);
+        (
+            draw(6, &pose),
+            draw(12, &|x| pose((x - aside).div_euclid(2))),
+        )
+    }
+
+    #[test]
+    fn pixel_art_whose_twin_sits_a_pixel_aside_is_still_pixel_art() {
+        for (aside, doubled) in [(0, true), (-1, true), (1, true), (2, false), (-2, false)] {
+            let (small, big) = pose_and_twin(aside);
+            assert_eq!(is_doubled(&small, &big), doubled, "moved {aside}");
+        }
+    }
+
+    #[test]
+    fn a_painting_in_a_cell_that_is_not_square_keeps_its_shape() {
+        // Eight cells of 4 x 2, with one pixel of the twin's first cell lit.
+        let json = manifest(IDLE)
+            .replace("[4,4]", "[4,2]")
+            .replace("[2,3]", "[2,1]");
+        let top = |png: &[u8], h: u32| {
+            let s = decode(png, MAX_SHEET_SIDE).unwrap();
+            encode(s.w, h, &s.px[..(s.w * h * 4) as usize])
+        };
+        let (small, big) = (top(&sheet(8, 1, 4), 2), top(&touched(8, 8, 0), 4));
+        let p = Pack::parse_with_2x(&json, &small, Some(&big)).unwrap();
+        assert_eq!(p.cell_for(0, 3).1, Fit::Smooth(12, 6));
     }
 
     #[test]
