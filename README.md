@@ -89,7 +89,6 @@ app grid. A newer file installs over an older one the same way; delete the old f
 you download it, or the browser gives the new one another name. `sudo apt remove
 hurricane-party` takes the program away. Neither touches your library, skins or companions,
 which are in `~/.local/share/dev.paperhurts.hurricane-party`.
-The companions do not appear on Linux yet (#187).
 
 **To test a branch:** the `release-exe` workflow (Actions tab → *Run workflow* on the
 branch) builds the same zip and `.deb` and uploads them as artifacts, which need a GitHub
