@@ -1,7 +1,6 @@
-# Gates on every pull request and on main. Windows is the shipping platform;
-# Linux, under XWayland, is being ported (D181, D182), and its job gates every
-# crate there so the port cannot quietly stop compiling. The frontend is the
-# same on both, so only Windows checks it.
+# Gates on every pull request and on main. Windows and Linux (under XWayland,
+# D181, D239) both ship, and each has a job that gates every crate. The
+# frontend is the same on both, so only Windows checks it.
 #
 # These are exactly the gates /land runs locally, and they agree by construction:
 # warnings are errors through [lints] in each Cargo.toml, and the compiler is

@@ -502,6 +502,6 @@ Get to v0.1 in a weekend. Everything after that is incremental and shippable.
 
 All three original questions here are resolved. Kept with their answers because the reasoning is load-bearing:
 
-1. ~~Windows-only, or MINERVA + laptop + anything else?~~ → **O7.** Windows first; keep the code portable, don't test elsewhere until needed. Note this got more expensive with D25 — sidecar bundling is per-platform and there are now three of them.
+1. ~~Windows only, or other systems too?~~ → **O7, then D181.** Windows first through v1.5; Linux ships from v1.6 (D239); macOS is what is left of #187. Sidecar bundling is per platform, and there are three of them (D25).
 2. ~~Single library folder, or multiple roots?~~ → **O8, and D28 for the consequence.** Many roots from day one, and `media` stores `(root_id, relpath)` so a drive returning under a different letter doesn't orphan the library.
-3. ~~Does Rowan get his own playlists?~~ → **O9.** Skip the feature, carry `profile_id` on `playlists`, `play_history`, and `jobs` defaulting to 1.
+3. ~~Does each person get their own playlists?~~ → **O9.** Skip the feature, carry `profile_id` on `playlists`, `play_history`, and `jobs` defaulting to 1.

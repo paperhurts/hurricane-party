@@ -323,7 +323,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" hurricane-party-windows.zip linux/hurricane-party-linux.deb \
             --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
 
-      # The download page prints the version and the zip size of the latest
+      # The download page prints the version and the sizes of the latest
       # release, and pages.yml only runs on its own paths, so a new release
       # used to need a hand-run of it afterwards. Ask for one here instead:
       # workflow_dispatch is one of the two events GITHUB_TOKEN may raise.

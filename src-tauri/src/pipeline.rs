@@ -4650,7 +4650,7 @@ mod tests {
     #[test]
     fn firefox_profiles_are_read_from_their_ini_on_either_platform() {
         let ini = "[Install4F96D1932A9F858E]\nDefault=9r8szp9h.default\n\n[Profile1]\nName=work\nIsRelative=0\nPath=/srv/ff/work\n\n[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/9r8szp9h.default\nDefault=1\n\n[General]\nVersion=2\n";
-        let root = Path::new("/home/sid/snap/firefox/common/.mozilla/firefox");
+        let root = Path::new("/home/me/snap/firefox/common/.mozilla/firefox");
         let got = profiles_in(ini, root);
         assert_eq!(
             got,

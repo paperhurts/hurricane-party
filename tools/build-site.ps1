@@ -2,11 +2,11 @@
     build-site.ps1 - build the download page (#66) into site/dist/ for GitHub Pages.
 
       powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-site.ps1
-      powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-site.ps1 -SizeMb 103
+      powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-site.ps1 -SizeMb 138 -DebMb 126
 
-    Fills site/index.html's {{tokens}}, {{version}} and {{size}} from
-    design/tokens.json, package.json and the -SizeMb you pass (the Pages
-    workflow reads it from the latest release), resizes the capybara PNGs from
+    Fills site/index.html's {{tokens}}, {{version}}, {{size}} and {{debsize}}
+    from design/tokens.json, package.json and the -SizeMb and -DebMb you pass
+    (the Pages workflow reads both from the latest release), resizes the capybara PNGs from
     design/icon/ to a web width (the sources are 1254 px and 1-3 MB each; the
     page would weigh 10 MB), copies site/shots/, and writes a .nojekyll so
     Pages serves the folder as-is.
@@ -18,6 +18,7 @@
 #>
 param(
     [int]$SizeMb = 0,
+    [int]$DebMb = 0,
     [string]$Version = "",
     [int]$ImageWidth = 720
 )
@@ -37,7 +38,8 @@ if (-not $Version) {
     $pkg = Get-Content (Join-Path $root "package.json") -Raw -Encoding UTF8 | ConvertFrom-Json
     $Version = "v" + $pkg.version
 }
-$sizeLabel = if ($SizeMb -gt 0) { "$SizeMb MB" } else { "about 100 MB" }
+$sizeLabel = if ($SizeMb -gt 0) { "$SizeMb MB" } else { "about 130 MB" }
+$debLabel = if ($DebMb -gt 0) { "$DebMb MB" } else { "about 130 MB" }
 
 # ---- html ---------------------------------------------------------------------
 
@@ -47,7 +49,7 @@ New-Item -ItemType Directory -Force (Join-Path $dist "shots") | Out-Null
 # index.html and 404.html are both templates; Pages serves 404.html itself.
 foreach ($page in "index.html", "404.html") {
     $html = Get-Content (Join-Path $site $page) -Raw -Encoding UTF8
-    $html = $html.Replace("{{tokens}}", $cssVars).Replace("{{version}}", $Version).Replace("{{size}}", $sizeLabel)
+    $html = $html.Replace("{{tokens}}", $cssVars).Replace("{{version}}", $Version).Replace("{{size}}", $sizeLabel).Replace("{{debsize}}", $debLabel)
     if ($html -match "\{\{[a-z]+\}\}") { throw "unfilled field in site/${page}: $($Matches[0])" }
     [System.IO.File]::WriteAllText((Join-Path $dist $page), $html, (New-Object System.Text.UTF8Encoding $false))
 }
@@ -165,7 +167,7 @@ function Build-Social([string]$Out) {
 
         # The dot as a code point: PowerShell 5.1 reads this file as ANSI, and
         # a literal middle dot comes out as two characters.
-        $g.DrawString(("OFFLINE MEDIA PLAYER  {0}  WINDOWS" -f [char]0xB7), $eyebrow, $alert, 72, 150)
+        $g.DrawString(("OFFLINE MEDIA PLAYER  {0}  WINDOWS AND LINUX" -f [char]0xB7), $eyebrow, $alert, 72, 150)
         $g.DrawString("hurricane-", $title, $ink, 60, 185)
         $g.DrawString("party", $title, $ink, 60, 280)
         $g.DrawString("Save YouTube videos and MP3s to disk." + [Environment]::NewLine + "Play them when the internet is down.", $tag, $dim, 72, 400)
