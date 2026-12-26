@@ -2712,7 +2712,8 @@ fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>
 /// Where a shade toggle leaves the group it changed. An unshade grows the
 /// group down, so near the foot of a display it would grow past the work
 /// area. D182: where the window manager confines windows, the group comes
-/// back inside it whole, rather than the window manager pushing one window.
+/// back inside it whole, rather than the window manager pushing one window,
+/// and stays where it is if every window is on a screen (D243).
 /// D198: elsewhere, a group that was wholly inside the work area before an
 /// unshade is wholly inside it after, rising as far as it must; one already
 /// partly outside, which Windows allows, keeps every title bar within reach
@@ -2726,7 +2727,9 @@ fn shade_clamp(
     shaded: bool,
     confine: bool,
 ) -> (Px, Px) {
-    if confine || (!shaded && confine_clamp(before, group, monitors) == (0, 0)) {
+    if confine {
+        back_on_screen(after, group, monitors)
+    } else if !shaded && confine_clamp(before, group, monitors) == (0, 0) {
         confine_clamp(after, group, monitors)
     } else {
         reach_clamp(after, group, monitors, zoom)
@@ -3863,7 +3866,8 @@ pub fn keep_on_home_display(
 /// off the display it was on is made to fit that display (`shrink_playlist`)
 /// and put back on it. D200 leaves a group too tall for its home to go
 /// where it falls, which here may be a taller display next door, or a shorter
-/// one that would take height from it for nothing.
+/// one that would take height from it for nothing. One that does not fit its
+/// home however short the playlist is still goes where it falls, whole.
 fn fit_on_home_display(
     before: &Layout,
     after: &Layout,
@@ -3879,10 +3883,13 @@ fn fit_on_home_display(
         let Some(home) = home_it_left(before, after, &comp, monitors) else {
             continue;
         };
+        let mut fitted = out.clone();
         if let Some(scale) = out.get(&PLAYLIST).map(|r| scale_of(PLAYLIST, r)) {
-            shrink_playlist(&mut out, graph, &comp, shaded, home.work.h, zoom, scale);
+            shrink_playlist(&mut fitted, graph, &comp, shaded, home.work.h, zoom, scale);
         }
-        put_on(&mut out, &comp, home);
+        if put_on(&mut fitted, &comp, home) {
+            out = fitted;
+        }
     }
     out
 }
@@ -3933,16 +3940,17 @@ fn home_it_left(
 }
 
 /// Move the group by the least that puts it wholly inside the display's work
-/// area, if it fits there.
-fn put_on(layout: &mut Layout, comp: &[WindowId], home: MonitorInfo) {
+/// area, if it fits there. False when it does not.
+fn put_on(layout: &mut Layout, comp: &[WindowId], home: MonitorInfo) -> bool {
     let Some(bounds) = bond::bounds(layout, comp) else {
-        return;
+        return false;
     };
     if bounds.w > home.work.w || bounds.h > home.work.h {
-        return;
+        return false;
     }
     let (dx, dy) = contain_translation(bounds, home.work);
     bond::translate_group(layout, comp, dx, dy);
+    true
 }
 
 /// D189: a group that a re-zoom grew off the displays is lifted back on.
@@ -4387,20 +4395,31 @@ fn fit_layout(
     if let Some(scale) = out.get(&PLAYLIST).map(|r| scale_of(PLAYLIST, r)) {
         fit_playlist(&mut out, graph, &group, shaded, monitors, zoom, scale);
     }
-    let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
     for comp in graph.components(&CLASSIC) {
-        // Twice, since the first can bring a group to where it could slide on
-        // to the next display, and there is more room to judge it by. Not at
-        // all once every window is on a screen (D243).
-        for _ in 0..2 {
-            if wholly_on(&out, &comp, &works) {
-                break;
-            }
-            let (dx, dy) = confine_clamp(&out, &comp, monitors);
-            bond::translate_group(&mut out, &comp, dx, dy);
-        }
+        let (dx, dy) = back_on_screen(&out, &comp, monitors);
+        bond::translate_group(&mut out, &comp, dx, dy);
     }
     out
+}
+
+/// D243: the move that brings a group inside the work areas, for a group just
+/// laid out or rolled up or down. None when every window of it is on a screen
+/// already. `confine_clamp` twice, since the first can bring a group to where
+/// it could slide on to the next display, and there is more room to judge it
+/// by.
+fn back_on_screen(layout: &Layout, group: &[WindowId], monitors: &[MonitorInfo]) -> (Px, Px) {
+    let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
+    let mut at = layout.clone();
+    let (mut x, mut y) = (0, 0);
+    for _ in 0..2 {
+        if wholly_on(&at, group, &works) {
+            break;
+        }
+        let (dx, dy) = confine_clamp(&at, group, monitors);
+        bond::translate_group(&mut at, group, dx, dy);
+        (x, y) = (x + dx, y + dy);
+    }
+    (x, y)
 }
 
 /// The scale the playlist's size is in, as `height_for` reads it.
@@ -7143,7 +7162,45 @@ mod tests {
             let (g, m) = (&s.graph, &s.monitors);
             let landed = land_restored(layout.clone(), g, &s.shaded, m, 2.0, true, &|_, _| 1.0);
             assert_eq!(landed, layout, "nor is it at the next launch");
+            for id in [MAIN, EQ] {
+                shade(&mut s, id, true);
+                assert_eq!(s.layout[&PLAYLIST], layout[&PLAYLIST], "{id:?} rolled up");
+                shade(&mut s, id, true);
+                assert_eq!(s.layout, layout, "{id:?} and down again");
+            }
         }
+    }
+
+    /// Main over a long playlist on the shorter of two displays, the EQ docked
+    /// low on the playlist's other side, reaching the taller one. Doubled, the
+    /// EQ keeps the playlist too long for the shorter display, so nothing is
+    /// taken from it for that one: the group goes to the taller, whole.
+    #[test]
+    fn a_doubled_group_too_tall_for_its_display_goes_whole_to_one_it_fits() {
+        let on = |x, w, h| MonitorInfo {
+            rect: Rect::new(x, 0, w, h),
+            scale: 1.0,
+            work: Rect::new(x, 0, w, h),
+        };
+        let mut layout = Layout::new();
+        layout.insert(MAIN, Rect::new(2624, 107, 275, 116));
+        layout.insert(EQ, Rect::new(2349, 600, 275, 116));
+        layout.insert(PLAYLIST, Rect::new(2624, 223, 275, 667));
+        let mut graph = WindowGraph::new();
+        graph.insert(Bond::new(MAIN, PLAYLIST, Edge::Bottom, (2624, 2899)));
+        graph.insert(Bond::new(EQ, PLAYLIST, Edge::Right, (600, 716)));
+        let mut s = WmState {
+            layout,
+            graph,
+            monitors: vec![on(0, 2560, 1440), on(2560, 1920, 1080)],
+            scale: 1.0,
+            ..Default::default()
+        };
+        assert!(bond::violations(&s.graph, &s.layout).is_empty());
+        press_2x(&mut s, true);
+        assert!(bond::violations(&s.graph, &s.layout).is_empty());
+        let works: Vec<Rect> = s.monitors.iter().map(|m| m.work).collect();
+        assert!(wholly_on(&s.layout, &CLASSIC, &works), "{:?}", s.layout);
     }
 
     /// Two displays, one over the other, and a long playlist docked to the
