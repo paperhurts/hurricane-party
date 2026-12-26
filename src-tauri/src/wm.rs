@@ -9657,6 +9657,7 @@ mod tests {
                 assert_eq!(s.layout[&id].y, y, "{id:?} was clicked");
             }
             assert_eq!(s.layout, before);
+            assert_eq!(s.raised, Raised::new(), "nothing is rolled up");
         }
     }
 
@@ -9763,6 +9764,9 @@ mod tests {
         bond::translate_group(&mut s.layout, &CLASSIC, 0, 400);
         let y = s.layout[&MAIN].y;
         rolled(&mut s, &[MAIN], true);
+        assert_eq!(s.layout[&MAIN].y, y);
+        // Nor is it sent down as the playlist goes back without it.
+        rolled(&mut s, &[PLAYLIST], true);
         assert_eq!(s.layout[&MAIN].y, y);
     }
 
