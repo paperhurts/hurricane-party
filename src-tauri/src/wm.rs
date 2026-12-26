@@ -262,9 +262,10 @@ pub struct WmState {
     /// A bool rather than a factor so `Default` is 1x without a custom impl.
     pub double: bool,
     /// D242: what the last re-zoom took out of the playlist to fit it on the
-    /// screen: the height it left, and the steps (D30) there were before. The
-    /// re-zoom back gives them back, if nothing has resized it since.
-    pub zoom_took: Option<(Px, i32)>,
+    /// screen: the steps (D30) it left, and those there were before. The
+    /// re-zoom back gives them back. Forgotten as soon as anything else
+    /// resizes the playlist (D243), a person or another fit.
+    pub zoom_took: Option<(i32, i32)>,
     /// D190: the scale each window's size in `layout` was derived at, where
     /// each display has its own. A re-derive starts from it, never from the
     /// scale the window system reports now: the two differ for as long as a
@@ -481,54 +482,20 @@ pub fn seed_state(app: &AppHandle) -> tauri::Result<()> {
         }
     }
 
-    // D33 again, and the reason the column records a monitor at all: a layout
-    // saved on a display that is no longer attached must not restore into empty
-    // space. Same rigid-translation rescue the display watchdog uses, so a
-    // group that comes back does so with its bonds intact.
-    layout = rescue_layout(&layout, &graph, &monitors);
-    // #101, D88: and a group whose title bars sit off the usable screen, or
-    // under the taskbar, is pulled to where a hand can reach it.
-    layout = keep_layout_in_reach(
-        &layout,
+    layout = land_restored(
+        layout,
         &graph,
+        &shaded,
         &monitors,
         zoom,
         platform::platform().confines_to_work_area(),
+        // D191: a strip, and the playlist's steps, at the scale the window's
+        // size is in.
+        &|id, r| {
+            let corner = monitor_at(&monitors, r.x, r.y).map_or(scale, |m| m.scale);
+            derived_scale_in(&drawn_at, id, corner, per_display)
+        },
     );
-
-    // Re-collapse whatever was left shaded. The stored height is the *unshaded*
-    // one, so this is a fresh collapse from a known-good size rather than a
-    // 14 px rect remembered from last time — which is what keeps a resized
-    // playlist from being lost across a restart.
-    for id in CLASSIC {
-        if !shaded.contains(&id) {
-            continue;
-        }
-        let corner = layout
-            .get(&id)
-            .and_then(|r| monitor_at(&monitors, r.x, r.y))
-            .map(|m| m.scale)
-            .unwrap_or(scale);
-        // D191: the strip at the scale the window's size is in.
-        let at = derived_scale_in(&drawn_at, id, corner, per_display);
-        apply_shade(
-            &mut layout,
-            &graph,
-            id,
-            bond::d40::physical(SHADE_H * zoom, at),
-        );
-    }
-    // D242: a stack saved on a taller display, or before anything fitted it,
-    // is made to fit this one. After the collapse, so what is shaded counts
-    // as the strip it is.
-    if platform::platform().confines_to_work_area() {
-        let corner = layout
-            .get(&PLAYLIST)
-            .and_then(|r| monitor_at(&monitors, r.x, r.y))
-            .map_or(scale, |m| m.scale);
-        let at = derived_scale_in(&drawn_at, PLAYLIST, corner, per_display);
-        layout = fit_layout(&layout, &graph, &shaded, &monitors, zoom, at);
-    }
 
     let state = app.state::<Wm>();
     let mut s = state.0.lock().unwrap();
@@ -544,6 +511,49 @@ pub fn seed_state(app: &AppHandle) -> tauri::Result<()> {
     s.shaded = shaded;
     s.unshaded_h = unshaded_h;
     Ok(())
+}
+
+/// A layout from the database, every window at its unshaded height, brought
+/// onto the displays there are now with what was shaded a strip again.
+/// `scale_of` is the scale a window's size is in.
+fn land_restored(
+    layout: Layout,
+    graph: &WindowGraph,
+    shaded: &BTreeSet<WindowId>,
+    monitors: &[MonitorInfo],
+    zoom: f64,
+    confine: bool,
+    scale_of: &dyn Fn(WindowId, &Rect) -> f64,
+) -> Layout {
+    // D33 again, and the reason the column records a monitor at all: a layout
+    // saved on a display that is no longer attached must not restore into empty
+    // space. Same rigid-translation rescue the display watchdog uses, so a
+    // group that comes back does so with its bonds intact.
+    let mut layout = rescue_layout(&layout, graph, monitors);
+    // #101, D88: and a group whose title bars sit off the usable screen, or
+    // under the taskbar, is pulled to where a hand can reach it. Where windows
+    // are confined that waits for the strips (D243).
+    if !confine {
+        layout = reach_layout(&layout, graph, monitors, zoom);
+    }
+
+    // Re-collapse whatever was left shaded. The stored height is the *unshaded*
+    // one, so this is a fresh collapse from a known-good size rather than a
+    // 14 px rect remembered from last time — which is what keeps a resized
+    // playlist from being lost across a restart.
+    for id in CLASSIC {
+        let Some(r) = layout.get(&id).copied().filter(|_| shaded.contains(&id)) else {
+            continue;
+        };
+        let strip = bond::d40::physical(SHADE_H * zoom, scale_of(id, &r));
+        apply_shade(&mut layout, graph, id, strip);
+    }
+    // D242: a stack saved on a taller display, or before anything fitted it,
+    // is made to fit this one.
+    if confine {
+        layout = fit_layout(&layout, graph, shaded, monitors, zoom, scale_of);
+    }
+    layout
 }
 
 /// D192: the classic windows just built, laid out again for the scale Windows
@@ -1815,9 +1825,11 @@ fn finish_drag(s: &mut WmState, drag: &DragState) -> OwnPlan {
 }
 
 /// D242: a group dropped on a display it is too tall for, where the window
-/// manager confines windows: fitted there, or `None` when it fits. The layout
-/// to push and the windows of the group, all of them, since the window
-/// manager has been moving each on its own for as long as it did not fit.
+/// manager confines windows: fitted there, or `None` when it fits, when every
+/// window of it is on a screen as it is (D243), or when the playlist has
+/// nothing to give that would help. The layout to push and the windows of the
+/// group, all of them, since the window manager has been moving each on its
+/// own for as long as it did not fit.
 fn fit_dropped(s: &mut WmState, grabbed: WindowId) -> Option<(Layout, Vec<WindowId>)> {
     let group = s.graph.component(grabbed);
     let scale = playlist_scale(s);
@@ -1838,6 +1850,7 @@ fn fit_dropped(s: &mut WmState, grabbed: WindowId) -> Option<(Layout, Vec<Window
     bond::translate_group(&mut layout, &group, dx, dy);
     resync_spans(&mut s.graph, &layout);
     s.layout = layout.clone();
+    s.zoom_took = None;
     Some((layout, group))
 }
 
@@ -2060,6 +2073,13 @@ fn follow_scales(
         &|id, _| pair(id).1,
         confine,
     );
+    let layout = if confine {
+        fit_layout(&layout, &graph, &s.shaded, &s.monitors, zoom, &|id, _| {
+            pair(id).1
+        })
+    } else {
+        layout
+    };
     let before = s.layout.clone();
     let grew = |comp: &[WindowId]| {
         comp.iter().any(|id| follow.contains(id))
@@ -2315,6 +2335,7 @@ fn splitter_frame(
     if grows_out(&s.layout, &layout, &touched, &s.monitors, zoom, confine) {
         return None;
     }
+    forget_if_resized(s, &layout);
     s.layout = layout.clone();
     Some((layout, touched))
 }
@@ -2444,6 +2465,7 @@ fn grip_frame(s: &mut WmState, cursor: (Px, Px), confine: bool) -> Option<(Layou
     if grows_out(&s.layout, &layout, &group, &s.monitors, s.zoom(), confine) {
         return None;
     }
+    forget_if_resized(s, &layout);
     s.layout = layout;
     Some((s.layout.clone(), r.id))
 }
@@ -2660,7 +2682,7 @@ fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>
     // it out of the playlist, where windows are confined.
     if confine && !shaded {
         let scale = playlist_scale(s);
-        fit_playlist(
+        let fitted = fit_playlist(
             &mut layout,
             &graph,
             &moved,
@@ -2669,6 +2691,9 @@ fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>
             s.zoom(),
             scale,
         );
+        if fitted {
+            s.zoom_took = None;
+        }
     }
     let (dx, dy) = shade_clamp(
         &s.layout,
@@ -2687,7 +2712,8 @@ fn shade(s: &mut WmState, id: WindowId, confine: bool) -> (Layout, Vec<WindowId>
 /// Where a shade toggle leaves the group it changed. An unshade grows the
 /// group down, so near the foot of a display it would grow past the work
 /// area. D182: where the window manager confines windows, the group comes
-/// back inside it whole, rather than the window manager pushing one window.
+/// back inside it whole, rather than the window manager pushing one window,
+/// and stays where it is if every window is on a screen (D243).
 /// D198: elsewhere, a group that was wholly inside the work area before an
 /// unshade is wholly inside it after, rising as far as it must; one already
 /// partly outside, which Windows allows, keeps every title bar within reach
@@ -2701,7 +2727,9 @@ fn shade_clamp(
     shaded: bool,
     confine: bool,
 ) -> (Px, Px) {
-    if confine || (!shaded && confine_clamp(before, group, monitors) == (0, 0)) {
+    if confine {
+        back_on_screen(after, group, monitors)
+    } else if !shaded && confine_clamp(before, group, monitors) == (0, 0) {
         confine_clamp(after, group, monitors)
     } else {
         reach_clamp(after, group, monitors, zoom)
@@ -3693,9 +3721,12 @@ fn double_state(
 ) -> (Layout, BTreeMap<WindowId, f64>) {
     let (old_zoom, new_zoom) = if on { (1.0, 2.0) } else { (2.0, 1.0) };
     let from = laid_out_at(s, now);
+    // Which display a group is on is asked of what is on the screen, not of
+    // the playlist with its height given back, which never was.
+    let shown = s.layout.clone();
     let had = give_back(s);
     let (targets, layout, (graph, unshaded)) =
-        rezoom_settled(s, &from, now, (old_zoom, new_zoom), confine);
+        rezoom_settled(s, &shown, &from, now, (old_zoom, new_zoom), confine);
     s.unshaded_h.extend(unshaded);
     s.graph = graph;
     s.layout = layout.clone();
@@ -3708,37 +3739,49 @@ fn double_state(
     (layout, targets)
 }
 
-/// D242: the playlist's steps (D30) before a re-zoom, once it has back what
-/// the last one took from it. Only if it is still the height that one left:
-/// a playlist resized since is as the person wants it. Shaded or not, since a
-/// shaded one remembers its height.
-fn give_back(s: &mut WmState) -> Option<i32> {
-    let (zoom, scale) = (s.zoom(), playlist_scale(s));
-    let shaded = s.shaded.contains(&PLAYLIST);
-    let now = if shaded {
+/// The playlist's steps (D30), shaded or not, since a shaded one remembers its
+/// height.
+fn steps_now(s: &WmState) -> Option<i32> {
+    let h = if s.shaded.contains(&PLAYLIST) {
         *s.unshaded_h.get(&PLAYLIST)?
     } else {
         s.layout.get(&PLAYLIST)?.h
     };
-    let Some((_, steps)) = s.zoom_took.take().filter(|(left, _)| *left == now) else {
-        return Some(playlist_steps(now, zoom, scale));
+    Some(playlist_steps(h, s.zoom(), playlist_scale(s)))
+}
+
+/// D243: `to` is about to be the layout. A playlist it resizes is as the
+/// person wants it, and what a re-zoom took from it is not given back.
+fn forget_if_resized(s: &mut WmState, to: &Layout) {
+    if s.layout.get(&PLAYLIST).map(|r| r.h) != to.get(&PLAYLIST).map(|r| r.h) {
+        s.zoom_took = None;
+    }
+}
+
+/// D242: the playlist's steps before a re-zoom, once it has back what the
+/// last one took from it.
+fn give_back(s: &mut WmState) -> Option<i32> {
+    let now = steps_now(s)?;
+    // The steps it left as well as its being remembered: a belt with the
+    // braces of `forget_if_resized`.
+    let Some((_, had)) = s.zoom_took.take().filter(|(left, _)| *left == now) else {
+        return Some(now);
     };
-    let h = playlist_height(steps, zoom, scale);
-    if shaded {
+    let h = playlist_height(had, s.zoom(), playlist_scale(s));
+    if s.shaded.contains(&PLAYLIST) {
         s.unshaded_h.insert(PLAYLIST, h);
     } else {
         let graph = s.graph.clone();
         apply_shade(&mut s.layout, &graph, PLAYLIST, h);
     }
-    Some(steps)
+    Some(had)
 }
 
 /// D242: what a re-zoom just made took out of a playlist that had `had`
 /// steps, for the one back to give back.
-fn taken(s: &WmState, had: Option<i32>) -> Option<(Px, i32)> {
-    let (had, h) = (had?, s.layout.get(&PLAYLIST)?.h);
-    let left = playlist_steps(h, s.zoom(), playlist_scale(s));
-    (!s.shaded.contains(&PLAYLIST) && left < had).then_some((h, had))
+fn taken(s: &WmState, had: Option<i32>) -> Option<(i32, i32)> {
+    let (had, left) = (had?, steps_now(s)?);
+    (left < had).then_some((left, had))
 }
 
 /// A re-zoom of the whole state, settled (D188): each window from the scale
@@ -3748,6 +3791,7 @@ fn taken(s: &WmState, had: Option<i32>) -> Option<(Px, i32)> {
 #[allow(clippy::type_complexity)]
 fn rezoom_settled(
     s: &WmState,
+    shown: &Layout,
     from: &BTreeMap<WindowId, f64>,
     now: &BTreeMap<WindowId, f64>,
     (old_zoom, new_zoom): (f64, f64),
@@ -3776,8 +3820,16 @@ fn rezoom_settled(
             &|id, _| t.get(&id).copied().unwrap_or(s.scale),
             confine,
         );
-        let l = keep_on_home_display(&s.layout, &l, &g, &s.monitors);
-        let l = lift_onto_displays(&s.layout, &l, &g, &s.monitors, &|_| true);
+        let l = if confine {
+            // D243: fitted to the display it was on, and only then judged by
+            // where it is.
+            let at = |id: WindowId, _: &Rect| t.get(&id).copied().unwrap_or(s.scale);
+            let l = fit_on_home_display(shown, &l, &g, &s.shaded, &s.monitors, new_zoom, &at);
+            fit_layout(&l, &g, &s.shaded, &s.monitors, new_zoom, &at)
+        } else {
+            let l = keep_on_home_display(shown, &l, &g, &s.monitors);
+            lift_onto_displays(shown, &l, &g, &s.monitors, &|_| true)
+        };
         (l, (g, u))
     })
 }
@@ -3800,6 +3852,57 @@ pub fn keep_on_home_display(
     graph: &WindowGraph,
     monitors: &[MonitorInfo],
 ) -> Layout {
+    let mut out = after.clone();
+    let ids: Vec<WindowId> = after.keys().copied().collect();
+    for comp in graph.components(&ids) {
+        if let Some(home) = home_it_left(before, after, &comp, monitors) {
+            put_on(&mut out, &comp, home);
+        }
+    }
+    out
+}
+
+/// D243: where the window manager confines windows, a group a re-zoom carries
+/// off the display it was on is made to fit that display (`shrink_playlist`)
+/// and put back on it. D200 leaves a group too tall for its home to go
+/// where it falls, which here may be a taller display next door, or a shorter
+/// one that would take height from it for nothing. One that does not fit its
+/// home however short the playlist is still goes where it falls, whole.
+fn fit_on_home_display(
+    before: &Layout,
+    after: &Layout,
+    graph: &WindowGraph,
+    shaded: &BTreeSet<WindowId>,
+    monitors: &[MonitorInfo],
+    zoom: f64,
+    scale_of: &dyn Fn(WindowId, &Rect) -> f64,
+) -> Layout {
+    let mut out = after.clone();
+    let ids: Vec<WindowId> = after.keys().copied().collect();
+    for comp in graph.components(&ids) {
+        let Some(home) = home_it_left(before, after, &comp, monitors) else {
+            continue;
+        };
+        let mut fitted = out.clone();
+        if let Some(scale) = out.get(&PLAYLIST).map(|r| scale_of(PLAYLIST, r)) {
+            shrink_playlist(&mut fitted, graph, &comp, shaded, home.work.h, zoom, scale);
+        }
+        if put_on(&mut fitted, &comp, home) {
+            out = fitted;
+        }
+    }
+    out
+}
+
+/// The display that held most of the group before, when more of the group is
+/// off it now (D200). None for a group split evenly between two, which has no
+/// home, and for one that has not left.
+fn home_it_left(
+    before: &Layout,
+    after: &Layout,
+    comp: &[WindowId],
+    monitors: &[MonitorInfo],
+) -> Option<MonitorInfo> {
     let overlap = |r: &Rect, n: &Rect| -> i64 {
         let w = (r.right().min(n.right()) - r.x.max(n.x)).max(0) as i64;
         let h = (r.bottom().min(n.bottom()) - r.y.max(n.y)).max(0) as i64;
@@ -3807,7 +3910,7 @@ pub fn keep_on_home_display(
     };
     // The share of the group's area off `home`, as a fraction, so a group
     // that only grew in place reads the same as before.
-    let off = |l: &Layout, comp: &[WindowId], home: &Rect| -> f64 {
+    let off = |l: &Layout, home: &Rect| -> f64 {
         let (mut all, mut on) = (0i64, 0i64);
         for r in comp.iter().filter_map(|id| l.get(id)) {
             all += r.w as i64 * r.h as i64;
@@ -3819,38 +3922,35 @@ pub fn keep_on_home_display(
             (all - on) as f64 / all as f64
         }
     };
-    let mut out = after.clone();
-    let ids: Vec<WindowId> = after.keys().copied().collect();
-    for comp in graph.components(&ids) {
-        let held: Vec<i64> = monitors
-            .iter()
-            .map(|m| {
-                comp.iter()
-                    .filter_map(|id| before.get(id))
-                    .map(|r| overlap(r, &m.rect))
-                    .sum()
-            })
-            .collect();
-        let Some(&most) = held.iter().max() else {
-            continue;
-        };
-        if most == 0 || held.iter().filter(|a| **a == most).count() > 1 {
-            continue;
-        }
-        let home = monitors[held.iter().position(|a| *a == most).unwrap()];
-        if off(after, &comp, &home.rect) <= off(before, &comp, &home.rect) {
-            continue;
-        }
-        let Some(bounds) = bond::bounds(after, &comp) else {
-            continue;
-        };
-        if bounds.w > home.work.w || bounds.h > home.work.h {
-            continue;
-        }
-        let (dx, dy) = contain_translation(bounds, home.work);
-        bond::translate_group(&mut out, &comp, dx, dy);
+    let held: Vec<i64> = monitors
+        .iter()
+        .map(|m| {
+            comp.iter()
+                .filter_map(|id| before.get(id))
+                .map(|r| overlap(r, &m.rect))
+                .sum()
+        })
+        .collect();
+    let most = *held.iter().max()?;
+    if most == 0 || held.iter().filter(|a| **a == most).count() > 1 {
+        return None;
     }
-    out
+    let home = monitors[held.iter().position(|a| *a == most)?];
+    (off(after, &home.rect) > off(before, &home.rect)).then_some(home)
+}
+
+/// Move the group by the least that puts it wholly inside the display's work
+/// area, if it fits there. False when it does not.
+fn put_on(layout: &mut Layout, comp: &[WindowId], home: MonitorInfo) -> bool {
+    let Some(bounds) = bond::bounds(layout, comp) else {
+        return false;
+    };
+    if bounds.w > home.work.w || bounds.h > home.work.h {
+        return false;
+    }
+    let (dx, dy) = contain_translation(bounds, home.work);
+    bond::translate_group(layout, comp, dx, dy);
+    true
 }
 
 /// D189: a group that a re-zoom grew off the displays is lifted back on.
@@ -3875,19 +3975,7 @@ pub fn lift_onto_displays(
 ) -> Layout {
     let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
     let displays: Vec<Rect> = monitors.iter().map(|m| m.rect).collect();
-    let on = |l: &Layout, comp: &[WindowId], areas: &[Rect]| {
-        comp.iter().filter_map(|id| l.get(id)).all(|r| {
-            let covered: i64 = areas
-                .iter()
-                .map(|n| {
-                    let w = (r.right().min(n.right()) - r.x.max(n.x)).max(0) as i64;
-                    let h = (r.bottom().min(n.bottom()) - r.y.max(n.y)).max(0) as i64;
-                    w * h
-                })
-                .sum();
-            covered >= r.w as i64 * r.h as i64
-        })
-    };
+    let on = wholly_on;
     let mut out = after.clone();
     let ids: Vec<WindowId> = after.keys().copied().collect();
     for comp in graph.components(&ids) {
@@ -3909,6 +3997,21 @@ pub fn lift_onto_displays(
     out
 }
 
+/// Whether every window of the group is wholly on these areas, one or several.
+fn wholly_on(l: &Layout, comp: &[WindowId], areas: &[Rect]) -> bool {
+    comp.iter().filter_map(|id| l.get(id)).all(|r| {
+        let covered: i64 = areas
+            .iter()
+            .map(|n| {
+                let w = (r.right().min(n.right()) - r.x.max(n.x)).max(0) as i64;
+                let h = (r.bottom().min(n.bottom()) - r.y.max(n.y)).max(0) as i64;
+                w * h
+            })
+            .sum();
+        covered >= r.w as i64 * r.h as i64
+    })
+}
+
 /// The scale a layout was saved at, read from Main's width (D182): Main is
 /// never resized, so it is `CHROME_W` logical pixels at the chrome zoom.
 pub fn saved_scale(layout: &Layout, zoom: f64) -> Option<f64> {
@@ -3926,13 +4029,13 @@ fn rederive_state(
     rederive: impl FnOnce(&Layout, &WindowGraph) -> (Layout, WindowGraph),
 ) -> Layout {
     let (monitors, fallback) = (s.monitors.clone(), s.scale);
-    let (layout, graph, unshaded) = rederive_whole(
-        s,
-        new_zoom,
-        rederive,
-        &|_, r: &Rect| monitor_at(&monitors, r.x, r.y).map_or(fallback, |m| m.scale),
-        platform::platform().confines_to_work_area(),
-    );
+    let scale_of =
+        |_: WindowId, r: &Rect| monitor_at(&monitors, r.x, r.y).map_or(fallback, |m| m.scale);
+    let confine = platform::platform().confines_to_work_area();
+    let (mut layout, graph, unshaded) = rederive_whole(s, new_zoom, rederive, &scale_of, confine);
+    if confine {
+        layout = fit_layout(&layout, &graph, &s.shaded, &monitors, new_zoom, &scale_of);
+    }
     s.unshaded_h.extend(unshaded);
     s.graph = graph;
     s.layout = layout.clone();
@@ -3943,7 +4046,10 @@ fn rederive_state(
 /// and the unshaded heights of the shaded windows. `strip` is the scale a
 /// shaded window's strip is drawn at, from where it lands. A re-zoom (#47)
 /// tries it more than once (D188), so it changes nothing itself. `confine`
-/// is whether the window manager keeps windows wholly in the work area.
+/// is whether the window manager keeps windows wholly in the work area. Then
+/// the caller fits what comes back and brings it inside (`fit_layout`): not
+/// here, where a shaded window is still at the height it remembers and a stack
+/// that fits as strips would be moved for a height nobody sees (D243).
 fn rederive_whole(
     s: &WmState,
     new_zoom: f64,
@@ -3961,7 +4067,9 @@ fn rederive_whole(
     // A group that grew may now hang off the display; same rescue as a
     // topology change, so it comes back rigidly with its bonds intact.
     let mut layout = rescue_layout(&rederived, &graph, &s.monitors);
-    layout = keep_layout_in_reach(&layout, &graph, &s.monitors, new_zoom, confine);
+    if !confine {
+        layout = reach_layout(&layout, &graph, &s.monitors, new_zoom);
+    }
     let mut unshaded = BTreeMap::new();
     for id in &s.shaded {
         let Some(r) = layout.get(id).copied() else {
@@ -3974,14 +4082,6 @@ fn rederive_whole(
             *id,
             bond::d40::physical(SHADE_H * new_zoom, strip(*id, &r)),
         );
-    }
-    // D242: after the collapse, so a shaded playlist's height, which it is
-    // not showing, is not what gives, and a shaded window counts as its strip.
-    if confine {
-        if let Some(r) = layout.get(&PLAYLIST).copied() {
-            let at = strip(PLAYLIST, &r);
-            layout = fit_layout(&layout, &graph, &s.shaded, &s.monitors, new_zoom, at);
-        }
     }
     (layout, graph, unshaded)
 }
@@ -4201,15 +4301,42 @@ pub fn fit_playlist(
     if !group.contains(&PLAYLIST) || shaded.contains(&PLAYLIST) {
         return false;
     }
-    let (Some(bounds), Some(r)) = (bond::bounds(layout, group), layout.get(&PLAYLIST).copied())
-    else {
+    let Some(bounds) = bond::bounds(layout, group) else {
         return false;
     };
     let Some(m) = dpi_monitor(monitors, bounds) else {
         return false;
     };
     let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
-    let excess = bounds.h - merged_rect_for(&works, m.work, bounds).h;
+    // D243: a row across two displays is taller than the shorter of them and
+    // on the screen all the same, each window where the window manager would
+    // leave it.
+    if wholly_on(layout, group, &works) {
+        return false;
+    }
+    let room = merged_rect_for(&works, m.work, bounds).h;
+    shrink_playlist(layout, graph, group, shaded, room, zoom, scale)
+}
+
+/// The playlist's height given up for the group to be no taller than `room`.
+/// The rules are `fit_playlist`'s.
+fn shrink_playlist(
+    layout: &mut Layout,
+    graph: &WindowGraph,
+    group: &[WindowId],
+    shaded: &BTreeSet<WindowId>,
+    room: Px,
+    zoom: f64,
+    scale: f64,
+) -> bool {
+    if !group.contains(&PLAYLIST) || shaded.contains(&PLAYLIST) {
+        return false;
+    }
+    let (Some(bounds), Some(r)) = (bond::bounds(layout, group), layout.get(&PLAYLIST).copied())
+    else {
+        return false;
+    };
+    let excess = bounds.h - room;
     if excess <= 0 {
         return false;
     }
@@ -4252,20 +4379,47 @@ fn playlist_height(steps: i32, zoom: f64, scale: f64) -> Px {
 /// D242: where the window manager confines windows, every group made to fit
 /// (`fit_playlist`, which only the playlist's can need) and then brought
 /// inside the work area whole (D182). For whatever lays the windows out
-/// afresh: the launch, a re-zoom, a change of displays. `scale` is the one the
-/// playlist's size is in.
-pub fn fit_layout(
+/// afresh: the launch, a re-zoom, a change of displays. What is shaded is a
+/// strip in `layout`, and counts as one. `scale_of` is the scale a window's
+/// size is in.
+fn fit_layout(
     layout: &Layout,
     graph: &WindowGraph,
     shaded: &BTreeSet<WindowId>,
     monitors: &[MonitorInfo],
     zoom: f64,
-    scale: f64,
+    scale_of: &dyn Fn(WindowId, &Rect) -> f64,
 ) -> Layout {
     let mut out = layout.clone();
     let group = graph.component(PLAYLIST);
-    fit_playlist(&mut out, graph, &group, shaded, monitors, zoom, scale);
-    keep_layout_in_reach(&out, graph, monitors, zoom, true)
+    if let Some(scale) = out.get(&PLAYLIST).map(|r| scale_of(PLAYLIST, r)) {
+        fit_playlist(&mut out, graph, &group, shaded, monitors, zoom, scale);
+    }
+    for comp in graph.components(&CLASSIC) {
+        let (dx, dy) = back_on_screen(&out, &comp, monitors);
+        bond::translate_group(&mut out, &comp, dx, dy);
+    }
+    out
+}
+
+/// D243: the move that brings a group inside the work areas, for a group just
+/// laid out or rolled up or down. None when every window of it is on a screen
+/// already. `confine_clamp` twice, since the first can bring a group to where
+/// it could slide on to the next display, and there is more room to judge it
+/// by.
+fn back_on_screen(layout: &Layout, group: &[WindowId], monitors: &[MonitorInfo]) -> (Px, Px) {
+    let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
+    let mut at = layout.clone();
+    let (mut x, mut y) = (0, 0);
+    for _ in 0..2 {
+        if wholly_on(&at, group, &works) {
+            break;
+        }
+        let (dx, dy) = confine_clamp(&at, group, monitors);
+        bond::translate_group(&mut at, group, dx, dy);
+        (x, y) = (x + dx, y + dy);
+    }
+    (x, y)
 }
 
 /// The scale the playlist's size is in, as `height_for` reads it.
@@ -4299,9 +4453,9 @@ pub fn confine_clamp(layout: &Layout, group: &[WindowId], monitors: &[MonitorInf
 
 /// Would this splitter or grip frame take a group from where it may be to
 /// where it may not? Then the frame is refused and the edge stops, as it
-/// would at a window's minimum size. Where it may be is `keep_in_reach`'s to
-/// say: inside the work area where the window manager confines windows (D182),
-/// and otherwise with every title bar in reach (D88, D224), since a seam
+/// would at a window's minimum size. Where it may be: wholly inside the work
+/// areas where the window manager confines windows (D182), and otherwise with
+/// every title bar in reach (D88, D224), since a seam
 /// dragged up slides the windows behind it ahead of the pointer, off the top.
 /// Never for a group that was out to begin with, which would be stuck.
 fn grows_out(
@@ -4312,7 +4466,16 @@ fn grows_out(
     zoom: f64,
     confine: bool,
 ) -> bool {
-    let out = |l: &Layout| keep_in_reach(l, group, monitors, zoom, confine) != (0, 0);
+    let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
+    let out = |l: &Layout| {
+        if confine {
+            // Not whether it could be moved in: a group from the very top to
+            // past the foot cannot, and is out (D243).
+            !wholly_on(l, group, &works)
+        } else {
+            reach_clamp(l, group, monitors, zoom) != (0, 0)
+        }
+    };
     !out(before) && out(after)
 }
 
@@ -4553,6 +4716,8 @@ pub fn check_displays(app: &AppHandle) {
     let (layout, moved, rescaled) = {
         let state = app.state::<Wm>();
         let mut s = state.0.lock().unwrap();
+        // At the scale and on the displays its height was laid out for.
+        let steps = steps_now(&s);
         let old_monitors = std::mem::replace(&mut s.monitors, monitors.clone());
         let old_scale = s.scale;
         s.scale = monitors.first().map(|m| m.scale).unwrap_or(s.scale);
@@ -4574,7 +4739,7 @@ pub fn check_displays(app: &AppHandle) {
                 // D242: a display that is gone, or shorter than it was, can
                 // leave a group too tall for the one it is on now.
                 let (zoom, at) = (s.zoom(), playlist_scale(&s));
-                fit_layout(&rescued, &s.graph, &s.shaded, &s.monitors, zoom, at)
+                fit_layout(&rescued, &s.graph, &s.shaded, &s.monitors, zoom, &|_, _| at)
             } else {
                 reach_layout(&rescued, &s.graph, &s.monitors, s.zoom())
             }
@@ -4587,6 +4752,10 @@ pub fn check_displays(app: &AppHandle) {
             .filter(|id| before.get(id) != rescued.get(id) && !stays.contains(id))
             .collect();
         s.layout = rescued.clone();
+        // D243: a fit for this display is not the re-zoom's to undo.
+        if steps_now(&s) != steps {
+            s.zoom_took = None;
+        }
         (rescued, moved, rescaled)
     }; // D54: lock dropped before the OS is touched.
 
@@ -6666,7 +6835,7 @@ mod tests {
         let tall = s.layout[&PLAYLIST].h;
         press_2x(&mut s, true);
         assert_eq!(s.layout[&PLAYLIST].h, 580, "6 steps, the most that fit");
-        assert_eq!(s.layout[&MAIN].y, 32);
+        assert_eq!(s.layout[&MAIN].y, 36, "up by the least that fits it");
         left_alone(&s);
         press_2x(&mut s, false);
         assert_eq!(s.layout[&PLAYLIST].h, tall);
@@ -6701,6 +6870,26 @@ mod tests {
         left_alone(&s);
     }
 
+    /// Which display a stack is on is asked of the stack on the screen, not
+    /// of the taller one it is about to be again.
+    #[test]
+    fn a_stack_given_its_height_back_stays_on_its_display() {
+        let mut s = on_the_laptop(1.0, 10, 200);
+        press_2x(&mut s, true);
+        let below = Rect::new(0, 1080, 1920, 1080);
+        s.monitors.push(MonitorInfo {
+            rect: below,
+            scale: 1.0,
+            work: below,
+        });
+        // 615 of its 1044 px on the laptop, and 429 on the one below.
+        let m = s.layout[&MAIN];
+        bond::translate_group(&mut s.layout, &CLASSIC, 942 - m.x, 465 - m.y);
+        press_2x(&mut s, false);
+        assert_eq!(s.layout[&PLAYLIST].h, playlist_height(10, 1.0, 1.0));
+        assert_eq!((s.layout[&MAIN].x, s.layout[&MAIN].y), (942, 465));
+    }
+
     /// Why D202 left the re-zoom for later: it lays out with every shaded
     /// window expanded. A shaded playlist keeps its height, and only what is
     /// on the screen counts against the work area.
@@ -6732,7 +6921,14 @@ mod tests {
         let s = too_tall();
         let fit = |s: &WmState| {
             let zoom = s.zoom();
-            fit_layout(&s.layout, &s.graph, &s.shaded, &s.monitors, zoom, 1.0)
+            fit_layout(
+                &s.layout,
+                &s.graph,
+                &s.shaded,
+                &s.monitors,
+                zoom,
+                &|_, _| 1.0,
+            )
         };
         let mut s = WmState {
             layout: fit(&s),
@@ -6768,6 +6964,312 @@ mod tests {
         assert_eq!(moved, CLASSIC);
         assert_eq!(layout, s.layout);
         assert_eq!(layout[&PLAYLIST].h, 580);
+        left_alone(&s);
+    }
+
+    /// D243: 2x takes four of ten steps, and everything after it that sizes
+    /// the playlist makes that size the person's: 1x does not undo it, though
+    /// the tallest that fits is the height 2x left.
+    #[test]
+    fn a_playlist_put_back_to_the_height_2x_left_is_the_persons_own() {
+        let at_2x = || {
+            let mut s = on_the_laptop(1.0, 10, 200);
+            press_2x(&mut s, true);
+            assert_eq!(s.zoom_took, Some((6, 10)));
+            s
+        };
+        let grip = |s: &mut WmState, by: Px| {
+            let r = s.layout[&PLAYLIST];
+            s.resize = Some(ResizeState {
+                id: PLAYLIST,
+                origin: r,
+                origin_cursor: (0, 0),
+                w_free: false,
+                h_free: true,
+            });
+            grip_frame(s, (0, by), true).expect("it fits");
+            s.resize = None;
+        };
+        // Down two steps and up again as far as it goes.
+        let mut s = at_2x();
+        grip(&mut s, -4 * 58);
+        grip(&mut s, 4 * 58);
+        assert_eq!(s.layout[&PLAYLIST].h, 580);
+        press_2x(&mut s, false);
+        assert_eq!(s.layout[&PLAYLIST].h, playlist_height(6, 1.0, 1.0));
+        // Made longer while Main was a strip, and fitted as it unrolled.
+        let mut s = at_2x();
+        shade(&mut s, MAIN, true);
+        grip(&mut s, 2 * 58);
+        shade(&mut s, MAIN, true);
+        assert_eq!(s.layout[&PLAYLIST].h, 580);
+        press_2x(&mut s, false);
+        assert_eq!(s.layout[&PLAYLIST].h, playlist_height(6, 1.0, 1.0));
+        // Only looked at, and rolled up and down: it is given back.
+        let mut s = at_2x();
+        shade(&mut s, MAIN, true);
+        shade(&mut s, MAIN, true);
+        press_2x(&mut s, false);
+        assert_eq!(s.layout[&PLAYLIST].h, playlist_height(10, 1.0, 1.0));
+        // And X's one scale changing under it changes no steps.
+        let mut s = at_2x();
+        let (l, g) = rescale_layout(&s.layout, &s.graph, &[], &[], (1.0, 2.0), 2.0);
+        (s.layout, s.graph, s.scale) = (l, g, 2.0);
+        s.monitors = vec![mon(0, 0, 3840, 4000, 2.0)];
+        press_2x(&mut s, false);
+        assert_eq!(s.layout[&PLAYLIST].h, playlist_height(10, 1.0, 2.0));
+    }
+
+    /// D243: a stack from the very top of the work area to near its foot. It
+    /// cannot be moved up, which the grip had taken for its fitting, and one
+    /// step more hung it off the screen.
+    #[test]
+    fn the_grip_stops_at_the_foot_of_the_screen_from_its_very_top_too() {
+        let mut s = on_the_laptop(2.0, 5, 32);
+        let r = s.layout[&PLAYLIST];
+        s.resize = Some(ResizeState {
+            id: PLAYLIST,
+            origin: r,
+            origin_cursor: (0, 0),
+            w_free: false,
+            h_free: true,
+        });
+        assert!(grip_frame(&mut s, (0, 58), true).is_some());
+        assert_eq!(s.layout[&PLAYLIST].bottom(), 1076);
+        assert_eq!(grip_frame(&mut s, (0, 2 * 58), true), None);
+        left_alone(&s);
+        assert!(
+            grip_frame(&mut s, (0, 2 * 58), false).is_some(),
+            "on Windows"
+        );
+    }
+
+    /// A 1440p display and the 1080p laptop side by side, as X has them at one
+    /// scale, whichever is on the left.
+    fn two_heights(tall_first: bool) -> Vec<MonitorInfo> {
+        let on = |x, w, h| MonitorInfo {
+            rect: Rect::new(x, 0, w, h),
+            scale: 1.0,
+            work: Rect::new(x, 32, w, h - 32),
+        };
+        if tall_first {
+            vec![on(0, 2560, 1440), on(2560, 1920, 1080)]
+        } else {
+            vec![on(0, 1920, 1080), on(1920, 2560, 1440)]
+        }
+    }
+
+    /// D243: a stack mostly on the taller display, a little over the seam,
+    /// doubles to lie mostly on the shorter one. It is put back on its own,
+    /// where all of it fits, so nothing is taken from it. And one on the
+    /// shorter stays there, shorter, where it had gone to the taller one.
+    #[test]
+    fn a_stack_doubled_by_the_seam_is_fitted_to_the_display_it_was_on() {
+        let at = |tall_first, x| {
+            let mut s = on_the_laptop(1.0, 12, 137);
+            s.monitors = two_heights(tall_first);
+            let dx = x - s.layout[&MAIN].x;
+            bond::translate_group(&mut s.layout, &CLASSIC, dx, 0);
+            press_2x(&mut s, true);
+            assert!(bond::violations(&s.graph, &s.layout).is_empty());
+            s
+        };
+        let s = at(true, 2380);
+        assert_eq!(s.layout[&PLAYLIST].h, 928, "all 12 steps");
+        assert_eq!(s.layout[&MAIN], Rect::new(2010, 48, 550, 232));
+        assert_eq!(s.zoom_took, None);
+        let s = at(false, 1700);
+        assert_eq!(s.layout[&PLAYLIST].h, 580);
+        assert_eq!(s.layout[&MAIN], Rect::new(1370, 36, 550, 232));
+    }
+
+    /// The stack anywhere, on one display and on two, with anything rolled
+    /// up: 2x, and 1x after it, and the launch leave every window on the
+    /// screen and every seam closed.
+    #[test]
+    fn a_stack_from_anywhere_ends_on_the_screen_with_its_seams_closed() {
+        let mut bad = Vec::new();
+        let desks = [gnome(), two_heights(true), two_heights(false)];
+        for (desk, monitors) in desks.iter().enumerate() {
+            let works: Vec<Rect> = monitors.iter().map(|m| m.work).collect();
+            let right = works.iter().map(|w| w.right()).max().unwrap();
+            for steps in [0, 5, 10, 20] {
+                for rolled in 0..8 {
+                    for x in (67..right - 275).step_by(113) {
+                        for y in (32..1000).step_by(161) {
+                            let mut s = on_the_laptop(1.0, steps, 32);
+                            s.monitors = monitors.clone();
+                            for id in CLASSIC.iter().filter(|id| rolled >> id.0 & 1 == 1) {
+                                shade(&mut s, *id, true);
+                            }
+                            let main = s.layout[&MAIN];
+                            bond::translate_group(&mut s.layout, &CLASSIC, x - main.x, y - 32);
+                            if !wholly_on(&s.layout, &CLASSIC, &works) {
+                                continue;
+                            }
+                            let start = (desk, steps, rolled, x, y);
+                            for on in [true, false] {
+                                press_2x(&mut s, on);
+                                let shown = wholly_on(&s.layout, &CLASSIC, &works);
+                                let open = !bond::violations(&s.graph, &s.layout).is_empty();
+                                if !shown || open {
+                                    bad.push((start, on, shown, open, s.layout.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} of them, as {:?}",
+            bad.len(),
+            bad.iter().take(4).collect::<Vec<_>>()
+        );
+    }
+
+    /// D243: a tall playlist on the taller display, Main and the EQ in a row
+    /// docked to its side from the shorter one. The row is taller than the
+    /// display holding most of it, and every window is on a screen.
+    #[test]
+    fn a_row_docked_across_two_displays_is_left_as_it_is() {
+        let on = |x, y, w, h| MonitorInfo {
+            rect: Rect::new(x, y, w, h),
+            scale: 1.0,
+            work: Rect::new(x, y, w, h),
+        };
+        // Level at the top, and level at the foot.
+        for (tall_y, row_y) in [(0, 32), (-360, 300)] {
+            let mut layout = Layout::new();
+            layout.insert(MAIN, Rect::new(820, row_y, 550, 232));
+            layout.insert(EQ, Rect::new(1370, row_y, 550, 232));
+            layout.insert(PLAYLIST, Rect::new(1920, tall_y + 32, 550, 1392));
+            let mut graph = WindowGraph::new();
+            graph.insert(Bond::new(MAIN, EQ, Edge::Right, (row_y, row_y + 232)));
+            graph.insert(Bond::new(EQ, PLAYLIST, Edge::Right, (row_y, row_y + 232)));
+            let mut s = WmState {
+                layout: layout.clone(),
+                graph,
+                monitors: vec![on(0, 0, 1920, 1080), on(1920, tall_y, 2560, 1440)],
+                scale: 1.0,
+                double: true,
+                ..Default::default()
+            };
+            assert!(bond::violations(&s.graph, &s.layout).is_empty());
+            assert_eq!(fit_dropped(&mut s, MAIN), None);
+            assert_eq!(s.layout, layout);
+            let (g, m) = (&s.graph, &s.monitors);
+            let landed = land_restored(layout.clone(), g, &s.shaded, m, 2.0, true, &|_, _| 1.0);
+            assert_eq!(landed, layout, "nor is it at the next launch");
+            for id in [MAIN, EQ] {
+                shade(&mut s, id, true);
+                assert_eq!(s.layout[&PLAYLIST], layout[&PLAYLIST], "{id:?} rolled up");
+                shade(&mut s, id, true);
+                assert_eq!(s.layout, layout, "{id:?} and down again");
+            }
+        }
+    }
+
+    /// Main over a long playlist on the shorter of two displays, the EQ docked
+    /// low on the playlist's other side, reaching the taller one. Doubled, the
+    /// EQ keeps the playlist too long for the shorter display, so nothing is
+    /// taken from it for that one: the group goes to the taller, whole.
+    #[test]
+    fn a_doubled_group_too_tall_for_its_display_goes_whole_to_one_it_fits() {
+        let on = |x, w, h| MonitorInfo {
+            rect: Rect::new(x, 0, w, h),
+            scale: 1.0,
+            work: Rect::new(x, 0, w, h),
+        };
+        let mut layout = Layout::new();
+        layout.insert(MAIN, Rect::new(2624, 107, 275, 116));
+        layout.insert(EQ, Rect::new(2349, 600, 275, 116));
+        layout.insert(PLAYLIST, Rect::new(2624, 223, 275, 667));
+        let mut graph = WindowGraph::new();
+        graph.insert(Bond::new(MAIN, PLAYLIST, Edge::Bottom, (2624, 2899)));
+        graph.insert(Bond::new(EQ, PLAYLIST, Edge::Right, (600, 716)));
+        let mut s = WmState {
+            layout,
+            graph,
+            monitors: vec![on(0, 2560, 1440), on(2560, 1920, 1080)],
+            scale: 1.0,
+            ..Default::default()
+        };
+        assert!(bond::violations(&s.graph, &s.layout).is_empty());
+        press_2x(&mut s, true);
+        assert!(bond::violations(&s.graph, &s.layout).is_empty());
+        let works: Vec<Rect> = s.monitors.iter().map(|m| m.work).collect();
+        assert!(wholly_on(&s.layout, &CLASSIC, &works), "{:?}", s.layout);
+    }
+
+    /// Two displays, one over the other, and a long playlist docked to the
+    /// side of an EQ near their right edge. At 2x it is taller than either,
+    /// and fits the two together: once it is in from the edge.
+    #[test]
+    fn a_doubled_group_brought_in_from_the_side_is_judged_again() {
+        let mut layout = Layout::new();
+        layout.insert(MAIN, Rect::new(1586, 1508, 275, 14));
+        layout.insert(EQ, Rect::new(1586, 1522, 275, 116));
+        layout.insert(PLAYLIST, Rect::new(1311, 916, 275, 754));
+        let mut graph = WindowGraph::new();
+        graph.insert(Bond::new(MAIN, EQ, Edge::Bottom, (1586, 1861)));
+        graph.insert(Bond::new(PLAYLIST, EQ, Edge::Right, (1522, 1638)));
+        let below = Rect::new(0, 1080, 1920, 1080);
+        let mut monitors = gnome();
+        monitors.push(MonitorInfo {
+            rect: below,
+            scale: 1.0,
+            work: below,
+        });
+        let mut s = WmState {
+            layout,
+            graph,
+            monitors,
+            scale: 1.0,
+            shaded: BTreeSet::from([MAIN]),
+            unshaded_h: BTreeMap::from([(MAIN, 116)]),
+            ..Default::default()
+        };
+        assert!(bond::violations(&s.graph, &s.layout).is_empty());
+        press_2x(&mut s, true);
+        assert!(bond::violations(&s.graph, &s.layout).is_empty());
+        let works: Vec<Rect> = s.monitors.iter().map(|m| m.work).collect();
+        assert!(wholly_on(&s.layout, &CLASSIC, &works), "{:?}", s.layout);
+        assert_eq!(s.layout[&PLAYLIST].h, 1508, "and it keeps its length");
+    }
+
+    /// D243: a stack at the foot of the screen with its playlist a strip fits
+    /// where it is, however tall the playlist remembers being. At the launch
+    /// and at 2x it had gone to the top for a height nobody saw.
+    #[test]
+    fn a_stack_that_fits_as_strips_is_not_moved_for_what_is_rolled_up() {
+        let mut s = on_the_laptop(2.0, 10, 32);
+        shade(&mut s, PLAYLIST, true);
+        let foot = 1080 - bond::bounds(&s.layout, &CLASSIC).unwrap().bottom();
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, foot);
+        let left = s.layout.clone();
+        // As the database has it: at the height it remembers.
+        let mut stored = left.clone();
+        apply_shade(&mut stored, &s.graph, PLAYLIST, 812);
+        let land = |stored: Layout, confine| {
+            land_restored(
+                stored,
+                &s.graph,
+                &s.shaded,
+                &s.monitors,
+                2.0,
+                confine,
+                &|_, _| 1.0,
+            )
+        };
+        assert_eq!(land(stored, true), left);
+
+        let mut s = on_the_laptop(1.0, 10, 32);
+        shade(&mut s, PLAYLIST, true);
+        bond::translate_group(&mut s.layout, &CLASSIC, 0, 500 - 32);
+        press_2x(&mut s, true);
+        assert_eq!(s.layout[&MAIN].y, 500);
         left_alone(&s);
     }
 
@@ -6943,7 +7445,7 @@ mod tests {
             ..Default::default()
         };
         let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.5)).collect();
-        let (t, out, (g2, _)) = rezoom_settled(&s, &now, &now, (1.0, 2.0), false);
+        let (t, out, (g2, _)) = rezoom_settled(&s, &s.layout, &now, &now, (1.0, 2.0), false);
         assert!(t.values().all(|s| *s == 1.5), "{t:?}");
         for id in CLASSIC {
             assert_eq!((out[&id].w, out[&id].h), (825, 348), "{id:?}");
@@ -6966,7 +7468,7 @@ mod tests {
             ..Default::default()
         };
         let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.0)).collect();
-        let (t, out, (g2, _)) = rezoom_settled(&s, &now, &now, (1.0, 2.0), false);
+        let (t, out, (g2, _)) = rezoom_settled(&s, &s.layout, &now, &now, (1.0, 2.0), false);
         assert!(t.values().all(|s| *s == 1.0), "{t:?}");
         assert_eq!(out[&PLAYLIST].bottom(), 1080, "lifted, not shoved right");
         // D200: and moved left, wholly onto DISPLAY1, rather than 150 px over
@@ -6991,7 +7493,7 @@ mod tests {
             ..Default::default()
         };
         let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.0)).collect();
-        let (t, out, (g2, _)) = rezoom_settled(&s, &now, &now, (1.0, 2.0), false);
+        let (t, out, (g2, _)) = rezoom_settled(&s, &s.layout, &now, &now, (1.0, 2.0), false);
         assert!(t.values().all(|s| *s == 1.0), "{t:?}");
         for id in CLASSIC {
             assert_eq!(out[&id].w, 550, "{id:?}");
@@ -7009,7 +7511,7 @@ mod tests {
             double: true,
             ..Default::default()
         };
-        let (_, small, _) = rezoom_settled(&back, &now, &now, (2.0, 1.0), false);
+        let (_, small, _) = rezoom_settled(&back, &back.layout, &now, &now, (2.0, 1.0), false);
         assert_eq!(small[&MAIN].x, out[&MAIN].x);
     }
 
@@ -7135,7 +7637,7 @@ mod tests {
         };
         let from: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.5)).collect();
         let now: BTreeMap<WindowId, f64> = CLASSIC.iter().map(|id| (*id, 1.0)).collect();
-        let (t, out, (g2, _)) = rezoom_settled(&s, &from, &now, (1.0, 2.0), false);
+        let (t, out, (g2, _)) = rezoom_settled(&s, &s.layout, &from, &now, (1.0, 2.0), false);
         assert!(t.values().all(|s| *s == 1.0), "{t:?}");
         for id in CLASSIC {
             assert_eq!((out[&id].w, out[&id].h), (550, 232), "{id:?}");
