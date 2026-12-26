@@ -68,7 +68,9 @@ or straight to the [latest release](https://github.com/paperhurts/hurricane-part
 The zip is the exe and its three sidecars, with no folder of its own inside: unzip it into
 a folder made for it, anywhere, and run `hurricane-party.exe`. To update, close the player
 and unzip into that same folder, over the old files. Your library, skins and companions
-are kept elsewhere and stay as they are.
+are kept elsewhere and stay as they are. The `companions` folder beside the exe holds only
+the three that ship; the ones you import are in
+`%APPDATA%\dev.paperhurts.hurricane-party\companions`.
 Windows 11 already has the WebView2 runtime. The first run trips SmartScreen because the
 exe is not signed: *More info*, then *Run anyway*.
 

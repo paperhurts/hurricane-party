@@ -473,6 +473,15 @@
     }
   }
 
+  /** Open the folder the imported companions are in. Rust picks the folder. */
+  async function openCompanionsFolder() {
+    try {
+      await invoke("open_companions_folder");
+    } catch (e) {
+      notice = `Could not open the companions folder: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+
   /**
    * Remove the picked companion (#223): only one that was imported, and only
    * after asking, since it deletes the app's copy of its files. Removing the
@@ -869,6 +878,7 @@
             {paintingCompanion ? "Writing…" : "Paint a companion…"}
           </button>
           <button class="link" onclick={() => oneImport(importCompanion)} disabled={importing} title="A companion of your own: its companion.json or a zip, a folder of frames named idle-0.png, walk-0.png…, or an Aseprite sprite-sheet export with a tag per state">Import companion…</button>
+          <button class="link" onclick={openCompanionsFolder} title="Where the companions you import are kept. Cap'n Capy, Wee Man and Señor Bones come with the app and are not in here">Open your companions folder</button>
         </div>
       </section>
 
