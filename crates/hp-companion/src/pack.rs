@@ -96,6 +96,18 @@ pub struct Pack {
     /// The same cells at twice the size, from `<sheet>@2x.png` when the pack
     /// has one (D160), for drawing beside 2x chrome from real detail.
     cells2x: Option<BTreeMap<u32, Rgba>>,
+    /// His frames are paintings shrunk to the cell, not pixel art: the 2x
+    /// cells hold more than the 1x ones doubled (D238).
+    painting: bool,
+}
+
+/// How a cell becomes the size he is drawn at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fit {
+    /// Each pixel repeated this many times.
+    Whole(u32),
+    /// Smoothed to this many pixels, wide and tall.
+    Smooth(u32, u32),
 }
 
 impl Pack {
@@ -198,6 +210,9 @@ impl Pack {
                 Some(cells.keys().map(|&i| (i, cut2(i))).collect())
             }
         };
+        let painting = cells2x.as_ref().is_some_and(|big: &BTreeMap<u32, Rgba>| {
+            cells.iter().any(|(i, small)| !is_doubled(small, &big[i]))
+        });
         Ok(Pack {
             name: m.name,
             frame: (fw, fh),
@@ -207,6 +222,7 @@ impl Pack {
             states,
             cells,
             cells2x,
+            painting,
         })
     }
 
@@ -221,14 +237,19 @@ impl Pack {
         &self.cells[&index]
     }
 
-    /// The cell to draw at a whole-number `scale`, and the whole number to
-    /// scale it by: at an even scale, the `@2x` cell at half (drawn from real
-    /// detail), and otherwise the 1x cell as it is scaled (D160).
-    pub fn cell_for(&self, index: u32, scale: u32) -> (&Rgba, u32) {
+    /// The cell to draw at a whole-number `scale`, and how to bring it to that
+    /// size. Pixel art is only ever repeated, whole. A painting has a sheet of
+    /// its own at 1x and at 2x (D160), and past that is smoothed up from the
+    /// 2x cell, the most detail there is (D238).
+    pub fn cell_for(&self, index: u32, scale: u32) -> (&Rgba, Fit) {
         let scale = scale.max(1);
         match &self.cells2x {
-            Some(big) if scale.is_multiple_of(2) => (&big[&index], scale / 2),
-            _ => (&self.cells[&index], scale),
+            Some(big) if self.painting && scale > 2 => {
+                let (w, h) = self.frame;
+                (&big[&index], Fit::Smooth(w * scale, h * scale))
+            }
+            Some(big) if scale.is_multiple_of(2) => (&big[&index], Fit::Whole(scale / 2)),
+            _ => (&self.cells[&index], Fit::Whole(scale)),
         }
     }
 }
@@ -325,6 +346,21 @@ fn decode(bytes: &[u8], max: u32) -> Result<Rgba, String> {
     Ok(Rgba { w, h, px })
 }
 
+/// Whether `big` is `small` with every pixel doubled, as pixel art's twin is.
+/// The colour under a fully transparent pixel is nobody's business.
+fn is_doubled(small: &Rgba, big: &Rgba) -> bool {
+    let at = |c: &Rgba, x: u32, y: u32| {
+        let i = ((y * c.w + x) * 4) as usize;
+        let p = [c.px[i], c.px[i + 1], c.px[i + 2], c.px[i + 3]];
+        if p[3] == 0 {
+            [0; 4]
+        } else {
+            p
+        }
+    };
+    (0..big.h).all(|y| (0..big.w).all(|x| at(big, x, y) == at(small, x / 2, y / 2)))
+}
+
 fn cut(sheet: &Rgba, x: u32, y: u32, w: u32, h: u32) -> Rgba {
     let mut px = Vec::with_capacity((w * h * 4) as usize);
     for row in y..y + h {
@@ -349,12 +385,16 @@ pub(crate) mod tests {
                 px.extend_from_slice(&[i as u8, 0, 0, 255]);
             }
         }
+        encode(w, h, &px)
+    }
+
+    fn encode(w: u32, h: u32, px: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut out, w, h);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
-            enc.write_header().unwrap().write_image_data(&px).unwrap();
+            enc.write_header().unwrap().write_image_data(px).unwrap();
         }
         out
     }
@@ -386,9 +426,21 @@ pub(crate) mod tests {
         let (big, by) = p.cell_for(p.state("idle").frames[0], 2);
         assert_eq!(
             (big.w, by),
-            (128, 1),
+            (128, Fit::Whole(1)),
             "beside 2x chrome, drawn from sheet@2x.png"
         );
+    }
+
+    #[test]
+    fn the_shipped_packs_are_paintings_and_are_smoothed_past_2x() {
+        for name in ["captain", "wee-man", "senor-bones"] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../skins/companions")
+                .join(name);
+            let p = Pack::load(&dir).expect("the shipped pack loads");
+            let (c, fit) = p.cell_for(p.state("idle").frames[0], 3);
+            assert_eq!((c.w, fit), (128, Fit::Smooth(192, 192)), "{name}");
+        }
     }
 
     #[test]
@@ -445,18 +497,62 @@ pub(crate) mod tests {
             let (c, by) = p.cell_for(0, scale);
             (c.w, by)
         };
-        assert_eq!(w(1), (4, 1));
-        assert_eq!(w(2), (8, 1));
-        assert_eq!(w(3), (4, 3), "an odd scale has no 2x cell to halve");
-        assert_eq!(w(4), (8, 2));
+        assert_eq!(w(1), (4, Fit::Whole(1)));
+        assert_eq!(w(2), (8, Fit::Whole(1)));
+        assert_eq!(
+            w(3),
+            (4, Fit::Whole(3)),
+            "an odd scale has no 2x cell to halve"
+        );
+        assert_eq!(w(4), (8, Fit::Whole(2)));
         assert_eq!(p.cell_for(1, 2).0.px[0], 1, "the 2x twin of the same cell");
+    }
+
+    /// `sheet`, with one pixel of the cell at `index` lit in the blue channel.
+    fn touched(cols: u32, side: u32, index: u32) -> Vec<u8> {
+        let mut s = decode(&sheet(cols, 1, side), MAX_SHEET_SIDE).unwrap();
+        s.px[(index * side * 4 + 2) as usize] = 9;
+        encode(s.w, s.h, &s.px)
+    }
+
+    #[test]
+    fn a_painting_is_drawn_from_its_own_sheets_and_smoothed_past_them() {
+        // One pixel of detail the 1x sheet does not have makes it a painting,
+        // whichever cell is being drawn: he does not change style by pose.
+        let p =
+            Pack::parse_with_2x(&manifest(IDLE), &sheet(8, 1, 4), Some(&touched(8, 8, 1))).unwrap();
+        let w = |scale| {
+            let (c, fit) = p.cell_for(0, scale);
+            (c.w, fit)
+        };
+        assert_eq!(w(1), (4, Fit::Whole(1)));
+        assert_eq!(w(2), (8, Fit::Whole(1)), "its own size: untouched");
+        assert_eq!(w(3), (8, Fit::Smooth(12, 12)));
+        assert_eq!(w(4), (8, Fit::Smooth(16, 16)));
+    }
+
+    #[test]
+    fn a_cell_no_state_shows_does_not_make_pixel_art_a_painting() {
+        let p =
+            Pack::parse_with_2x(&manifest(IDLE), &sheet(8, 1, 4), Some(&touched(8, 8, 5))).unwrap();
+        assert_eq!(p.cell_for(0, 3).1, Fit::Whole(3));
+    }
+
+    #[test]
+    fn the_colour_under_a_transparent_pixel_does_not_make_a_painting() {
+        let clear = |rgb: u8, w: u32, h: u32| Rgba {
+            w,
+            h,
+            px: [rgb, rgb, rgb, 0].repeat((w * h) as usize),
+        };
+        assert!(is_doubled(&clear(0, 2, 2), &clear(255, 4, 4)));
     }
 
     #[test]
     fn without_a_2x_sheet_the_1x_cell_is_doubled() {
         let p = Pack::parse(&manifest(IDLE), &sheet(8, 1, 4)).unwrap();
         let (c, by) = p.cell_for(0, 2);
-        assert_eq!((c.w, by), (4, 2));
+        assert_eq!((c.w, by), (4, Fit::Whole(2)));
     }
 
     #[test]
