@@ -142,10 +142,15 @@
   // shade, which is why the rows are read untracked: tracking them made an
   // expand jump to the paused or last-played row, over the restore above,
   // when the person had scrolled somewhere else to look (the hand test of
-  // #123).
+  // #123). Nor when a row is moved or taken out, or a download lands: the
+  // library sends the whole queue again for each, so what is asked is which
+  // list it is, and whether the playing track is in it, never `queue`.
+  let listId = $derived(queue.listId);
+  let nowListed = $derived(now != null);
   $effect(() => {
     void nowId;
-    void queue;
+    void listId;
+    void nowListed;
     untrack(() => rowsEl)?.querySelector<HTMLElement>(".row.now")?.scrollIntoView({ block: "nearest" });
   });
 

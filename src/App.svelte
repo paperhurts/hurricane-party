@@ -83,6 +83,9 @@
   let playlists = $state<Playlist[]>([]);
   let selectedList = $state<number | null>(null);
   let listItems = $state<MediaRow[]>([]);
+  // Which playlist `listItems` are the rows of: the last one, while the next
+  // one's are on their way.
+  let listItemsOf = $state<number | null>(null);
   // Two different things, kept apart on purpose. `current` is this window's
   // cursor: the row the user last played, audio or video, and the one next
   // and prev step from. `nowId` is which audio track Main holds and whether
@@ -882,7 +885,7 @@
       // The video itself is still worth queueing — unless the URL is nothing
       // but a list, in which case there is no video to fall back to (#137).
       notice = e instanceof Error ? e.message : String(e);
-      if (/[?&]v=[^&]/.test(u)) await queueOne(u);
+      if (await invoke<boolean>("names_a_video", { url: u })) await queueOne(u);
     } finally {
       listBusy = false;
     }
@@ -1042,6 +1045,10 @@
    * order, and each of those re-ran this with the order from before (#252).
    */
   function announceQueue(force = false) {
+    // A queue that follows the list showing waits for its rows: the playlist
+    // window was sent the new list's name with the old one's rows first.
+    const coming = queueFrom === undefined && selectedList != null && listItemsOf !== selectedList;
+    if (coming && !force) return;
     const name =
       queueListId == null ? "Library" : (playlists.find((p) => p.id === queueListId)?.name ?? "Playlist");
     const items = queue.map((t) => ({
@@ -1072,13 +1079,17 @@
   async function openList(id: number | null) {
     selectedList = id;
     if (ruleFor !== null && ruleFor !== id) cancelRule();
+    let rows: MediaRow[] = [];
     try {
-      listItems = id == null ? [] : await invoke<MediaRow[]>("playlist_items", { id });
+      if (id != null) rows = await invoke<MediaRow[]>("playlist_items", { id });
     } catch (e) {
       // A smart list whose stored rule does not read says why (#165).
-      listItems = [];
       notice = e instanceof Error ? e.message : String(e);
     }
+    // Another was opened while these were read, and it is the one showing.
+    if (selectedList !== id) return;
+    listItems = rows;
+    listItemsOf = id;
   }
 
   // ---- managing the playlists themselves (D116) ----
@@ -1823,11 +1834,16 @@
     selMenu = false;
   }}
   onkeydown={(e) => {
+    // One press does one thing. It closes an open menu, or clears the search
+    // or drops the edit it was pressed in, which says so by preventDefault;
+    // only else does it clear the checks (D84). They outlast a search, and
+    // clearing the search took them with it.
     if (e.key === "Escape") {
+      const menu = addMenuFor != null || listMenuFor != null || selMenu;
       addMenuFor = null;
       listMenuFor = null;
       selMenu = false;
-      selected = [];
+      if (!menu && !e.defaultPrevented) selected = [];
     }
     // Ctrl+F is where anyone looks for find (D121).
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
@@ -2116,7 +2132,10 @@
               autofocus
               onkeydown={(e) => {
                 if (e.key === "Enter") finishRename(true);
-                else if (e.key === "Escape") finishRename(false);
+                else if (e.key === "Escape") {
+                  e.preventDefault();
+                  finishRename(false);
+                }
               }}
               onblur={() => finishRename(true)}
             />
@@ -2185,9 +2204,21 @@
           bind:value={search}
           bind:this={searchEl}
           onkeydown={(e) => {
-            if (e.key === "Escape") search = "";
+            // An empty box has no use for it, and leaves it to the checks.
+            if (e.key === "Escape" && search) {
+              e.preventDefault();
+              search = "";
+            }
           }}
         />
+        {#if saveable}
+          <!-- The common way to make a smart playlist (#165): keep this search.
+               It comes and goes, so it stands where the search box gives way
+               for it: after the buttons, it moved them from under the mouse. -->
+          <button class="mini" onclick={saveSmart} title="A playlist that stays this search as the library changes">
+            Save as smart playlist…
+          </button>
+        {/if}
         <div class="kinds" role="group" aria-label="Type">
           {#each [["all", "All"], ["audio", "Audio"], ["video", "Video"]] as [k, label] (k)}
             <button
@@ -2205,12 +2236,6 @@
             <option value="artist">Artist</option>
             <option value="longest">Longest</option>
           </select>
-        {/if}
-        {#if saveable}
-          <!-- The common way to make a smart playlist (#165): keep this search. -->
-          <button class="mini" onclick={saveSmart} title="A playlist that stays this search as the library changes">
-            Save as smart playlist…
-          </button>
         {/if}
       </div>
       <!-- The selection bar (D84): only while something is checked, so the
@@ -2467,7 +2492,10 @@
         bind:value={ceilingGb}
         onkeydown={(e) => {
           if (e.key === "Enter") saveCeiling();
-          if (e.key === "Escape") ceilingEditing = false;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            ceilingEditing = false;
+          }
         }}
       />
       <span>GB</span>
@@ -2661,6 +2689,9 @@
                    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); }
   .findbar .find:focus { outline: none; border-color: var(--accent); }
   .findbar .kinds { display: inline-flex; gap: 0; flex: 0 0 auto; }
+  /* The Save button, which comes and goes: cut short rather than wrapped, or
+     the row grows and moves the buttons under the mouse. */
+  .findbar > .mini { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .findbar .kinds .mini { border-radius: 0; }
   .findbar .kinds .mini + .mini { border-left-color: transparent; }
   .findbar .kinds .sel { border-color: var(--accent); color: var(--accent); }

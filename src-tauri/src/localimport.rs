@@ -170,29 +170,20 @@ fn is_ytdlp_work_file(p: &Path) -> bool {
         && crate::pipeline::video_id_of(Path::new(&format!("{whole}.{ext}"))).is_some()
 }
 
-/// What we could learn about a file without opening a subprocess.
-#[derive(Debug)]
+/// What a file says of itself, learned without opening a subprocess. `None`
+/// for what it does not say, which is not the same as saying it is nothing.
+#[derive(Debug, Default)]
 struct Tags {
-    title: String,
+    title: Option<String>,
     artist: Option<String>,
     duration_s: Option<f64>,
     bitrate_kbps: Option<u32>,
 }
 
-impl Tags {
-    /// What there is to go by when a file says nothing of itself.
-    fn from_name(path: &Path) -> Tags {
-        Tags {
-            title: path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Unknown")
-                .to_string(),
-            artist: None,
-            duration_s: None,
-            bitrate_kbps: None,
-        }
-    }
+/// The title there is to go by when a file says none.
+fn title_from_name(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    stem.unwrap_or("Unknown").to_string()
 }
 
 /// A file that remembers whether the disk failed to give up a byte of it.
@@ -224,11 +215,11 @@ impl<R: Seek> Seek for Heard<'_, R> {
     }
 }
 
-/// Read tags, falling back to the filename for the title.
+/// Read what a file says of itself.
 ///
 /// A missing tag is normal, not an error: plenty of real libraries are full of
-/// untagged rips. Falling back to the stem means the row is still usable, which
-/// matters more than being pure about metadata.
+/// untagged rips, and a `.webm` is never read for any. What stands in for one
+/// is `upsert`'s to say.
 ///
 /// A file that cannot be opened, or that the disk stops giving up part way,
 /// is an error: it has said nothing about its tags, and a row that already
@@ -252,9 +243,8 @@ fn tags_of(file: impl Read + Seek, path: &Path) -> io::Result<Tags> {
     if failed.get() {
         return Err(io::Error::other("the disk would not read it"));
     }
-    let named = Tags::from_name(path);
     let Ok(tagged) = tagged else {
-        return Ok(named);
+        return Ok(Tags::default());
     };
 
     let props = tagged.properties();
@@ -262,19 +252,13 @@ fn tags_of(file: impl Read + Seek, path: &Path) -> io::Result<Tags> {
     let bitrate_kbps = props.audio_bitrate();
 
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
-    let (title, artist) = match tag {
-        Some(t) => (
-            t.get_string(ItemKey::TrackTitle)
-                .map(str::to_string)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(named.title),
-            t.get_string(ItemKey::TrackArtist)
-                .map(str::to_string)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| t.get_string(ItemKey::AlbumArtist).map(str::to_string)),
-        ),
-        None => (named.title, None),
+    // A blank one says nothing.
+    let said = |key| {
+        let text = tag?.get_string(key)?;
+        (!text.trim().is_empty()).then(|| text.to_string())
     };
+    let title = said(ItemKey::TrackTitle);
+    let artist = said(ItemKey::TrackArtist).or_else(|| said(ItemKey::AlbumArtist));
 
     Ok(Tags {
         title,
@@ -479,7 +463,7 @@ pub fn only_renamed(conn: &Connection, root_id: i64, f: &mut Found) -> Result<()
             .optional()?;
         if let Some((id, size, title)) = row {
             if left.is_none_or(|(oldest, ..)| id < oldest) {
-                left = Some((id, size, title == Tags::from_name(Path::new(old)).title));
+                left = Some((id, size, title == title_from_name(Path::new(old))));
             }
         }
     }
@@ -667,27 +651,50 @@ pub fn put(conn: &Connection, root_id: i64, f: &Found, before: &Had) -> Result<P
 
 /// Write a file's row, upserted on `(root_id, relpath)` (D28). Returns its id
 /// and whether it is new.
+///
+/// A file that says nothing of itself goes in by its name. It has nothing to
+/// say to a row it already has either, when it is the file that row was made
+/// from, which its size tells: the title, the artist and the length there are
+/// its site's, and stay (D236). Another file by then, it is read as a new one.
 fn upsert(conn: &Connection, root_id: i64, f: &Found) -> Result<(i64, bool), DbError> {
-    let named;
-    let tags = match &f.tags {
-        Some(tags) => tags,
-        None => {
-            named = Tags::from_name(Path::new(&f.relpath));
-            &named
-        }
-    };
+    let silent = Tags::default();
+    let says = f.tags.as_ref().unwrap_or(&silent);
+    let by_name = title_from_name(Path::new(&f.relpath));
     // Ask first, because the counts are reported to the user and an UPSERT
     // cannot tell them apart: SQLite reports one changed row whether the
     // conflict clause inserted or updated, so counting `execute`'s return
     // called every re-scan a fresh import. One indexed lookup per file is a
     // cheap price for a message that is true.
-    let existing: Option<i64> = conn
+    let row = conn
         .query_row(
-            "SELECT id FROM media WHERE root_id = ?1 AND relpath = ?2",
+            "SELECT id, title, uploader, duration_s, filesize FROM media
+              WHERE root_id = ?1 AND relpath = ?2",
             rusqlite::params![root_id, f.relpath],
-            |r| r.get(0),
+            |r| {
+                let was = Tags {
+                    title: r.get(1)?,
+                    artist: r.get(2)?,
+                    duration_s: r.get(3)?,
+                    bitrate_kbps: None,
+                };
+                Ok((r.get::<_, i64>(0)?, was, r.get::<_, Option<i64>>(4)?))
+            },
         )
-        .ok();
+        .optional()?;
+    let existing = row.as_ref().map(|(id, ..)| *id);
+    let was = row
+        .filter(|(_, _, size)| size.is_some() && *size == f.filesize)
+        .map(|(_, was, _)| was)
+        .unwrap_or_default();
+    // A title that was only the file's name is the name it has now (D228).
+    let was_title = was
+        .title
+        .filter(|t| t.to_lowercase() != by_name.to_lowercase());
+    // A file that gives a title and no artist has none.
+    let was_artist = was.artist.filter(|_| says.title.is_none());
+    let title = says.title.clone().or(was_title).unwrap_or(by_name);
+    let artist = says.artist.clone().or(was_artist);
+    let duration_s = says.duration_s.or(was.duration_s);
 
     // D28: (root_id, relpath), never the absolute path.
     conn.execute(
@@ -702,11 +709,11 @@ fn upsert(conn: &Connection, root_id: i64, f: &Found) -> Result<(i64, bool), DbE
             root_id,
             f.relpath,
             f.kind,
-            tags.title,
-            tags.artist,
-            tags.duration_s,
+            title,
+            artist,
+            duration_s,
             f.container,
-            tags.bitrate_kbps,
+            says.bitrate_kbps,
             f.filesize,
             db::now(),
         ],
@@ -1129,7 +1136,8 @@ mod tests {
         std::fs::write(&f, b"not really an mp3").unwrap();
 
         let t = read_tags(&f).unwrap();
-        assert_eq!(t.title, "Some Old Rip");
+        let row = t.title.unwrap_or_else(|| title_from_name(&f));
+        assert_eq!(row, "Some Old Rip");
         assert!(t.artist.is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1153,7 +1161,7 @@ mod tests {
 
     /// D218: "could not be read" is not "has no tags". A file that would not
     /// open, or that the disk stopped giving up, is an error; one read to its
-    /// end that says nothing is named after itself, as it always was.
+    /// end that says nothing is an answer, and goes by its name.
     #[test]
     fn a_file_that_would_not_be_read_is_told_from_one_without_tags() {
         let named = Path::new("Some Old Rip.mp3");
@@ -1161,7 +1169,8 @@ mod tests {
         let pulled = tags_of(Pulled(io::Cursor::new(bytes.clone())), named);
         assert!(pulled.is_err(), "{pulled:?}");
         let whole = tags_of(io::Cursor::new(bytes), named).unwrap();
-        assert_eq!(whole.title, "Some Old Rip");
+        assert!(whole.title.is_none() && whole.artist.is_none(), "{whole:?}");
+        assert_eq!(title_from_name(named), "Some Old Rip");
 
         // A folder where the file was is a file that will not be read, on
         // either system: one refuses to open it and the other to read it.
@@ -1546,12 +1555,65 @@ mod tests {
         for tagged in ["Song", "Song, tagged"] {
             scan(&db, &dir, &|root, path, size| {
                 let mut found = Found::read(root, path, size)?;
-                found.tags.as_mut()?.title = tagged.to_string();
+                found.tags.as_mut()?.title = Some(tagged.to_string());
                 Some(found)
             })
             .unwrap();
             assert_eq!(titles(&db), [tagged]);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D236: a click on a root reads every file again, and one that says
+    /// nothing of itself (a `.webm`, an untagged rip) wrote its name over the
+    /// title its site had given it, and took the artist and the length along.
+    /// It is the same file while it has the size it had; another file under
+    /// that name is read as a new one.
+    #[test]
+    fn a_file_that_says_nothing_leaves_what_its_row_says() {
+        let dir = scratch("silent-row");
+        let db = library(&dir, &["Beach [abc].webm"]);
+        let add = |size: i64| {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO media (id, root_id, relpath, kind, title, uploader,
+                                               duration_s, filesize, added_at)
+                 VALUES (1, 1, 'Beach [abc].webm', 'video', 'Beach', 'Ian Stocker', 61.5, ?1, 0)",
+                [size],
+            )
+            .unwrap();
+        };
+        type Said = (String, Option<String>, Option<f64>);
+        let after = |says: fn(&mut Tags)| -> Said {
+            let read: &Reads = &|root, path, size| {
+                let mut found = Found::read(root, path, size)?;
+                says(found.tags.as_mut()?);
+                Some(found)
+            };
+            let report = scan(&db, &dir, read).unwrap();
+            assert_eq!((report.added, report.updated), (0, 1));
+            let conn = db.0.lock().unwrap();
+            conn.query_row("SELECT title, uploader, duration_s FROM media", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+        };
+        let ian = || Some("Ian Stocker".to_string());
+
+        add(1);
+        assert_eq!(after(|_| {}), ("Beach".into(), ian(), Some(61.5)));
+        // What the file does say is taken, and a title speaks for the artist.
+        let title = after(|t| t.title = Some("At Sea".into()));
+        assert_eq!(title, ("At Sea".into(), None, Some(61.5)));
+        add(1);
+        let artist = after(|t| t.artist = Some("Somebody".into()));
+        assert_eq!(
+            artist,
+            ("Beach".into(), Some("Somebody".into()), Some(61.5))
+        );
+        // Another size, another file.
+        add(9);
+        assert_eq!(after(|_| {}), ("Beach [abc]".into(), None, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
