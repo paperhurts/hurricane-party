@@ -38,21 +38,24 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// where the socket for a name is.
 pub const PIPE_NAME: &str = r"\\.\pipe\hurricane-party";
 
-/// Where the socket for a pipe named here is, on a system with Unix domain
-/// sockets (#187): the name after `\\.\pipe\`, with `.sock`, in `dir`.
+/// Where the socket for a name here is, on a system with Unix domain sockets
+/// (#187): what follows the name's last backslash (`\\.\pipe\` for a pipe,
+/// `Local\` for the companion's event), with `.sock`, in `dir`.
 /// `dir` is the platform's: `$XDG_RUNTIME_DIR` on Linux, so the control
 /// socket is `$XDG_RUNTIME_DIR/hurricane-party.sock` (control-api.md) and a
 /// viz stream `hurricane-party-viz-7f3a.sock` beside it. Pure, so the
 /// player and a client agree on it without either knowing the other's OS.
 pub fn socket_path(pipe: &str, dir: &std::path::Path) -> std::path::PathBuf {
-    let base = pipe.strip_prefix(r"\\.\pipe\").unwrap_or(pipe);
+    let base = pipe.rsplit('\\').next().unwrap_or(pipe);
     dir.join(format!("{base}.sock"))
 }
 
 /// Not part of the pipe protocol: the one name the player and its own
 /// desktop companion share outside it (#192, D161). The companion holds a
 /// named event under this name while it runs; the player's Cap'n Capy box
-/// sets it to send him off, however he was started. Here because both
+/// sets it to send him off, however he was started. Where there are Unix
+/// domain sockets it is a datagram socket at `socket_path`, which the
+/// companion listens on and the player writes to (D241). Here because both
 /// programs already depend on this crate, so the name is written once.
 pub const COMPANION_LEAVE_EVENT: &str = r"Local\hurricane-party-companion-leave";
 
@@ -573,6 +576,10 @@ mod tests {
         assert_eq!(
             socket_path(&viz::pipe_name(0x7f3a), dir),
             dir.join("hurricane-party-viz-7f3a.sock")
+        );
+        assert_eq!(
+            socket_path(COMPANION_LEAVE_EVENT, dir),
+            dir.join("hurricane-party-companion-leave.sock")
         );
     }
 

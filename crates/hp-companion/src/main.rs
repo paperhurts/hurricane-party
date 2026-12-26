@@ -230,6 +230,9 @@ impl Captain {
             self.work_read = Instant::now();
         }
 
+        // Heard even with no player there, when nobody is on screen to be
+        // touched: it is also how he finds out that the desktop has gone.
+        let hands = surface.hands();
         let Some(layout) = &self.layout else {
             return self.away(surface);
         };
@@ -238,7 +241,7 @@ impl Captain {
         let ledges = perch::ledges(layout, &self.work, body);
         // Carried, the hand is at his scruff: his feet hang this far below it.
         let hang = body.ay as f32 - brain::SCRUFF * scale as f32;
-        for h in surface.hands() {
+        for h in hands {
             self.brain.hand(h, hang);
         }
         // What the layout cannot say about the window he is on (D166).

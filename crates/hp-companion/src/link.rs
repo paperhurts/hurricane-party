@@ -11,7 +11,7 @@
 //! pipe of its own (`subscribe_viz`), read on a second thread that sends only
 //! the moment each beat starts.
 
-use hp_control::viz::{is_pipe_name, DecodeError};
+use hp_control::viz::DecodeError;
 use hp_control::{Frame, LayoutInfo, PIPE_NAME, PROTOCOL_VERSION};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::mpsc::Sender;
@@ -193,7 +193,7 @@ pub fn parse(line: &str) -> Line {
         // whoever's got to it first, and `\\host\share\x` in its answer would
         // have him sign in to `host` as the person he runs for.
         Some(VIZ_ID) => match result["stream"].as_str() {
-            Some(s) if is_pipe_name(s) => Line::Stream(s.into()),
+            Some(s) if crate::platform::is_stream(s) => Line::Stream(s.into()),
             other => {
                 eprintln!("hp-companion: {other:?} is not a viz stream; no dancing this time");
                 Line::Other
@@ -322,12 +322,10 @@ mod tests {
 
     #[test]
     fn the_viz_answer_names_the_stream() {
-        let line =
-            r#"{"id":4,"ok":true,"result":{"stream":"\\\\.\\pipe\\hurricane-party-viz-7f3a"}}"#;
-        assert_eq!(
-            parse(line),
-            Line::Stream(r"\\.\pipe\hurricane-party-viz-7f3a".into())
-        );
+        // As the player answers here: a pipe's name, or a socket's path.
+        let stream = crate::platform::endpoint(&hp_control::viz::pipe_name(0x7f3a));
+        let line = serde_json::json!({ "id": 4, "ok": true, "result": { "stream": stream } });
+        assert_eq!(parse(&line.to_string()), Line::Stream(stream));
     }
 
     /// D217: a name that is not the player's is never opened.

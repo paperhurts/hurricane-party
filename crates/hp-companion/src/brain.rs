@@ -73,6 +73,10 @@ pub const SCRUFF: f32 = 4.0;
 /// Something in front of his window where his feet are, for this long, and he
 /// is standing on nothing (D166). Long enough for a window dragged across him.
 pub const COVERED_FOR: f32 = 0.4;
+/// His window no longer minimised and still not showing for this long, and it
+/// is not coming back: it was closed while it was down. The layout is a moment
+/// behind the OS, and the player a moment behind Main.
+pub const BACK_WITHIN: f32 = 1.0;
 /// How far into his window's top (physical pixels) the OS is asked what is
 /// there: under his feet, and clear of his own sprite, which ends at them.
 pub const UNDERFOOT: i32 = 2;
@@ -185,6 +189,9 @@ pub struct Brain {
     grab: Option<Grab>,
     /// When the OS first said something was in front of his window.
     covered_since: Option<Moment>,
+    /// Minimised with his window: when the OS first said that it is not any
+    /// more, with the window not back yet.
+    waiting_since: Option<Moment>,
     rng: u64,
 }
 
@@ -214,6 +221,7 @@ impl Brain {
             placed: false,
             grab: None,
             covered_since: None,
+            waiting_since: None,
             rng: seed | 1,
         }
     }
@@ -224,6 +232,7 @@ impl Brain {
         self.under = None;
         self.grab = None;
         self.covered_since = None;
+        self.waiting_since = None;
         self.set(Mode::Idle { until: 0.0 });
     }
 
@@ -576,9 +585,11 @@ impl Brain {
 
     /// Minimised with his window: whether that is over, with him back where
     /// he stood on it, or gone with it to appear afresh. The layout is up to
-    /// 50 ms behind the OS, so he waits until both say the window is up.
+    /// 50 ms behind the OS, so he waits until both say the window is up, and
+    /// not for ever, since it can be closed while it is down.
     fn back(&mut self, along: i32, w: &World) -> bool {
         if w.seen.minimised {
+            self.waiting_since = None;
             return false;
         }
         let Some(id) = self.under.as_ref().map(|u| u.id.clone()) else {
@@ -590,8 +601,14 @@ impl Brain {
             return true;
         };
         if !perch::shown(w.layout).any(|s| s.id == id) {
-            return false;
+            let since = *self.waiting_since.get_or_insert(self.clock);
+            if self.ago(since) < BACK_WITHIN {
+                return false;
+            }
+            self.leave();
+            return true;
         }
+        self.waiting_since = None;
         // As far along its top as before, within its width if that changed,
         // on the stretch of it that is a ledge nearest there.
         let want = win.x + along.clamp(0, win.w - 1);
@@ -1143,6 +1160,26 @@ mod tests {
         s.seen.minimised = false;
         s.layout = layout(vec![win("library", 400, 700, 600, 300)]);
         s.run(0.1, None);
+        assert!(s.brain.is_shown());
+        assert_eq!(s.brain.feet(), (580, 700), "30% along the library");
+    }
+
+    /// Closed while it was down, as a playlist can be with Main minimised:
+    /// it is listed and hidden, and nothing is minimised any more.
+    #[test]
+    fn his_window_closed_while_minimised_he_does_not_wait_for_it_for_ever() {
+        let mut s = Sim::new(main_over_the_library());
+        s.run(0.1, None);
+        let mut main = win("main", 500, 400, 275, 116);
+        main.visible = false;
+        s.layout = layout(vec![main, win("library", 400, 700, 600, 300)]);
+        s.seen.minimised = true;
+        s.run(60.0, None);
+        assert!(!s.brain.is_shown(), "as long as it is minimised, so is he");
+        s.seen.minimised = false;
+        s.run(BACK_WITHIN / 2.0, None);
+        assert!(!s.brain.is_shown(), "it may be on its way");
+        s.run(BACK_WITHIN, None);
         assert!(s.brain.is_shown());
         assert_eq!(s.brain.feet(), (580, 700), "30% along the library");
     }
