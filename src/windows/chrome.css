@@ -591,6 +591,19 @@ body {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
   cursor: pointer;
 }
+/* Pause, drawn. The font's own two lines are thinner than a pixel at this size
+ * and ran together into one bar (#264). In whole pixels, so there is always a
+ * gap, and an odd width, so it centres in eleven. */
+.shade .sb .bars {
+  width: 5px;
+  height: 5px;
+  box-sizing: border-box;
+  border: solid currentColor;
+  border-width: 0 2px;
+  /* The press is the button's. These go when the song stops, and a press on
+   * something gone before it is let go is no click at all. */
+  pointer-events: none;
+}
 .shade .sb:hover {
   color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
