@@ -12,13 +12,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hurricane-party — an offline media player for Windows</title>
-<meta name="description" content="Save YouTube videos and MP3s to disk. Play them when the internet is down. A small Winamp-style player for Windows, no installer.">
+<title>hurricane-party — an offline media player for Windows and Linux</title>
+<meta name="description" content="Save YouTube videos and MP3s to disk. Play them when the internet is down. A small Winamp-style player for Windows and Linux.">
 <link rel="icon" href="img/favicon.png">
 <!-- What a pasted link shows in a chat: the Florida truck with the whole crew (#62). Absolute URL, as the card readers require. -->
 <meta property="og:type" content="website">
 <meta property="og:title" content="hurricane-party">
-<meta property="og:description" content="Save YouTube videos and MP3s to disk. Play them when the internet is down. A small Winamp-style player for Windows, no installer.">
+<meta property="og:description" content="Save YouTube videos and MP3s to disk. Play them when the internet is down. A small Winamp-style player for Windows and Linux.">
 <meta property="og:url" content="https://hurricane-party.paperhurts.dev/">
 <meta property="og:image" content="https://hurricane-party.paperhurts.dev/social.png">
 <meta property="og:image:width" content="1280">
@@ -64,6 +64,7 @@
   .hero h1 { font: 700 clamp(44px, 6vw, 76px)/0.95 var(--mono); letter-spacing: -2px; text-shadow: 0 0 18px color-mix(in srgb, var(--accent) 35%, transparent), 0 0 60px color-mix(in srgb, var(--accent) 15%, transparent); }
   .tagline { font-size: 20px; line-height: 1.45; color: var(--body); max-width: 520px; }
   .cta { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+  .gets { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
   .button { display: inline-flex; align-items: center; gap: 14px; padding: 18px 28px; background: var(--accent); color: var(--surface); font: 700 18px/1 var(--mono); letter-spacing: 0.5px; box-shadow: 0 0 0 1px var(--accent), 0 0 24px var(--accent-glow), 0 0 70px color-mix(in srgb, var(--accent) 18%, transparent); }
   .button:hover { background: var(--text); color: var(--surface); box-shadow: 0 0 0 1px var(--text), 0 0 30px color-mix(in srgb, var(--text) 50%, transparent); }
   .button.ghost { background: transparent; color: var(--accent); font-size: 15px; padding: 14px 22px; box-shadow: inset 0 0 0 1px var(--accent), 0 0 16px color-mix(in srgb, var(--accent) 25%, transparent); }
@@ -190,13 +191,16 @@
 <header class="hero wrap">
   <div class="hero-text">
     <div style="display:flex;flex-direction:column;gap:14px">
-      <div class="eyebrow strike">OFFLINE MEDIA PLAYER · WINDOWS</div>
+      <div class="eyebrow strike">OFFLINE MEDIA PLAYER · WINDOWS AND LINUX</div>
       <h1>hurricane-<br>party</h1>
       <p class="tagline">Save YouTube videos and MP3s to disk. Play them when the internet is down.</p>
     </div>
     <div class="cta">
-      <a class="button" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-windows.zip"><span style="font-size:20px">↓</span><span>Download for Windows</span></a>
-      <div class="meta"><b>hurricane-party-windows.zip</b> · {{version}} · {{size}}<br>No installer: unzip anywhere, run the exe. Windows 11.<br>Ubuntu too, from the first release after v1.5.3: <a href="#linux">how to install it</a>.</div>
+      <div class="gets">
+        <a class="button" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-windows.zip"><span style="font-size:20px">↓</span><span>Download for Windows</span></a>
+        <a class="button ghost" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-linux.deb"><span>↓</span><span>Download for Linux</span></a>
+      </div>
+      <div class="meta"><b>hurricane-party-windows.zip</b> · {{version}} · {{size}}<br>No installer: unzip anywhere, run the exe. Windows 11.<br><b>hurricane-party-linux.deb</b> · {{version}} · {{debsize}}<br>Ubuntu 24.04 or newer, on an Intel or AMD PC: <a href="#linux">how to install it</a>.</div>
     </div>
   </div>
   <img src="img/capybara-boombox.png" alt="A capybara in a yellow rain jacket holding a boombox over his head">
@@ -377,7 +381,7 @@
     <div class="blurbs">
       <div class="blurb"><div class="label">THE THEME</div><p>Pick Purricane under Look in Settings and every window turns over at once. It comes with a skin of its own: soft rounded chrome in floss pink, milk white, mint, periwinkle and butter, with words in Comic Sans.</p></div>
       <div class="blurb"><div class="label">THE KALEIDOSCOPE</div><p>A mandala sits in the round badge on Main. Bass pushes it out, the highs scatter dots at the rim, a beat makes it bloom, and its colour drifts once around the palette every minute and a half. 6 SEG and 8 SEG cut it into six or eight.</p></div>
-      <div class="blurb"><div class="label">CALM</div><p>It turns slowly and never flashes more than a few times a second, whatever the tempo. CALM holds it still and lets it answer the music in size only. Windows' reduced-motion setting does the same.</p></div>
+      <div class="blurb"><div class="label">CALM</div><p>It turns slowly and never flashes more than a few times a second, whatever the tempo. CALM holds it still and lets it answer the music in size only. Your system's reduced-motion setting does the same.</p></div>
     </div>
   </div>
   <div class="trio">
@@ -458,7 +462,7 @@
   <div class="stack">
     <div class="eyebrow">FOR TINKERERS</div>
     <h2>A control pipe and a viz stream.</h2>
-    <p class="lead">The player listens on a named pipe, and since v1.0 the protocol holds still: it only grows, so a program written against it keeps working. Anything on the machine can ask what is playing, skip or seek, search the library and play from it, see where the windows are, follow the analyser's colours, or read the analyser as a stream of frames, which is enough to drive an LED rig from the bass. <a href="https://github.com/paperhurts/hurricane-party/blob/main/docs/control-api.md">docs/control-api.md</a> is the reference, and <a href="https://github.com/paperhurts/hurricane-party/blob/main/examples/viz_bars.py">examples/viz_bars.py</a> is a small Python client to start from.</p>
+    <p class="lead">The player listens on a named pipe (on Linux, a socket), and since v1.0 the protocol holds still: it only grows, so a program written against it keeps working. Anything on the machine can ask what is playing, skip or seek, search the library and play from it, see where the windows are, follow the analyser's colours, or read the analyser as a stream of frames, which is enough to drive an LED rig from the bass. <a href="https://github.com/paperhurts/hurricane-party/blob/main/docs/control-api.md">docs/control-api.md</a> is the reference, and <a href="https://github.com/paperhurts/hurricane-party/blob/main/examples/viz_bars.py">examples/viz_bars.py</a> is a small Python client to start from.</p>
   </div>
 </section>
 
@@ -475,7 +479,7 @@
     <div><dt>Does my ZIP code go anywhere?</dt><dd>Only as a point on the map, when the app asks the Weather Service for the radar and the warnings there. The table that turns a ZIP code into that point is inside the app, so nobody is asked where you live.</dd></div>
     <div><dt>Can I keep music on a flash drive?</dt><dd>Yes: add the drive's folder as a library folder. While the drive is out, its tracks are hidden from the library and from what plays, with one line offering to show them. Plug it back in and they come back, even under a different drive letter.</dd></div>
     <div><dt>How would I know a file had gone bad?</dt><dd>It tells you. Every download is fingerprinted when it lands, and the library is checked over quietly after launch. Anything that changed, went short, or stopped opening is marked on its row, with the choice to accept it as it is or download it again.</dd></div>
-    <div id="linux"><dt>Does it run on Linux?</dt><dd>On Ubuntu 24.04 or newer, on an Intel or AMD PC, from the first release after v1.5.3. The <a href="https://github.com/paperhurts/hurricane-party/releases/latest">latest release</a> then has <code>hurricane-party-linux.deb</code> beside the zip. Open a terminal in the folder you saved it to and run <code>sudo apt install ./hurricane-party-linux.deb</code>. It is in your app grid after that. To update, close the player, delete the old file, download the new one and run the same line. There is no Mac version yet.</dd></div>
+    <div id="linux"><dt>Does it run on Linux?</dt><dd>On Ubuntu 24.04 or newer, on an Intel or AMD PC. Download <a href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-linux.deb"><code>hurricane-party-linux.deb</code></a>, open a terminal in the folder you saved it to and run <code>sudo apt install ./hurricane-party-linux.deb</code>. It is in your app grid after that. To update, close the player, delete the old file, download the new one and run the same line. There is no Mac version yet.</dd></div>
     <div><dt>Can I use my old Winamp skins?</dt><dd>Yes. Import skin… in Settings reads a classic .wsz. Most skins work, and one that uses something this player doesn't have tells you what it left out.</dd></div>
     <div><dt>Is there a light mode?</dt><dd>No, and there won't be. There is a bright theme, Purricane, pastel pink with a kaleidoscope, and Eyewall, the dark one it ships in.</dd></div>
     <div><dt>Is my library shared anywhere?</dt><dd>No. There is no account and no server. The list of what you have lives in a database file on your disk.</dd></div>
@@ -485,7 +489,10 @@
 
 <footer class="wrap rule">
   <div class="col">
-    <a class="button ghost" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-windows.zip"><span>↓</span><span>Download for Windows</span></a>
+    <div class="gets">
+      <a class="button ghost" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-windows.zip"><span>↓</span><span>Download for Windows</span></a>
+      <a class="button ghost" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-linux.deb"><span>↓</span><span>Download for Linux</span></a>
+    </div>
     <div class="links">
       <a href="https://github.com/paperhurts/hurricane-party">GITHUB</a>
       <a href="https://github.com/paperhurts/hurricane-party/releases">ALL RELEASES</a>

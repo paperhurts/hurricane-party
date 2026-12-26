@@ -1,8 +1,7 @@
 # The download page (#66): site/index.html built by tools/build-site.ps1 and
 # published to GitHub Pages. Runs when the page, the art, the tokens or the
-# script change on main, and on demand. The zip size on the page comes from
-# the latest release, so a new release should re-run this (workflow_dispatch)
-# once its asset is up.
+# script change on main, and on demand. The two sizes on the page come from
+# the latest release, and release-exe asks for a run once its files are up.
 name: pages
 
 on:
@@ -33,21 +32,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Zip size from the latest release
+      - name: The two sizes, from the latest release
         id: rel
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          bytes=$(gh api repos/${{ github.repository }}/releases/latest \
-            --jq '.assets[] | select(.name == "hurricane-party-windows.zip") | .size' 2>/dev/null || echo 0)
-          mb=$(( ${bytes:-0} / 1048576 ))
+          size() {
+            bytes=$(gh api repos/${{ github.repository }}/releases/latest \
+              --jq ".assets[] | select(.name == \"$1\") | .size" 2>/dev/null || echo 0)
+            echo $(( ${bytes:-0} / 1048576 ))
+          }
+          mb=$(size hurricane-party-windows.zip)
+          deb=$(size hurricane-party-linux.deb)
           echo "mb=$mb" >> "$GITHUB_OUTPUT"
-          echo "latest release asset: ${mb} MB"
+          echo "deb=$deb" >> "$GITHUB_OUTPUT"
+          echo "latest release: zip ${mb} MB, deb ${deb} MB"
 
       - name: Build the page
         shell: powershell
-        run: ./tools/build-site.ps1 -SizeMb ${{ steps.rel.outputs.mb }}
+        run: ./tools/build-site.ps1 -SizeMb ${{ steps.rel.outputs.mb }} -DebMb ${{ steps.rel.outputs.deb }}
 
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5

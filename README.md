@@ -74,7 +74,7 @@ the three that ship; the ones you import are in
 Windows 11 already has the WebView2 runtime. The first run trips SmartScreen because the
 exe is not signed: *More info*, then *Run anyway*.
 
-**On Linux:** from the first release after v1.5.3, the
+**On Linux:** the
 [latest release](https://github.com/paperhurts/hurricane-party/releases/latest) also has
 `hurricane-party-linux.deb`, for Ubuntu 24.04 or newer on an Intel or AMD PC (D239). Close
 the player if it is running, open a terminal in the folder the file is in, and:
