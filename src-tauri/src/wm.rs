@@ -377,15 +377,20 @@ impl WmState {
             tell(self, &side);
         }
         let sides = [self.graph.component(a), self.graph.component(b)];
-        // Not back on top of the other, which has gone nowhere.
-        let on = |l: &Layout| {
-            sides[0]
-                .iter()
-                .any(|w| bond::any_overlap(l, &[*w], &sides[1]))
+        // Not back on top of the other, which has gone nowhere, where staying
+        // up keeps them apart. It does not for a strip that will unroll there.
+        let on = |l: &Layout| -> usize {
+            let over = |w: &WindowId, o: &WindowId| bond::any_overlap(l, &[*w], &[*o]);
+            let of = |w| sides[1].iter().filter(|o| over(w, o)).count();
+            sides[0].iter().map(of).sum()
         };
-        if sides[0] != sides[1] && on(&expanded(self)) && !on(&self.layout) {
+        if sides[0] != sides[1] && on(&self.layout) == 0 {
             for side in &sides {
+                let (had, over) = (self.raised.clone(), on(&expanded(self)));
                 forget(self, side);
+                if on(&expanded(self)) >= over {
+                    self.raised = had;
+                }
             }
         }
         true
@@ -693,7 +698,7 @@ fn land_restored(
         .collect();
     let (mut layout, up) = rolled_up(&layout, graph, &strips, confine.then_some(monitors));
     // D245: what came up can stand above where anything did.
-    if !confine {
+    if !confine && up.values().any(|up| *up != 0) {
         layout = reach_layout(&layout, graph, monitors, zoom);
     }
     // D242: a stack saved on a taller display, or before anything fitted it,
@@ -2429,17 +2434,20 @@ pub fn splitter_start(app: &AppHandle, id: WindowId, edge: Edge) -> bool {
 
 /// The bond sitting on a given edge of a window, in canonical form.
 fn seam_on(state: &WmState, id: WindowId, edge: Edge) -> Option<Bond> {
+    // The one there is to see, if any is: a strip can hold others open (D245).
+    let open = bond::violations(&state.graph, &state.layout);
     state
         .graph
         .bonds
         .iter()
-        .find(|b| match (b.edge, b.a == id, edge) {
+        .filter(|b| match (b.edge, b.a == id, edge) {
             (Edge::Right, true, Edge::Right) => true,
             (Edge::Right, false, Edge::Left) => b.b == id,
             (Edge::Bottom, true, Edge::Bottom) => true,
             (Edge::Bottom, false, Edge::Top) => b.b == id,
             _ => false,
         })
+        .min_by_key(|b| open.iter().any(|(o, _)| o == *b))
         .copied()
 }
 
@@ -2884,11 +2892,12 @@ fn raised(
 /// without, leaves that behind: a narrow display over a wide one.
 ///
 /// `since` is what was rolled up before, and how far up the windows stand for
-/// that, where it is one click that has changed it. Then they move by what the
-/// click changes. Undocked and docked in between, they need not stand where
-/// they would have been put, and the window clicked is not to jump there. With
-/// none rolled up any more they are as they are with none rolled up, from
-/// where the last one is.
+/// that, where it is one click that has changed it. Undocked and docked in
+/// between, they need not stand where they would have been put, and the window
+/// clicked is not to jump there. So each moves by what the click changes for
+/// it. Where that leaves one over another, or apart from the rest, and putting
+/// them all where they belong around the window clicked does not, they are put
+/// there. So they are with none rolled up any more.
 fn roll_up_group(
     down: &Layout,
     layout: &mut Layout,
@@ -2898,19 +2907,6 @@ fn roll_up_group(
     since: Option<(&BTreeMap<WindowId, Px>, &Raised)>,
     on: Option<&[MonitorInfo]>,
 ) -> Raised {
-    let up = |come: bool| {
-        let mut up = raised(down, graph, group, strips, come);
-        let rolled_up = group.iter().any(|id| strips.contains_key(id));
-        if let Some((strips, is)) = since {
-            let was = raised(down, graph, group, strips, come);
-            let by = |id: &WindowId| is.get(id).copied().unwrap_or(0) - was[id];
-            let last = group.iter().find(|id| strips.contains_key(id));
-            for (id, up) in &mut up {
-                *up += by(last.filter(|_| !rolled_up).unwrap_or(id));
-            }
-        }
-        up
-    };
     let put = |up: &Raised| {
         let mut l = layout.clone();
         for (id, up) in up {
@@ -2924,6 +2920,36 @@ fn roll_up_group(
             );
         }
         l
+    };
+    // How many windows lie over one another, and pieces the group is in.
+    let faults = |up: &Raised| {
+        let (l, mut touching) = (put(up), WindowGraph::new());
+        for (i, id) in group.iter().enumerate() {
+            for b in bonds_after_drag(&l, &[*id], &group[i + 1..]) {
+                touching.insert(b);
+            }
+        }
+        bond::overlapping_pairs(&l, group).len() + touching.components(group).len()
+    };
+    let up = |come: bool| {
+        let next = raised(down, graph, group, strips, come);
+        let Some((since, is)) = since else {
+            return next;
+        };
+        let was = raised(down, graph, group, since, come);
+        let off = |id: &WindowId| is.get(id).copied().unwrap_or(0) - was[id];
+        let mut changed = group
+            .iter()
+            .filter(|id| strips.contains_key(id) != since.contains_key(id));
+        let around = changed.next().map_or(0, off);
+        let each: Raised = next.iter().map(|(id, up)| (*id, up + off(id))).collect();
+        let round: Raised = next.iter().map(|(id, up)| (*id, up + around)).collect();
+        let rolled_up = group.iter().any(|id| strips.contains_key(id));
+        if !rolled_up || faults(&round) < faults(&each) {
+            round
+        } else {
+            each
+        }
     };
     // Left behind once, it is until the click that would bring it up again.
     let behind = since.is_some_and(|(strips, is)| {
@@ -4769,7 +4795,7 @@ fn rederive_whole(
         .collect();
     let on = confine.then_some(&s.monitors[..]);
     let (mut layout, up) = rolled_up(&layout, &graph, &strips, on);
-    if !confine {
+    if !confine && up.values().any(|up| *up != 0) {
         // What came up can stand above where anything did.
         layout = reach_layout(&layout, &graph, &s.monitors, new_zoom);
     }
@@ -9659,6 +9685,88 @@ mod tests {
             assert_eq!(s.layout, before);
             assert_eq!(s.raised, Raised::new(), "nothing is rolled up");
         }
+    }
+
+    /// The EQ undocked from under the strip, which unrolls over it whatever is
+    /// done. Main beside it is docked still, and goes back to its place.
+    #[test]
+    fn a_window_still_docked_goes_back_when_another_was_undocked() {
+        for confine in [false, true] {
+            let mut s = docked((575, 564), (300, 680), Rect::new(300, 100, 275, 580));
+            s.graph.break_bond(MAIN, EQ);
+            let before = s.layout.clone();
+            rolled(&mut s, &[PLAYLIST], confine);
+            break_seam(&mut s, EQ, Edge::Top).unwrap();
+            rolled(&mut s, &[PLAYLIST], confine);
+            assert_eq!(s.layout[&MAIN], before[&MAIN]);
+            assert_eq!(s.layout[&PLAYLIST], before[&PLAYLIST]);
+        }
+    }
+
+    /// Main over the EQ and the playlist beside both. Main rolled up and the EQ
+    /// undocked from it, the playlist rolled up leaves the EQ where it is, and
+    /// all of it as it would be without the undocking.
+    #[test]
+    fn undocked_from_a_strip_above_it_a_window_comes_up_no_further() {
+        for confine in [false, true] {
+            for last in [[PLAYLIST, EQ], [EQ, PLAYLIST]] {
+                let start = || docked((575, 300), (575, 416), Rect::new(300, 300, 275, 464));
+                let mut s = start();
+                rolled(&mut s, &[MAIN], confine);
+                break_seam(&mut s, MAIN, Edge::Bottom).unwrap();
+                assert_eq!(s.graph.component(MAIN), CLASSIC);
+                let mut docked = start();
+                rolled(&mut docked, &[MAIN], confine);
+                for id in last {
+                    rolled(&mut s, &[id], confine);
+                    rolled(&mut docked, &[id], confine);
+                    assert_eq!(s.layout, docked.layout, "{id:?}");
+                }
+                rolled(&mut s, &CLASSIC, confine);
+                assert_eq!(s.layout, start().layout);
+            }
+        }
+    }
+
+    /// The seam is double-clicked on the strip's side, where the playlist has
+    /// another with the EQ, older and not there to be seen. It is the one with
+    /// Main that comes undone, and it frees both.
+    #[test]
+    fn the_seam_undocked_is_the_one_there_is_to_see() {
+        let mut s = docked((575, 400), (575, 516), Rect::new(300, 100, 275, 580));
+        s.graph.isolate(MAIN);
+        dropped(&mut s, MAIN, Rect::new(1200, 400, 275, 116));
+        dropped(&mut s, MAIN, Rect::new(575, 400, 275, 116));
+        assert_eq!(s.graph.bonds.len(), 3);
+        rolled(&mut s, &[PLAYLIST], false);
+        break_seam(&mut s, PLAYLIST, Edge::Right).unwrap();
+        assert_eq!(s.graph.component(PLAYLIST), vec![PLAYLIST]);
+    }
+
+    /// Windows, with nothing rolled up: a group too tall for the screen lands
+    /// at a launch where it did before D245.
+    #[test]
+    fn a_launch_with_nothing_rolled_up_is_as_it_was() {
+        let mut desk = mon(0, 0, 1920, 1080, 1.0);
+        desk.work.h = 1040;
+        let s = doubled(
+            Rect::new(850, 928, 550, 232),
+            Rect::new(850, 1160, 550, 232),
+            Rect::new(300, 0, 550, 1160),
+            vec![desk],
+        );
+        let (layout, _) = land_restored(
+            s.layout.clone(),
+            &s.graph,
+            &s.shaded,
+            &s.monitors,
+            2.0,
+            false,
+            &|_, _| 1.0,
+        );
+        let before = reach_layout(&s.layout, &s.graph, &s.monitors, 2.0);
+        assert_eq!(layout, before);
+        assert!(is_on_screen(layout[&EQ], &s.monitors));
     }
 
     /// Main dropped beside a stack whose top window is a strip, its top level
