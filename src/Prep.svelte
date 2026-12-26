@@ -17,7 +17,8 @@
   } from "./lib/prep";
   import { pressure, sayPressure, size, used, type StorageStatus } from "./lib/storage";
   import { firstPresses } from "./lib/press";
-  import type { RadarSite, RadarStatus } from "./lib/radar";
+  import Dropdown from "./lib/Dropdown.svelte";
+  import { siteChoices, type RadarSite, type RadarStatus } from "./lib/radar";
   import { flight, saving, type Pressed } from "./lib/preprun";
   import pockets from "./assets/capybara-seagull-pockets.png";
 
@@ -66,7 +67,6 @@
   let p = $derived(plan(lines, reads, picks, wantVideo, storage));
   let chosen = $derived(wantVideo ? p.video : p.audio);
   let press = $derived(storage && chosen.bytes > 0 ? pressure(storage, chosen.bytes) : null);
-  let states = $derived([...new Set(sites.map((s) => s.state))].sort());
   let showProgress = $derived(progress != null && progress.id !== hidden);
   let inFlight = $derived(flight(progress) > 0);
   // The press's answer is shown only while it is true of the run as it is
@@ -378,16 +378,7 @@
     <!-- Optional, and never in the way of the button (the owner's call on #163). -->
     <label class="radar">
       <span class="dim">Radar loop: not saved for the outage.</span>
-      <select value="" onchange={(e) => pickRadar(e.currentTarget.value)}>
-        <option value="">Pick your radar…</option>
-        {#each states as st (st)}
-          <optgroup label={st}>
-            {#each sites.filter((s) => s.state === st) as s (s.id)}
-              <option value={s.id}>{s.id} — {s.name}</option>
-            {/each}
-          </optgroup>
-        {/each}
-      </select>
+      <Dropdown choices={siteChoices(sites, "Pick your radar…")} value="" onpick={pickRadar} label="Your radar" />
     </label>
   {:else if radar?.centre}
     <p class="dim radar">Radar loop: {radar.centre.label} fills while this runs, whatever the theme.</p>
@@ -502,7 +493,7 @@
   .free { font-size: 11px; letter-spacing: 0.5px; flex: 0 0 auto; }
   .say { margin: 0; font-size: 12px; }
   .radar { display: flex; align-items: center; gap: 8px; font-size: 11px; margin: 0; }
-  .radar select { font: inherit; font-size: 11px; color: var(--text); background: var(--surface); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+  .radar :global(.dropdown) { --dropdown-pad: 1px 4px; --dropdown-edge: 35%; }
   .press { display: flex; gap: 10px; }
   .go { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 12px;
         background: color-mix(in srgb, var(--accent) 8%, transparent); }

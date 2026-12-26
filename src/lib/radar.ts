@@ -10,9 +10,22 @@
 // the words say that in its place, and the loop is not called live (D208).
 
 import tokens from "../../design/tokens.json";
+import type { Choice } from "./dropdown";
 import type { WindowName } from "./skin";
 
 export type RadarSite = { id: string; name: string; state: string; lat: number; lon: number; region: string };
+
+/** The radars as a dropdown's lines, under their states, after a first line for `none`. */
+export function siteChoices(sites: readonly RadarSite[], none: string): Choice[] {
+  const states = [...new Set(sites.map((s) => s.state))].sort();
+  return [
+    { value: "", label: none },
+    ...states.flatMap((state) =>
+      sites.filter((s) => s.state === state).map((s) => ({ value: s.id, label: `${s.id} — ${s.name}`, group: state })),
+    ),
+  ];
+}
+
 /** What the loop is centred on: a radar picked, or a ZIP code typed (#161).
  * Exactly one of `site` and `zip` is set; `label` is what the windows say,
  * `KJAX` or `ZIP 32207`. */

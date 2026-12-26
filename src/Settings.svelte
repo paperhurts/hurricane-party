@@ -31,7 +31,8 @@
   } from "./lib/skins";
   import { putOn, putOnTheme, reasonOf, sayRefused } from "./lib/wearing";
   import { sayBlind, wszManifest } from "./lib/wsz";
-  import type { RadarSite, RadarStatus } from "./lib/radar";
+  import Dropdown from "./lib/Dropdown.svelte";
+  import { siteChoices, type RadarSite, type RadarStatus } from "./lib/radar";
   import {
     backdropPng,
     madeManifest,
@@ -160,16 +161,14 @@
   }
 
   /** A skin picked from the list. One that does not go on leaves the list,
-   * like the windows, on the one that is on. */
-  async function pickSkin(list: HTMLSelectElement) {
-    const id = list.value;
+   * like the windows, on the one that is on: it shows what was asked for only
+   * until this is done. */
+  async function pickSkin(id: string) {
     try {
-      if (await setSkin(id)) return;
+      await setSkin(id);
     } catch (e) {
       sayNo(sayRefused({ id, reason: reasonOf(e), kept: skin }));
     }
-    // Unless it is the list that has asked for another one since.
-    if (list.value === id) list.value = skin;
   }
 
   /**
@@ -383,7 +382,6 @@
   // (D140) and a ZIP code can be set before Cone is put on.
   let radarSites = $state<RadarSite[]>([]);
   let radar = $state<RadarStatus | null>(null);
-  let radarStates = $derived([...new Set(radarSites.map((s) => s.state))].sort());
   // Which control shows. It follows what the loop is centred on, and a flip on
   // its own changes nothing until a radar is picked or a ZIP code entered.
   let centreBy = $state<"radar" | "zip">("radar");
@@ -759,25 +757,16 @@
         <h2>Look</h2>
         <label class="row" title="The colours and type of the library, and of every skin that wears the theme">
           <span class="k">Theme</span>
-          <select value={theme} onchange={(e) => setTheme(e.currentTarget.value)}>
-            {#each WEARABLE as t (t)}<option value={t}>{themeLabel(t)}</option>{/each}
-          </select>
+          <Dropdown choices={WEARABLE.map((t) => ({ value: t, label: themeLabel(t) }))} value={theme} onpick={setTheme} label="Theme" />
         </label>
         <label class="row" title="What the three classic windows wear">
           <span class="k">Skin</span>
-          <select
-            value={skin}
-            onchange={(e) => pickSkin(e.currentTarget)}
-          >
-            {#each skins as s (s)}<option value={s}>{s}</option>{/each}
-          </select>
+          <Dropdown choices={skins.map((s) => ({ value: s, label: s }))} value={skin} onpick={pickSkin} label="Skin" />
         </label>
         {#if picturePlace}
           <label class="row" title="Which part of the picture shows behind the three windows">
             <span class="k">Picture</span>
-            <select value={picturePlace} onchange={(e) => movePicture(e.currentTarget.value as PicturePlace)}>
-              {#each PLACES as p (p)}<option value={p}>{p}</option>{/each}
-            </select>
+            <Dropdown choices={PLACES.map((p) => ({ value: p, label: p }))} value={picturePlace} onpick={movePicture} label="Picture" />
           </label>
         {/if}
         <label class="row check" title="The halo on the player's buttons, clock and lit rows">
@@ -816,21 +805,13 @@
         <div class="row">
           <span class="k"></span>
           {#if centreBy === "radar"}
-            <select
-              aria-label="Radar"
+            <Dropdown
+              label="Radar"
               title="The NWS radar nearest you. Only its name is kept, on this PC"
+              choices={siteChoices(radarSites, "Pick…")}
               value={radar?.centre?.site ?? ""}
-              onchange={(e) => setRadar(e.currentTarget.value)}
-            >
-              <option value="">Pick…</option>
-              {#each radarStates as st (st)}
-                <optgroup label={st}>
-                  {#each radarSites.filter((s) => s.state === st) as s (s.id)}
-                    <option value={s.id}>{s.id} — {s.name}</option>
-                  {/each}
-                </optgroup>
-              {/each}
-            </select>
+              onpick={setRadar}
+            />
           {:else}
             <input
               class="zip"
@@ -861,9 +842,7 @@
         </label>
         <div class="row">
           <span class="k">Who</span>
-          <select aria-label="Which companion" value={companionPick} onchange={(e) => pickCompanion(e.currentTarget.value)}>
-            {#each companions as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
-          </select>
+          <Dropdown label="Which companion" choices={companions.map((c) => ({ value: c.id, label: c.name }))} value={companionPick} onpick={pickCompanion} />
           <button
             class="quiet"
             onclick={removeCompanion}
@@ -899,9 +878,7 @@
         {/if}
         <label class="row">
           <span class="k">At once</span>
-          <select class="narrow" value={concurrency} onchange={(e) => setConc(+e.currentTarget.value)}>
-            {#each [1, 2, 3, 4] as n}<option value={n}>{n}</option>{/each}
-          </select>
+          <Dropdown class="narrow" choices={[1, 2, 3, 4].map((n) => ({ value: n, label: String(n) }))} value={concurrency} onpick={setConc} label="At once" />
         </label>
         <div class="row">
           <span class="k">Sign-in</span>
@@ -914,20 +891,20 @@
           >
             {cookies ? "Cookies ✓" : "Cookies file…"}
           </button>
-          <select
+          <!-- Windows lets another program read Firefox's cookie store and
+               not Chromium's, so the list says which is which (D113). It is
+               not waited for: the control says Reading…, not the browser. -->
+          <Dropdown
             disabled={reading}
+            choices={[
+              { value: "", label: reading ? "Reading…" : "From a browser…", disabled: true },
+              ...browsers.map((b) => ({ value: b.spec, label: b.label })),
+            ]}
             value=""
-            onchange={(e) => {
-              fromBrowser(e.currentTarget.value);
-              e.currentTarget.value = "";
-            }}
+            onpick={(spec) => void fromBrowser(spec)}
+            label="Read cookies from a browser"
             title="Read cookies straight out of a browser you are signed in with"
-          >
-            <option value="" disabled selected>{reading ? "Reading…" : "From a browser…"}</option>
-            <!-- Windows lets another program read Firefox's cookie store and
-               not Chromium's, so the list says which is which (D113). -->
-            {#each browsers as b (b.spec)}<option value={b.spec}>{b.label}</option>{/each}
-          </select>
+          />
           {#if cookies}
             <button class="quiet" onclick={clearCookies} title="Stop using that file">&times;</button>
           {/if}
@@ -1018,15 +995,15 @@
   h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text); }
   .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; min-width: 0; }
   .row > .k { flex: 0 0 76px; color: color-mix(in srgb, var(--text) 58%, transparent); }
-  .row select { flex: 1 1 auto; min-width: 0; }
-  .row select.narrow { flex: 0 0 64px; }
+  .row :global(.dropdown) { flex: 1 1 auto; font-size: 13px; --dropdown-pad: 5px 4px 5px 12px; --dropdown-round: 3px; }
+  .row :global(.dropdown.narrow) { flex: 0 0 64px; }
   .row.check { cursor: pointer; }
   .row input[type="checkbox"] { margin: 0; }
   .val { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
          color: color-mix(in srgb, var(--text) 58%, transparent); }
   .val.warn, .note.warn { color: var(--warn); }
   .note { margin: 6px 0 0; font-size: 12px; color: color-mix(in srgb, var(--text) 40%, transparent); }
-  select, input:not([type="checkbox"]) { font: inherit; font-size: 13px; padding: 4px 8px; border-radius: 3px; background: var(--surface);
+  input:not([type="checkbox"]) { font: inherit; font-size: 13px; padding: 4px 8px; border-radius: 3px; background: var(--surface);
                   color: var(--text); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); }
   .zip { width: 12ch; }
   .help { margin: 4px 0 4px 84px; padding-left: 18px; font-size: 12px; line-height: 1.5; color: var(--text); }
