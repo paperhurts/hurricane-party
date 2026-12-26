@@ -119,9 +119,9 @@ jobs:
           persist-credentials: false
 
       # A release is what its tag says. Any other build is named so that apt
-      # puts it in over the release before it and over every run before it,
-      # and the next release over it: 1.5.3+22 comes after 1.5.3, and 1.5.4~23
-      # before 1.5.4.
+      # puts it in over the release before it and over earlier runs of the same
+      # version, and the next release over it: 1.5.3+22 comes after 1.5.3, and
+      # 1.5.4~23 before 1.5.4.
       - name: Version
         id: version
         run: |
