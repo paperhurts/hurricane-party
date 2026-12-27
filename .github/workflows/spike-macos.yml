@@ -23,9 +23,8 @@ jobs:
       matrix:
         include:
           - { os: macos-15, way: now, env: "" }
-          - { os: macos-15, way: no-roots, env: "--env HP_SPIKE_ROOTS=none" }
-          - { os: macos-15, way: in-turn, env: "--env HP_SPIKE_ROOTS=none --env HP_SPIKE_TURNS=1" }
-          - { os: macos-26, way: now, env: "" }
+          - { os: macos-15, way: again-a, env: "--env HP_SPIKE_AGAIN=1" }
+          - { os: macos-15, way: again-b, env: "--env HP_SPIKE_AGAIN=1" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:

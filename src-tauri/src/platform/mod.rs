@@ -616,7 +616,7 @@ pub fn unit(_scale: f64) -> f64 {
 /// Whether the platform moves a drag on by itself, and the page's own frames
 /// are not wanted.
 #[cfg(target_os = "macos")]
-pub use mac::{follow, follows, pressed};
+pub use mac::{end_page, follow, follows, pressed};
 
 #[cfg(not(target_os = "macos"))]
 pub fn follow(_app: &tauri::AppHandle) {}
@@ -625,6 +625,9 @@ pub fn follow(_app: &tauri::AppHandle) {}
 pub fn follows() -> bool {
     false
 }
+
+#[cfg(not(target_os = "macos"))]
+pub fn end_page(_w: &tauri::WebviewWindow) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn pressed() -> Option<(i32, i32)> {

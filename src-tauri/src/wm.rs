@@ -787,6 +787,41 @@ fn spike_turns() -> bool {
     std::env::var_os("HP_SPIKE_TURNS").is_some()
 }
 
+/// `HP_SPIKE_AGAIN`: a page that has not begun after two seconds has its
+/// process ended and is asked for again, up to five times.
+pub fn spike_ask_again(app: &AppHandle) {
+    if std::env::var_os("HP_SPIKE_AGAIN").is_none() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let began = |who: &str| {
+            let who = format!("{who} began");
+            SPIKE_SAID.lock().unwrap().contains(&who)
+        };
+        let pages = [
+            ("library", "index.html"),
+            (label_of(MAIN), entry_of(MAIN)),
+            (label_of(EQ), entry_of(EQ)),
+            (label_of(PLAYLIST), entry_of(PLAYLIST)),
+        ];
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            for (label, page) in pages.iter().filter(|(l, _)| !began(l)) {
+                let Some(w) = app.get_webview_window(label) else {
+                    continue;
+                };
+                eprintln!("spike-again {label}");
+                platform::end_page(&w);
+                let to = format!("tauri://localhost/{page}");
+                if let Err(e) = w.navigate(to.parse().unwrap()) {
+                    eprintln!("spike-again {e}");
+                }
+            }
+        }
+    });
+}
+
 /// Which pages have said they run, or have finished, in order.
 pub static SPIKE_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
 

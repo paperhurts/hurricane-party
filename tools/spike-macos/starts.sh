@@ -10,14 +10,14 @@ shift 2
 data="$HOME/Library/Application Support/dev.paperhurts.hurricane-party"
 short=0
 i=0
-asked() { grep -o 'spike-hello [a-z]*' "$log" | sort -u | cut -d' ' -f2 | paste -sd' ' -; }
+asked() { grep -oE 'spike-hello [a-z]*|spike-page library Finished' "$log" | sed 's/page //' | cut -d' ' -f2 | sort -u | paste -sd' ' -; }
 while [ $i -lt "$times" ]; do
   i=$((i + 1))
   log="$PWD/shots/start-$i.log"
   : > "$log"
   open -n --stdout "$log" --stderr "$log" "$@" "$app"
   t=0
-  while [ $t -lt 40 ] && [ "$(asked | wc -w)" -lt 3 ]; do t=$((t + 1)); sleep 0.25; done
+  while [ $t -lt 40 ] && [ "$(asked | wc -w)" -lt 4 ]; do t=$((t + 1)); sleep 0.25; done
   if [ $t -ge 40 ]; then
     short=$((short + 1))
     echo "start $i: after 10 s only these pages run: $(asked)"
@@ -32,8 +32,9 @@ while [ $i -lt "$times" ]; do
     sleep 4
     echo "   with those ended, these pages run: $(asked)"
   else
-    echo "start $i: all three run after $((t * 250)) ms"
-    rm -f "$log"
+    again=$(grep -oE 'spike-again [a-z]+$' "$log" | cut -d' ' -f2 | paste -sd' ' -)
+    echo "start $i: all four run after $((t * 250)) ms${again:+; asked for again: $again}"
+    [ -n "$again" ] || rm -f "$log"
   fi
   pkill -x hurricane-party
   sleep 1.5

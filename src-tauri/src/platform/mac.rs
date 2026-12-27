@@ -259,6 +259,24 @@ static PRESSED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 /// `HP_SPIKE_PRESS=cursor` leaves a press to the cursor, as the page's word
 /// of it is taken on Windows and Linux.
+/// Ends the process of a page that never began, so that the page can be asked
+/// for again: a page that has not begun is not one WebKit loads by itself.
+pub fn end_page(w: &tauri::WebviewWindow) {
+    let label = w.label().to_string();
+    let asked = w.with_webview(move |v| unsafe {
+        let v = v.inner() as *mut AnyObject;
+        let end = sel!(_killWebContentProcessAndResetState);
+        let has: Bool = msg_send![v, respondsToSelector: end];
+        eprintln!("spike-again {label} has it {}", has.as_bool());
+        if has.as_bool() {
+            let _: () = msg_send![v, _killWebContentProcessAndResetState];
+        }
+    });
+    if let Err(e) = asked {
+        eprintln!("spike-again {e}");
+    }
+}
+
 pub fn pressed() -> Option<(i32, i32)> {
     if std::env::var_os("HP_SPIKE_PRESS").is_some() {
         return None;

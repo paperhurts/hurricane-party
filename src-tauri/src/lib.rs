@@ -2252,7 +2252,10 @@ pub fn run() {
     tauri::Builder::default()
         .on_page_load(|w, p| {
             eprintln!("spike-page {} {:?}", w.label(), p.event());
-            if w.label() == "library" && p.event() == tauri::webview::PageLoadEvent::Finished {
+            if p.event() == tauri::webview::PageLoadEvent::Started {
+                let began = format!("{} began", w.label());
+                wm::SPIKE_SAID.lock().unwrap().push(began);
+            } else if w.label() == "library" {
                 wm::SPIKE_SAID.lock().unwrap().push("library".into());
             }
         })
@@ -2377,6 +2380,7 @@ pub fn run() {
             // ownership topology behind them are real.
             wm::show_classic_windows(&handle)?;
             wm::spike_take_turns(&handle);
+            wm::spike_ask_again(&handle);
             // D62: the display watchdog. Polls rather than hooking
             // WM_DISPLAYCHANGE, and covers a group already stranded at launch
             // as well as one stranded while running.
