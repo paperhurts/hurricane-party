@@ -564,7 +564,7 @@ pub fn settle(
 /// that is not mapped (GTK reports tao's default 800x600 at 0,0 for one), so a
 /// hidden window has no answer yet: None. On Windows an undecorated window's
 /// outer rect is its own, and a hidden window has its real rect.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn rect_of(
     w: &tauri::WebviewWindow,
 ) -> Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
@@ -574,7 +574,7 @@ pub fn rect_of(
     Some((w.inner_position().ok()?, w.inner_size().ok()?))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn rect_of(
     w: &tauri::WebviewWindow,
 ) -> Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
@@ -586,6 +586,9 @@ mod windows_impl;
 
 #[cfg(not(windows))]
 mod stub;
+
+#[cfg(target_os = "macos")]
+mod mac;
 
 #[cfg(target_os = "linux")]
 mod x11_impl;
