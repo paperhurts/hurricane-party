@@ -15,7 +15,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Ways of starting, sixty times each: a push that says [ways].
+  ways:
+    if: contains(github.event.head_commit.message, '[ways]')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, way: now, env: "" }
+          - { os: macos-15, way: no-roots, env: "--env HP_SPIKE_ROOTS=none" }
+          - { os: macos-15, way: in-turn, env: "--env HP_SPIKE_ROOTS=none --env HP_SPIKE_TURNS=1" }
+          - { os: macos-26, way: now, env: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          mkdir -p src-tauri/binaries shots
+          for t in yt-dlp deno ffmpeg; do : > "src-tauri/binaries/$t-$(rustc -vV | sed -n 's/^host: //p')"; done
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+            crates/hp-control/target
+            crates/hp-companion/target
+          key: spike-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock') }}
+          restore-keys: spike-${{ matrix.os }}-
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: |
+          npm install -g pnpm@9.15.9
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm tauri build --debug --bundles app
+      - name: Sixty starts
+        run: |
+          app="$PWD/$(ls -d src-tauri/target/debug/bundle/macos/*.app)"
+          sh tools/spike-macos/starts.sh "$app" 60 ${{ matrix.env }} 2>&1 | tee shots/starts.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ways-${{ matrix.os }}-${{ matrix.way }}
+          path: shots
+          retention-days: 14
+
   look:
+    if: ${{ !contains(github.event.head_commit.message, '[ways]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -147,7 +200,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.part == 'starts' }}
         run: |
           . tool/run.sh
-          sh tools/spike-macos/starts.sh "$app" 2>&1 | tee shots/starts.txt || true
+          sh tools/spike-macos/starts.sh "$app" 20 2>&1 | tee shots/starts.txt || true
           for how in cursor event; do
             echo "--- the page's word of a press comes 300 ms late, and the press is taken from the $how"
             if [ $how = cursor ]; then press="--env HP_SPIKE_PRESS=cursor"; else press=""; fi
@@ -227,6 +280,7 @@ jobs:
           retention-days: 14
 
   gates:
+    if: ${{ !contains(github.event.head_commit.message, '[ways]') && !contains(github.event.head_commit.message, '[starts]') }}
     runs-on: macos-26
     timeout-minutes: 60
     defaults:

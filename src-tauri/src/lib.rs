@@ -1033,6 +1033,7 @@ fn wm_drag_end(app: AppHandle, label: String, seq: u64, release: bool, why: Stri
 #[tauri::command]
 fn wm_hello(app: AppHandle, label: String) -> Option<wm::Hello> {
     eprintln!("spike-hello {label}");
+    wm::SPIKE_SAID.lock().unwrap().push(label.clone());
     wm::id_of(&label).map(|id| wm::hello(&app, id))
 }
 
@@ -2249,7 +2250,12 @@ fn wire_library_close(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
-        .on_page_load(|w, p| eprintln!("spike-page {} {:?}", w.label(), p.event()))
+        .on_page_load(|w, p| {
+            eprintln!("spike-page {} {:?}", w.label(), p.event());
+            if w.label() == "library" && p.event() == tauri::webview::PageLoadEvent::Finished {
+                wm::SPIKE_SAID.lock().unwrap().push("library".into());
+            }
+        })
         // First: whether there is a library for the rest to work on, and
         // whether it is ours to open (D217).
         .plugin(one_player::init())
@@ -2370,6 +2376,7 @@ pub fn run() {
             // Last: the windows are only revealed once the bond graph and the
             // ownership topology behind them are real.
             wm::show_classic_windows(&handle)?;
+            wm::spike_take_turns(&handle);
             // D62: the display watchdog. Polls rather than hooking
             // WM_DISPLAYCHANGE, and covers a group already stranded at launch
             // as well as one stranded while running.

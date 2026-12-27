@@ -775,6 +775,51 @@ fn settle_built(app: &AppHandle) {
     eprintln!("wm: the classic windows had not settled after four rounds at launch");
 }
 
+/// `HP_SPIKE_ROOTS=none`: a Mac has no owned windows, so D41's roots are three
+/// web views with nothing to do.
+fn spike_no_roots() -> bool {
+    std::env::var_os("HP_SPIKE_ROOTS").is_some()
+}
+
+/// `HP_SPIKE_TURNS`: the classic windows' pages are loaded one after another,
+/// each when the one before has said it runs.
+fn spike_turns() -> bool {
+    std::env::var_os("HP_SPIKE_TURNS").is_some()
+}
+
+/// Which pages have said they run, or have finished, in order.
+pub static SPIKE_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Loads the classic pages in turn. A window is shown when its page has said
+/// it runs.
+pub fn spike_take_turns(app: &AppHandle) {
+    if !spike_turns() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let wait = |who: &str| {
+            for _ in 0..400 {
+                if SPIKE_SAID.lock().unwrap().iter().any(|s| s == who) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            eprintln!("spike-turns gave up on {who}");
+        };
+        wait("library");
+        for id in CLASSIC {
+            if let Some(w) = app.get_webview_window(label_of(id)) {
+                let to = format!("tauri://localhost/{}", entry_of(id));
+                if let Err(e) = w.navigate(to.parse().unwrap()) {
+                    eprintln!("spike-turns {e}");
+                }
+                wait(label_of(id));
+            }
+        }
+    });
+}
+
 /// Build the three classic windows plus their hidden roots.
 ///
 /// Sizes are declared in `PhysicalSize`, never the logical config keys (D38):
@@ -798,7 +843,12 @@ pub fn build_classic_windows(app: &AppHandle) -> tauri::Result<()> {
     let p = platform::platform();
 
     for id in CLASSIC.iter() {
-        let win = crate::webview::window(app, label_of(*id), entry_of(*id))
+        let page = if spike_turns() {
+            "root.html"
+        } else {
+            entry_of(*id)
+        };
+        let win = crate::webview::window(app, label_of(*id), page)
             .title(format!("hurricane-party — {}", label_of(*id)))
             .decorations(false)
             .shadow(false)
@@ -871,6 +921,9 @@ pub fn build_classic_windows(app: &AppHandle) -> tauri::Result<()> {
     // above its owner, so if a real member owned the group it would be pinned to
     // the back of its own group forever.
     for label in ROOT_LABELS {
+        if spike_no_roots() {
+            break;
+        }
         // An empty page, not main.html. A root is never shown, so rendering a
         // whole classic window in it costs a webview for nothing -- and every
         // one of them would also try to listen for events it has no capability
@@ -1129,11 +1182,15 @@ pub fn register(app: &AppHandle) -> tauri::Result<()> {
         layout.insert(id, Rect::new(p.x, p.y, s.width as Px, s.height as Px));
     }
 
-    let roots = ROOT_LABELS
-        .iter()
-        .filter_map(|l| app.get_webview_window(l))
-        .map(|w| platform::handle_of(&w))
-        .collect();
+    let roots = if spike_no_roots() {
+        vec![NativeWindow::NONE; 3]
+    } else {
+        ROOT_LABELS
+            .iter()
+            .filter_map(|l| app.get_webview_window(l))
+            .map(|w| platform::handle_of(&w))
+            .collect()
+    };
 
     // D58: the seeded graph is intent, and intent is not evidence. Drop any
     // seeded bond the OS does not actually agree with — a graph that stays
@@ -1597,7 +1654,10 @@ pub fn drag_start(app: &AppHandle, id: WindowId) {
 /// that may follow. No capture and no state beyond this, so a click stays a
 /// click; the next press overwrites it.
 pub fn press(app: &AppHandle) {
-    if let Some(ms) = std::env::var("HP_SPIKE_LATE").ok().and_then(|v| v.parse().ok()) {
+    if let Some(ms) = std::env::var("HP_SPIKE_LATE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     let cursor = platform::platform().cursor_pos();
