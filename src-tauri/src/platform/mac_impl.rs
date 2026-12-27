@@ -34,7 +34,8 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use super::stub::StubPlatform;
 use super::{
-    DiskSpace, NativeWindow, Pointer, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform,
+    DiskSpace, Engine, NativeWindow, Pointer, ProcessTree, TreeEvent, TreeWatch, Volume,
+    WindowPlatform,
 };
 
 mod adjust;
@@ -157,6 +158,25 @@ fn active_displays() -> Option<Vec<CGDirectDisplayID>> {
 /// D248: no display is awake. Not known is not asleep.
 fn all_asleep(active: Option<&[CGDirectDisplayID]>, asleep: impl Fn(u32) -> bool) -> bool {
     active.is_some_and(|ids| ids.iter().all(|id| asleep(*id)))
+}
+
+/// What WebKit leaves to the player's pages (D258), by its version: `21624.5.1`
+/// is the 624 of macOS 26, whatever the digits before it.
+///
+/// Up to 624 a track that goes on after a pause skips some 0.4 s of itself.
+/// From 625, macOS 27's, it plays old sound first, after a seek as well
+/// (WebKit bug 328316). Not known to be mended in any version, so there is no
+/// upper end: one that is said to be has to be measured first.
+fn engine_of(webkit: &str) -> Engine {
+    let major = webkit.split('.').next().and_then(|n| n.parse::<u32>().ok());
+    Engine {
+        slows_hidden: true,
+        anew_on_pause: true,
+        anew_on_seek: major.is_some_and(|n| n % 1000 >= 625),
+        starts_when_shown: true,
+        keys_to_page: true,
+        blind_without_error: true,
+    }
 }
 
 impl WindowPlatform for MacPlatform {
@@ -303,6 +323,18 @@ impl WindowPlatform for MacPlatform {
         pointer::follow(heard)
     }
 
+    fn media_over_loopback(&self) -> bool {
+        true
+    }
+
+    fn engine(&self) -> Engine {
+        // A debug build plays as another WebKit would have it, for trying
+        // macOS 27's way on a Mac that has not got it: HP_WEBKIT=625.
+        let tried = std::env::var("HP_WEBKIT").ok();
+        let webkit = tried.filter(|_| cfg!(debug_assertions));
+        engine_of(&webkit.unwrap_or_else(|| tauri::webview_version().unwrap_or_default()))
+    }
+
     fn hidden_roots(&self) -> bool {
         false
     }
@@ -401,6 +433,26 @@ impl WindowPlatform for MacPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seek_loads_anew_from_macos_27s_webkit_on() {
+        for (version, anew) in [
+            ("20621.2.5", false),
+            ("21624.5.1.11.3", false),
+            ("22625.1.29.11.28", true),
+            ("21625.2.8", true),
+            ("22626.1.17", true),
+            ("", false),
+        ] {
+            let e = engine_of(version);
+            assert_eq!(e.anew_on_seek, anew, "{version}");
+            assert!(e.anew_on_pause && e.slows_hidden && e.keys_to_page);
+        }
+        // And this machine's WebKit has a version that is read.
+        let here = tauri::webview_version().unwrap();
+        let major: u32 = here.split('.').next().unwrap().parse().unwrap();
+        assert!(major % 1000 >= 600, "{here}");
+    }
 
     #[test]
     fn the_top_left_is_the_top_left() {

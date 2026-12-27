@@ -5,7 +5,7 @@
 use crate::platform::{self, MediaControls, MediaKey, NowPlaying};
 use hp_control::PlayerState;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// The controls, once they are taken. `None` where the engine keeps them.
 #[derive(Default)]
@@ -38,6 +38,24 @@ fn shown(now: &PlayerState) -> Option<NowPlaying> {
     })
 }
 
+/// The router's word for a key that came through one of our pages
+/// (`Engine::keys_to_page`). The system gives the keys to one of them, which
+/// is not always the one that plays, and makes the one key of a keyboard a
+/// Play or a Pause by whether that page plays. So its Play is either: from a
+/// paused video's page while the track plays, it is meant for the track.
+fn command_from_page(key: MediaKey) -> &'static str {
+    match key {
+        MediaKey::Play => "toggle",
+        key => command(key),
+    }
+}
+
+/// A key from a page. It raises no window (#191).
+#[tauri::command]
+pub fn media_key(app: AppHandle, key: MediaKey) -> Result<(), String> {
+    crate::control::route(&app, command_from_page(key), None, false)
+}
+
 /// Take the media controls, for Main: it lives as long as the app does. On
 /// the main thread, once the windows are built.
 pub fn take(app: &AppHandle) {
@@ -58,11 +76,26 @@ pub fn take(app: &AppHandle) {
     tell(app);
 }
 
-/// The channel's state or its track has changed: show it. From a thread of
-/// its own, because the system answers in its own time and the report comes
-/// in on the main thread. What is shown is read once it is this call's turn,
-/// so the last of several calls leaves the latest standing.
+/// What the system is to show, for a page that has just loaded, where the
+/// pages show it (`Engine::keys_to_page`).
+#[tauri::command]
+pub fn media_shown(app: AppHandle) -> Option<NowPlaying> {
+    shown(&crate::control::current(&app))
+}
+
+/// The channel's state or its track has changed: show it. Where the pages
+/// have the controls every one of them is told, since the system shows what
+/// one of them says and not always the one that plays.
+///
+/// Where the app has them, from a thread of its own, because the system
+/// answers in its own time and the report comes in on the main thread. What
+/// is shown is read once it is this call's turn, so the last of several calls
+/// leaves the latest standing.
 pub fn tell(app: &AppHandle) {
+    if platform::platform().engine().keys_to_page {
+        let _ = app.emit("media:shown", shown(&crate::control::current(app)));
+        return;
+    }
     let controls = app.state::<MediaKeys>().0.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -93,6 +126,20 @@ mod tests {
             assert_eq!((now.playing, now.title.as_str()), (playing, "A song"));
             assert_eq!(now.artist, "");
         }
+    }
+
+    /// The page is told by `mediakeys.ts` which keys to send, by these names.
+    #[test]
+    fn a_play_from_a_page_is_a_play_or_a_pause() {
+        let said = |key: &str| {
+            let key = serde_json::from_value::<MediaKey>(key.into()).unwrap();
+            command_from_page(key)
+        };
+        let names = ["play", "pause", "stop", "next", "previous"];
+        let words = ["toggle", "pause", "stop", "next", "prev"];
+        assert_eq!(names.map(said), words);
+        // A key the app took itself says which it is.
+        assert_eq!(command(MediaKey::Play), "play");
     }
 
     #[test]

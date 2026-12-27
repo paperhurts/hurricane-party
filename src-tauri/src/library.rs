@@ -26,6 +26,7 @@ use crate::playlist;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +120,71 @@ fn on_disk(rows: &[Row]) -> HashMap<PathBuf, OnDisk> {
         files.insert(at, found);
     }
     files
+}
+
+/// What became of the file of a track that would not open (D259).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "is", rename_all = "lowercase")]
+pub enum TrackFile {
+    /// Its drive is out: the name of the root.
+    Away { drive: String },
+    /// Not there, under a root that is. The one answer that offers to remove
+    /// the row.
+    Gone,
+    /// There, and it can be read, so it is this computer that cannot play it.
+    There,
+    /// There, and it cannot be read, or has nothing in it.
+    Unread,
+}
+
+/// The root a track is under, and where its file is under that.
+pub fn file_under(conn: &Connection, id: i64) -> Result<Option<(drives::Known, String)>, DbError> {
+    let Some(root) = drives::root_of(conn, id)? else {
+        return Ok(None);
+    };
+    let relpath = conn
+        .query_row("SELECT relpath FROM media WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(relpath.map(|r| (root, r)))
+}
+
+/// Ask the disk what became of a track's file. `there` asks whether its root
+/// is, before the file and again after one that is not there (`on_disk`). It
+/// may wait, so the database is let go of first (D218).
+pub fn track_file(root: &drives::Known, relpath: &str, there: impl Fn() -> bool) -> TrackFile {
+    let away = || TrackFile::Away {
+        drive: root.label.clone(),
+    };
+    if !there() {
+        return away();
+    }
+    let at = Path::new(&root.path).join(relpath);
+    // Its beginning is read and not only opened: a file kept online with the
+    // internet down, or on a bad patch of a disk, opens like any other.
+    let read = std::fs::File::open(&at).and_then(|f| {
+        if !f.metadata()?.is_file() {
+            return Ok(None);
+        }
+        let mut start = Vec::new();
+        f.take(4096).read_to_end(&mut start).map(Some)
+    });
+    let answer = match read {
+        Ok(Some(0)) => TrackFile::Unread,
+        Ok(Some(_)) => return TrackFile::There,
+        Ok(None) => TrackFile::Gone,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TrackFile::Gone,
+        // Windows will not open a folder at all, so one in the file's place
+        // is told apart by asking again.
+        Err(_) if at.is_dir() => TrackFile::Gone,
+        Err(_) => TrackFile::Unread,
+    };
+    if there() {
+        answer
+    } else {
+        away()
+    }
 }
 
 /// Take a row out. `files` is what the disk said of its file, asked before
@@ -614,6 +680,41 @@ mod tests {
             playlist::add(&conn, pid, conn.last_insert_rowid()).unwrap();
         }
         (conn, pid)
+    }
+
+    #[test]
+    fn a_file_that_will_not_open_is_gone_only_when_it_is_not_there() {
+        let dir = std::env::temp_dir().join("hp-track-file");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("2.mp3")).unwrap();
+        std::fs::write(dir.join("0.mp3"), b"not music").unwrap();
+        std::fs::write(dir.join("3.mp3"), b"").unwrap();
+        let (conn, _) = fixture(&dir.to_string_lossy(), 4);
+        let ask = |id: i64, there: &dyn Fn() -> bool| {
+            let (root, rel) = file_under(&conn, id).unwrap().unwrap();
+            track_file(&root, &rel, there)
+        };
+        let away = TrackFile::Away {
+            drive: "test".into(),
+        };
+        assert_eq!(ask(1, &|| true), TrackFile::There);
+        assert_eq!(ask(2, &|| true), TrackFile::Gone);
+        assert_eq!(ask(3, &|| true), TrackFile::Gone, "a folder in its place");
+        assert_eq!(ask(4, &|| true), TrackFile::Unread, "nothing in it");
+        assert_eq!(ask(1, &|| false), away);
+        // A drive pulled while its file was asked about: away, not gone.
+        let asked = std::cell::Cell::new(0);
+        let pulled = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        assert_eq!(ask(2, &pulled), away);
+        assert!(file_under(&conn, 99).unwrap().is_none());
+        // And what the pages read of it.
+        let said = |f: &TrackFile| serde_json::to_string(f).unwrap();
+        assert_eq!(said(&away), r#"{"is":"away","drive":"test"}"#);
+        assert_eq!(said(&TrackFile::There), r#"{"is":"there"}"#);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #275: the folder a drive leaves behind on Linux is a folder, with none

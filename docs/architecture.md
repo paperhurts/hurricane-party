@@ -35,7 +35,11 @@ Because you want a Winamp-style spectrum analyzer. `AnalyserNode` from the Web A
 
 Route: `<audio>` element → `MediaElementAudioSourceNode` → EQ filter chain → `AnalyserNode` → destination.
 
-**The media keys** are not the element's on Windows (D231). The engine would take them for the page, and drop a paused page once a screensaver has run, so its handling is switched off and Rust takes Windows' media controls (`src-tauri/src/media_keys.rs`). A key goes through the same router as the pipe and Main's buttons (D81). On Linux WebKitGTK has them.
+**The media keys** are not the element's on Windows (D231). The engine would take them for the page, and drop a paused page once a screensaver has run, so its handling is switched off and Rust takes Windows' media controls (`src-tauri/src/media_keys.rs`). A key goes through the same router as the pipe and Main's buttons (D81). On Linux WebKitGTK has them. On a Mac WebKit has them too, and the pages pass each key to that router and show what Rust says is on (D260, `src/lib/mediakeys.ts`).
+
+**Where the engine falls short of this**, Rust says so once and the pages make up for it (`platform::Engine`, `src/lib/engine.ts`). That is a Mac's alone: a track is loaded anew at a pause so that it goes on from there, the levels tick from a Worker so that they go on with Main covered (D258), and a track that starts by itself is paused again (D261).
+
+**A file that will not open** is an error of the element's that says the same of one that has gone and one it cannot decode. Rust asks the disk which (`track_file`, D259), and only a file that has gone is offered for removal.
 
 **The name in Windows' volume list** is given from Rust too (D232, `src-tauri/src/sound_name.rs`): the engine plays the sound from a program of its own, and Windows would list it as Microsoft Edge WebView2.
 

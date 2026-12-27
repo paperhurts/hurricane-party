@@ -3,15 +3,23 @@
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "./lib/media";
   import {
+    canPlay,
+    fileSays,
     firstLevel,
+    hasPicture,
     isPlaying,
     levelOf,
+    neverPlays,
     playHeld,
+    soundAlone,
     videoState,
     wearLevel,
     windowTitle,
     type Level,
+    type TrackFile,
   } from "./lib/player";
+  import { engineFacts, WHOLE } from "./lib/engine";
+  import { holdKeys } from "./lib/mediakeys";
   import { emitTo, listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { applyTheme, isWearable } from "./lib/theme";
@@ -39,9 +47,22 @@
   // switch, and that moment took the element down and built another.
   let src = $state("");
   let error = $state<string | null>(null);
-  // The error is the file not opening (#43), the one case where "remove it"
-  // is the right offer (#78).
+  // The disk says that the file has gone (D259), the one case where "remove
+  // it" is the right offer (#78).
   let missing = $state(false);
+  // Its sound plays and its picture cannot (`soundAlone`).
+  let blind = $state(false);
+  // Which showing of a video this is, for what is said of one later on: the
+  // disk's answer, or a look some seconds after it opened.
+  let showing = 0;
+  // What this system's web view leaves to this page (D258).
+  let engine = $state(WHOLE);
+  engineFacts().then((e) => (engine = e));
+  // Whether the video was paused by a command, and when the window was last
+  // seen again: a video that starts by itself then was not asked to
+  // (`startedItself`).
+  let held = false;
+  let seen = -Infinity;
   let video = $state<HTMLVideoElement | undefined>();
   // How loud the window is, and whether it is muted: the window's, not the
   // element's, so a <video> built after a message or a removed track starts
@@ -80,6 +101,12 @@
       .catch((e) => console.warn("couldn't set the window title:", e));
   });
 
+  // The media keys, where they come to the page, and what the system shows
+  // beside them (D260).
+  $effect(() => {
+    if (engine.keys_to_page) return holdKeys(navigator.mediaSession);
+  });
+
   /** Take the row out of the library (#78). The window stays (D69), and says so. */
   function removeMissing() {
     if (!track) return;
@@ -93,10 +120,48 @@
 
   /** The track is no longer ours to show. */
   function letGo(why: string) {
+    showing++;
     track = null;
     missing = false;
     error = why;
     report();
+  }
+
+  /**
+   * The video will not play: say so, and ask what became of its file (D259),
+   * gone, away with its drive, or there and not to be played here. The disk
+   * can take its time, so its answer is for this showing alone. `failed` is
+   * the element's own word for one that opened and then broke.
+   */
+  function wontPlay(failed: string | null = null) {
+    if (!track) return;
+    const nth = ++showing;
+    error = failed ?? fileSays(null, "video").said;
+    missing = false;
+    report();
+    invoke<TrackFile | null>("track_file", { id: track.id })
+      .then((file) => {
+        if (!file || nth !== showing || (failed && file.is === "there")) return;
+        ({ said: error, remove: missing } = fileSays(file, "video"));
+      })
+      .catch(() => {});
+  }
+
+  /**
+   * A Mac's web view can open a video it has no decoder for and never play
+   * it, with no error (`neverPlays`, D259). It is looked at again once any
+   * that plays has long had its first picture, and again for as long as it
+   * has none and is still reading its file.
+   */
+  function opened() {
+    if (!engine.blind_without_error) return;
+    const [nth, el] = [showing, video];
+    const look = () => {
+      if (!el || el !== video || nth !== showing) return;
+      if (neverPlays(el)) wontPlay();
+      else if (!hasPicture(el)) setTimeout(look, 4000);
+    };
+    setTimeout(look, 4000);
   }
 
   /**
@@ -107,6 +172,8 @@
    */
   function played() {
     if (!own && video && isPlaying(video)) own = true;
+    // Once it can play, playing or not: a pause does not take the words away.
+    if (engine.blind_without_error && video && canPlay(video.readyState)) blind = soundAlone(video);
   }
 
   /**
@@ -145,17 +212,37 @@
     }).catch(() => {});
   }
 
+  /** Play and pause for whoever is not at this window's own controls. */
+  function resume() {
+    held = false;
+    playHeld(video);
+  }
+  function hold() {
+    held = true;
+    video?.pause();
+  }
+
+  /**
+   * WebKit starts a video that was played and paused while its window was
+   * minimised or covered, once the window is seen again (its bug 325646,
+   * D261). It has no press on the window's controls to be told from but the
+   * moment: it comes as the window does.
+   */
+  function startedItself(): boolean {
+    return engine.starts_when_shown && held && performance.now() - seen < 1000;
+  }
+
   /** A transport command Rust routed here because this window is the transport. */
   function onCommand(cmd: string, arg: unknown) {
     const v = video;
     if (!v) return;
-    if (cmd === "play") v.play().catch(() => {});
-    else if (cmd === "pause") v.pause();
-    else if (cmd === "toggle") v.paused ? v.play().catch(() => {}) : v.pause();
+    if (cmd === "play") resume();
+    else if (cmd === "pause") hold();
+    else if (cmd === "toggle") v.paused ? resume() : hold();
     else if (cmd === "stop") {
       // Stop is pause and rewind; the window stays open on its first frame
       // (D69: nothing closes a window the user opened).
-      v.pause();
+      hold();
       v.currentTime = 0;
       report();
     } else if (cmd === "seek") {
@@ -192,13 +279,16 @@
         await takeTracksLevel();
         if (track?.id !== id) return;
       }
+      // What was asked of it was of the failure, which goes with its message.
+      // With none it is the same showing, and may still be looked at (`opened`).
+      if (error) showing++;
       error = null;
       // And it is asked to play: nothing to a video that is playing, a resume
       // for one left paused (D69), from the top for one that has ended, which
       // is repeat one (#115). Returning without this left a video that had
       // ended on its last frame, and a click on a paused one's row paused the
       // music and started nothing.
-      playHeld(video);
+      resume();
       return;
     }
     try {
@@ -212,6 +302,9 @@
       // Until a video has played here the level is the track's, asked for
       // before this one is shown (`takeTracksLevel`, D214).
       if (!own) await takeTracksLevel();
+      showing++;
+      held = false;
+      blind = false;
       track = found;
       src = url;
       error = null;
@@ -262,7 +355,12 @@
 
     // One transport (D69): the Main window starting a track pauses this one.
     // The window stays open on its frame; nothing resumes it.
-    const pauseSub = listen("hp://pause", () => video?.pause());
+    const pauseSub = listen("hp://pause", hold);
+
+    const sight = () => {
+      if (document.visibilityState === "visible") seen = performance.now();
+    };
+    document.addEventListener("visibilitychange", sight);
 
     // The library removed a row (#78). If it is the one showing, let go of
     // it; the window stays, as it always does (D69).
@@ -295,6 +393,7 @@
     );
 
     return () => {
+      document.removeEventListener("visibilitychange", sight);
       sub.then((unlisten) => unlisten());
       pauseSub.then((unlisten) => unlisten()).catch(() => {});
       removedSub.then((unlisten) => unlisten()).catch(() => {});
@@ -326,6 +425,9 @@
       controls
       autoplay
       onplay={() => {
+        // Before Main is told to pause for it.
+        if (startedItself()) return video?.pause();
+        held = false;
         // One transport (D69), the other way round: this window's own
         // controls resuming the video pauses the track in Main, not only the
         // library's click that opened it.
@@ -343,10 +445,11 @@
         if (video) level = levelOf(video);
         report();
       }}
+      onloadedmetadata={opened}
       onerror={() => {
-        error = "Can't open this file. Moved or deleted?";
-        missing = true;
-        report();
+        const e = video?.error;
+        const broke = e && e.code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+        wontPlay(broke ? `Playback failed (${e.message || e.code})` : null);
       }}
       onended={() => {
         report();
@@ -355,6 +458,9 @@
         emitTo("library", "player:ended").catch(() => {});
       }}
     ></video>
+    {#if blind}
+      <p class="blind">This computer can't show this video's picture. Its sound plays.</p>
+    {/if}
     <footer>
       <span class="title">{track.title}</span>
       {#if track.uploader}<span class="by">{track.uploader}</span>{/if}
@@ -386,6 +492,16 @@
        theme rather than being a literal black (D65). `well` is the deepest
        colour in the palette, so this still reads as black in practice. */
     background: var(--surface);
+  }
+  /* Over the picture that is not there. The controls under it stay in reach. */
+  .blind {
+    position: absolute;
+    inset: 40% 0 auto;
+    margin: 0;
+    text-align: center;
+    font-size: 13px;
+    color: var(--warn);
+    pointer-events: none;
   }
   footer {
     flex: 0 0 auto;

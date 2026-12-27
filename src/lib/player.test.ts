@@ -1,17 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
+  anewAtPause,
   askSays,
   canPlay,
+  fileSays,
   firstLevel,
   handedBack,
   hasBegun,
   isPlaying,
+  betterAnew,
+  landsLikeASeek,
   levelOf,
   looked,
+  neverPlays,
   playAsks,
   playHeld,
   playRefusal,
   playStep,
+  rowSays,
+  soundAlone,
   toggleStep,
   trackSays,
   trackShows,
@@ -21,6 +28,7 @@ import {
   windowTitle,
   type Handed,
   type Shown,
+  type TrackFile,
 } from "./player";
 
 describe("a play() that was overtaken is not a failure", () => {
@@ -536,5 +544,81 @@ describe("the video window's title bar", () => {
 
   it("reads as it did before it held any, once it has let go of its track", () => {
     expect(windowTitle(null, bare)).toBe(bare);
+  });
+});
+
+describe("loading a track's file anew where it stands (D258)", () => {
+  const at = { ended: false, seeking: false, error: null };
+
+  it("is for a track that was playing and goes on from there", () => {
+    expect(anewAtPause(at, true)).toBe(true);
+  });
+
+  it("is not for one still opening, ended, on its way to another place, or failed", () => {
+    expect(anewAtPause(at, false)).toBe(false);
+    expect(anewAtPause({ ...at, ended: true }, true)).toBe(false);
+    expect(anewAtPause({ ...at, seeking: true }, true)).toBe(false);
+    expect(anewAtPause({ ...at, error: { code: 4 } }, true)).toBe(false);
+  });
+
+  it("is at a pause for the kinds that land where they are asked to", () => {
+    for (const old of [false, true]) {
+      expect(["a.m4a", "b.WAV", "c.aif", "d.aiff"].every((f) => betterAnew(f, 3600, old))).toBe(true);
+      expect(["a.flac", "b.aac", "c.ogg", "m4a", "d"].some((f) => betterAnew(f, 60, old))).toBe(false);
+    }
+  });
+
+  it("is at a pause for an MP3 only where old sound follows, and not for a long one", () => {
+    expect(betterAnew("a.mp3", 240, false)).toBe(false);
+    expect(betterAnew("a.mp3", 240, true)).toBe(true);
+    expect(betterAnew("a.mp3", 3600, true)).toBe(false);
+  });
+
+  it("is at a seek for all but a FLAC, which lands somewhere else but at its start", () => {
+    expect(["a.mp3", "b.m4a", "c.wav", "flac.mp3", "d"].every((f) => landsLikeASeek(f, 30))).toBe(true);
+    expect(["a.flac", "/music/B.FLAC"].some((f) => landsLikeASeek(f, 30))).toBe(false);
+    expect(landsLikeASeek("a.flac", 0)).toBe(true);
+  });
+});
+
+describe("a file that would not open (D259)", () => {
+  const answers: (TrackFile | null)[] = [{ is: "away", drive: "hp" }, { is: "there" }, { is: "unread" }, null];
+
+  it("is offered for removal only when it has gone", () => {
+    const gone: TrackFile = { is: "gone" };
+    for (const said of [fileSays(gone, "file"), fileSays(gone, "video"), rowSays("A Song", gone)]) {
+      expect(said.remove).toBe(true);
+      expect(said.said).toContain("Moved or deleted?");
+    }
+    for (const file of answers) {
+      for (const said of [fileSays(file, "file"), fileSays(file, "video"), rowSays("A Song", file)]) {
+        expect(said.remove).toBe(false);
+        expect(said.said).not.toContain("deleted");
+      }
+    }
+  });
+
+  it("is said to be on its drive, or there and not for this computer", () => {
+    expect(fileSays({ is: "away", drive: "hp" }, "file").said).toBe("On hp, which isn't plugged in");
+    expect(fileSays({ is: "there" }, "file").said).toBe("This computer can't play this file");
+    expect(fileSays({ is: "there" }, "video").said).toContain("still there");
+    expect(rowSays("A Song", { is: "there" }).said).toBe("“A Song” is there, but this computer can't play it.");
+  });
+});
+
+describe("a video that opens and does not play, with no error (D259)", () => {
+  // Read on a Mac with no AV1 decoder; NETWORK_LOADING is 2.
+  it("never plays when the element waits for nothing and has no picture", () => {
+    expect(neverPlays({ readyState: 1, networkState: 1 })).toBe(true);
+    expect(neverPlays({ readyState: 1, networkState: 2 })).toBe(false);
+    expect(neverPlays({ readyState: 2, networkState: 1 })).toBe(false);
+  });
+
+  it("plays its sound alone when it has a picture track and no picture", () => {
+    expect(soundAlone({ videoWidth: 0, videoTracks: { length: 1 } })).toBe(true);
+    expect(soundAlone({ videoWidth: 0, videoTracks: { length: 0 } })).toBe(false);
+    expect(soundAlone({ videoWidth: 1280, videoTracks: { length: 1 } })).toBe(false);
+    // An engine that does not say how many it has.
+    expect(soundAlone({ videoWidth: 0 })).toBe(false);
   });
 });
