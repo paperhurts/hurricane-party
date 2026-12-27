@@ -19,7 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        # xcode-27 is GitHub's name for macOS 27.
+        os: [macos-15, macos-26, xcode-27]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -38,7 +39,7 @@ jobs:
           system_profiler SPDisplaysDataType SPAudioDataType || true
           mkdir -p shots
           mkdir -p tool
-          for t in wins stage1 stage2 stage6 native; do swiftc -O tools/spike-macos/$t.swift -o tool/$t; done
+          for t in wins stage1 stage2 stage4 stage6 native cover; do swiftc -O tools/spike-macos/$t.swift -o tool/$t; done
           clang -fobjc-arc -framework Foundation -framework CoreGraphics tools/spike-macos/vdisplay.m -o tool/vdisplay
           tool/wins || true
 
@@ -101,6 +102,10 @@ jobs:
           tool/stage2 "$app" 2>&1 | tee shots/stage2.txt || true
           screencapture -x shots/after-stage2.png || true
           stop
+          echo "--- stages 3 to 5, resizing and undocking"
+          start apart
+          tool/stage4 2>&1 | tee shots/stage4.txt || true
+          stop
 
           echo "--- a second display, that is not there"
           tool/vdisplay 1280 800 2 > shots/vdisplay.txt 2>&1 &
@@ -144,6 +149,39 @@ jobs:
           echo "--- and from tauri's own scheme"
           tones; start asset --env "HP_SPIKE_SOUND=$data/spike" --env HP_SPIKE_ASSET=1
           heard asset; stop
+          echo "--- what it plays"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg > /dev/null 2>&1 || true
+          mkdir -p tool/kinds tool/lib
+          ff() { ffmpeg -nostdin -loglevel error -y "$@" || echo "ffmpeg could not make ${!#}"; }
+          hear="-f lavfi -i sine=440:duration=10"
+          see="-f lavfi -i testsrc2=size=1280x720:rate=30:duration=10"
+          for k in mp3 m4a flac wav aiff opus ogg wma; do
+            case $k in ogg) c="-c:a libvorbis";; opus) c="-c:a libopus";; m4a) c="-c:a aac";; *) c="";; esac
+            ff $hear $c tool/kinds/a.$k
+          done
+          ff $hear -c:a aac tool/kinds/a.aac
+          ff $see $hear -c:v libx264 -pix_fmt yuv420p -c:a aac tool/kinds/v-h264-aac.mp4
+          ff $see $hear -c:v libx265 -tag:v hvc1 -pix_fmt yuv420p -c:a aac tool/kinds/v-hevc-aac.mp4
+          ff $see $hear -c:v libsvtav1 -preset 10 -pix_fmt yuv420p -c:a libopus tool/kinds/v-av1-opus.mp4
+          ff $see $hear -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -pix_fmt yuv420p -c:a libopus tool/kinds/v-vp9-opus.mp4
+          ff $see $hear -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -pix_fmt yuv420p -c:a libopus tool/kinds/v-vp9-opus.webm
+          ff $see $hear -c:v libx264 -pix_fmt yuv420p -c:a aac tool/kinds/v-h264-aac.mkv
+          ff $see $hear -c:v libx264 -pix_fmt yuv420p -c:a aac tool/kinds/v-h264-aac.mov
+          ff $see $hear -c:v mpeg4 -c:a libmp3lame tool/kinds/v-mpeg4-mp3.avi
+          ls -l tool/kinds
+          mkdir -p "$data/spike"; cp tool/kinds/* "$data/spike/"
+          start kinds --env "HP_SPIKE_KINDS=$data/spike"
+          heard kinds; stop
+
+          echo "--- the player where nobody can see it"
+          ff -f lavfi -i sine=440:duration=12 "tool/lib/spike 1.mp3"
+          ff -f lavfi -i testsrc2=size=640x360:rate=30:duration=8 -f lavfi -i sine=660:duration=8 -c:v libx264 -pix_fmt yuv420p -c:a aac "tool/lib/spike 2.mp4"
+          ff -f lavfi -i sine=880:duration=12 "tool/lib/spike 3.mp3"
+          for how in view covered minimised; do
+            start unseen-$how --env "HP_SPIKE_LIBRARY=$PWD/tool/lib"
+            python3 tools/spike-macos/unseen.py $how 2>&1 | tee shots/unseen-$how.txt || true
+            stop
+          done
           for l in one tao points fixed; do echo "--- log: $l"; cat shots/$l.log; done
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
 

@@ -985,10 +985,10 @@ fn wm_drag_move(app: AppHandle) {
     wm::drag_move(&app);
 }
 
-/// The sound stage's files, in the order of their names, when it is asked for.
+/// A stage's files, in the order of their names, when it is asked for.
 #[tauri::command]
-fn spike_sound() -> Vec<String> {
-    let Some(dir) = std::env::var_os("HP_SPIKE_SOUND") else {
+fn spike_files(which: String) -> Vec<String> {
+    let Some(dir) = std::env::var_os(format!("HP_SPIKE_{which}")) else {
         return Vec::new();
     };
     let mut files: Vec<String> = std::fs::read_dir(dir)
@@ -999,6 +999,12 @@ fn spike_sound() -> Vec<String> {
         .collect();
     files.sort();
     files
+}
+
+/// A folder to add to the library as if a person had picked it.
+#[tauri::command]
+fn spike_library() -> Option<String> {
+    std::env::var("HP_SPIKE_LIBRARY").ok()
 }
 
 #[tauri::command]
@@ -2371,7 +2377,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            spike_sound,
+            spike_files,
+            spike_library,
             spike_say,
             probe_url,
             enqueue_url,

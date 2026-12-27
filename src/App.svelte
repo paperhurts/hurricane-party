@@ -603,6 +603,11 @@
   }
 
   onMount(() => {
+    invoke<string | null>("spike_library").then(async (path) => {
+      if (!path) return;
+      reportScan(await invoke<ScanReport>("add_local_folder", { path }), path);
+      await refreshLibrary();
+    });
     applyTheme("eyewall");
     refreshJobs();
     refreshLibrary();

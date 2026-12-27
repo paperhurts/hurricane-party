@@ -33,8 +33,8 @@ function second(x: Float32Array, rate: number): number {
 }
 
 export async function spikeSound(): Promise<void> {
-  const files = await invoke<string[]>("spike_sound");
-  if (!files.length) return;
+  const files = await invoke<string[]>("spike_files", { which: "SOUND" });
+  if (!files.length) return spikeKinds();
   await wait(3000);
 
   const el = document.createElement("audio");
@@ -143,5 +143,43 @@ export async function spikeSound(): Promise<void> {
     });
   }
   el.pause();
+  await say("done");
+}
+
+/** What this web view plays: one file of each kind, through a graph. */
+async function spikeKinds(): Promise<void> {
+  const files = await invoke<string[]>("spike_files", { which: "KINDS" });
+  if (!files.length) return;
+  await wait(3000);
+  const ctx = new AudioContext();
+  await ctx.resume();
+  for (const path of files) {
+    const name = path.split("/").pop()!;
+    const el = document.createElement(/(mp4|webm|mkv|mov|avi)$/.test(name) ? "video" : "audio");
+    el.crossOrigin = "anonymous";
+    el.style.cssText = "position:fixed;right:0;bottom:0;width:40px;height:24px";
+    document.body.append(el);
+    const tap = ctx.createAnalyser();
+    ctx.createMediaElementSource(el).connect(tap).connect(ctx.destination);
+    el.src = await mediaSrc(path);
+    const how = await Promise.race([
+      el.play().then(() => "plays", (e) => `refused, ${(e as Error).name}`),
+      wait(6000).then(() => "nothing in 6 s"),
+    ]);
+    await wait(2000);
+    const x = new Float32Array(tap.fftSize);
+    tap.getFloatTimeDomainData(x);
+    const loud = Math.sqrt(x.reduce((a, v) => a + v * v, 0) / x.length);
+    const seen =
+      el instanceof HTMLVideoElement
+        ? `, picture ${el.videoWidth}x${el.videoHeight}, ${el.getVideoPlaybackQuality().totalVideoFrames} frames`
+        : "";
+    await say(
+      `${name}: ${how}, error ${el.error ? `${el.error.code} ${el.error.message}` : "none"}, ` +
+        `clock ${n(el.currentTime)} of ${n(el.duration)}, through the graph ${n(loud, 3)}${seen}`,
+    );
+    el.pause();
+    el.remove();
+  }
   await say("done");
 }
