@@ -1,6 +1,6 @@
 # The macOS spike (#187)
 
-**Status:** the first read is done, on GitHub's Macs, and it is a **provisional go** (D246): the same app, not a reduced one. Every window-engine stage passes on macOS 15, 26 and 27, with five rules for the port (below). The verdict waits for the owner's Mac, by hand.
+**Status:** done. Every window-engine stage passes on GitHub's Macs (macOS 15, 26 and 27) and by hand on the owner's, and the verdict is **go** (D248): the same app, not a reduced one, with five rules for the port and what the hand test added to them (below). A real second display is still to be tried, and does not hold up the port.
 
 **What it answers:** whether the player on a Mac is the same app, with three classic windows that bond, or a reduced one. That is the question v0.0 answered for Windows (D45) and `spike-linux.md` for Linux (D182).
 
@@ -87,6 +87,24 @@ v0.0's stages 0 to 6, in v0.0's order and with v0.0's criteria, and the Linux sp
 
 ---
 
+## Findings: the verdict, on a real Mac (2026-12-27)
+
+An M1 MacBook Air (2020) on macOS 26.6.2, its own 2x panel at 1680×1050 points and 60 Hz, a trackpad, no second display. The app of the first read (the last commit of `spike/macos`), a debug build made on that Mac and signed ad hoc, under a name and a data folder of its own. The owner did the steps by hand (D43), and the session read the app's log and where its windows were; the two said the same but for one thing (sleep, below). The playlist's title bar and the left edge were the session's, with the Mac's own pointer.
+
+- **It builds on a Mac at home.** The pinned Rust, Node 22 and pnpm 9.0, with empty files standing in for the sidecars.
+- **Stages 1 to 5: a pass.** The three windows are dragged by any of their title bars and stay together and under the pointer. Every press was taken within a point of where the pointer was. Main undocked at its seam, went alone, snapped back and was docked again. **The seam between the EQ and the playlist, which no script on GitHub's Macs had pulled, resizes the playlist** in its steps, and the windows are flush at the end of it. Clicking one brings up all three. How late a drag runs was not measured here, only judged by hand: a script needs macOS's leave to move the pointer.
+- **Stage 7: a pass.** Minimised and brought back from the Dock, rolled up and floating, unrolled.
+- **Quit and opened again**, the player is where it was, at 2x, with the playlist's height, and rolled up if it was.
+- **The edges of the screen, Cmd+H and Stage Manager: a pass.** Pushed off a side or the foot of the screen, the three go together and stop with a title bar in reach: at 2x, 80 points of it at the left. In Stage Manager they are kept as one set.
+- **Sound: a pass, by ear**, on the spike's own tones, with seeks, the EQ and the play key. What was playing goes on after sleep. Real music and video were not tried.
+- **In Mission Control the player is hidden while it is rolled up**, and shows when it is not. That is macOS's rule for a window above the normal level, unless the window says otherwise (`NSWindowCollectionBehaviorTransient`). The owner is content with it (D249).
+- **A minimised player comes back up by itself when the display goes to sleep.** Two times in two. The watchdog (D57, D62) took the sleeping display for a lost one and rescued the player. With the player up, the same mistake moved nothing. It is the fifth rule over again: neither a changed work area nor a display asleep is a changed display.
+- **The chrome is sharp, but not in its own face.** No font ships with the app (`theme.md`), Iosevka is not on this Mac, and the face that stands in for it is wider: *STOP* on Main is cut short. Any computer without Iosevka has a stand-in, so this is not a Mac's alone.
+
+**The verdict. Go: the bond model holds on a real Mac, and the port is the five rules, not a reduced app.**
+
+---
+
 ## What the port needs
 
 From the runs above and from reading: Apple's documentation, WebKit's source and bug list, and tauri's, tao's and wry's source at the versions in `Cargo.lock`. A second reader checked most of it. **(measured)** is from a run here; the rest is read and not yet seen.
@@ -99,7 +117,7 @@ None of them touches `bond.rs`. The first three are a Mac's own, the fourth is L
 2. **Rust follows the pointer (measured)**, for a drag of a title, a seam and the grip alike, from where the press itself says it was. The page begins the gesture and ends it.
 3. **AppKit's two adjustments are refused while the button is down (measured)**: `_setFrame:fromAdjustmentToScreen:anchorIfNeeded:animate:` and `_setFrameAfterMove:`. They are Apple's private calls, which the Mac App Store does not allow and an update to macOS could change. Chromium overrides both.
 4. **The group is raised together, and the satellites hidden while Main is minimised (measured)**: `orderFrontRegardless`, and topmost as window level 3.
-5. **A changed work area is not a changed display (measured).**
+5. **A changed work area is not a changed display (measured), and nor is a display asleep (measured on the owner's Mac).**
 
 And with them:
 
@@ -144,7 +162,7 @@ And with them:
 
 ## Left for the real Mac
 
-What GitHub's Macs cannot answer. By hand, with a real trackpad and mouse (D43):
+What GitHub's Macs cannot answer. By hand, with a real trackpad and mouse (D43). **Done on 2026-12-27:** 1, 3, 5 and 6, and 4 but for a tiled window and another app in full screen. **Still to do:** those two, and 2, which waits for an adapter. 7 and 8 need a Mac on macOS 27 and one on 15.
 
 1. Stages 1 to 5 again, on a real display at 2x, where a frame is a frame.
 2. A real second display at another scale, plugged in and pulled out with the player on it, and snapping on it.
@@ -161,4 +179,4 @@ What GitHub's Macs cannot answer. By hand, with a real trackpad and mouse (D43):
 2. **What it downloads.** H.264 up to 1080p, which every Mac plays; the best that is not AV1, which adds VP9 (it played in MP4 on all three, at 720p); or the best of any kind, as now, which is often AV1 and then plays only from the M3 on. (Recommended: the best that is not AV1, and a choice in Settings for the rest.)
 3. **Whose ffmpeg.** yt-dlp's team makes none for a Mac (D133). Jellyfin's is ready-made and kept up (GPLv3); one built here is ours to keep up.
 4. **One release or two.** Whether a Mac build that fails holds back Windows and Linux too, as Linux's does now (D239).
-5. **The mini-player on other Spaces**, and over apps in full screen: whether it follows.
+5. ~~**The mini-player on other Spaces**, and over apps in full screen: whether it follows.~~ It does not (D249).
