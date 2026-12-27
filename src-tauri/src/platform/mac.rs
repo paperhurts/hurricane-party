@@ -9,6 +9,7 @@ use dispatch2::DispatchQueue;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use objc2::encode::{Encoding, RefEncode};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{class, ffi, msg_send, sel};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSThread};
@@ -21,6 +22,16 @@ use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, 
 struct Point {
     x: f64,
     y: f64,
+}
+
+/// A CGEvent, as AppKit's own method describes it: a debug build checks.
+#[repr(C)]
+struct Event {
+    _own: [u8; 0],
+}
+
+unsafe impl RefEncode for Event {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -242,8 +253,43 @@ pub fn follows() -> bool {
     *FOLLOWS.get_or_init(|| std::env::var_os("HP_SPIKE_PAGE").is_none())
 }
 
+/// Where the last press was, from the event itself. A page's word of a press
+/// comes when the page gets to it, and by then the pointer has moved on.
+static PRESSED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// `HP_SPIKE_PRESS=cursor` leaves a press to the cursor, as the page's word
+/// of it is taken on Windows and Linux.
+pub fn pressed() -> Option<(i32, i32)> {
+    if std::env::var_os("HP_SPIKE_PRESS").is_some() {
+        return None;
+    }
+    *PRESSED.lock().unwrap()
+}
+
+/// NSEventMaskLeftMouseDown.
+fn note_presses() {
+    let down = block2::RcBlock::new(|event: *mut AnyObject| -> *mut AnyObject {
+        let at = unsafe {
+            let e: *const Event = msg_send![event, CGEvent];
+            (!e.is_null()).then(|| CGEventGetLocation(e.cast()))
+        };
+        if let Some(at) = at {
+            *PRESSED.lock().unwrap() = Some((at.x.round() as i32, at.y.round() as i32));
+        }
+        event
+    });
+    let _: *mut AnyObject = unsafe {
+        msg_send![
+            class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: 1u64 << 1,
+            handler: &*down
+        ]
+    };
+}
+
 /// NSEventMaskLeftMouseDragged. The page still begins the drag and ends it.
 pub fn follow(app: &tauri::AppHandle) {
+    note_presses();
     if !follows() {
         return;
     }

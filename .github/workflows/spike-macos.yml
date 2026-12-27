@@ -21,7 +21,8 @@ jobs:
       matrix:
         # xcode-27 is GitHub's name for macOS 27.
         os: [macos-15, macos-26, xcode-27]
-        part: [windows, media]
+        # A push that says [starts] in its message runs only the last.
+        part: ${{ fromJSON(contains(github.event.head_commit.message, '[starts]') && '["starts"]' || '["windows","media","starts"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -141,6 +142,30 @@ jobs:
           kill $native 2>/dev/null || true
           for l in one apart two page; do echo "--- log: $l"; cat shots/$l.log; done
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
+
+      - name: Twenty starts, a late press, and a page that dies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.part == 'starts' }}
+        run: |
+          . tool/run.sh
+          sh tools/spike-macos/starts.sh "$app" 2>&1 | tee shots/starts.txt || true
+          for how in cursor event; do
+            echo "--- the page's word of a press comes 300 ms late, and the press is taken from the $how"
+            if [ $how = cursor ]; then press="--env HP_SPIKE_PRESS=cursor"; else press=""; fi
+            start late-$how --env HP_SPIKE_LATE=300 $press
+            tool/stage1 hurricane-party 1 2>&1 | tee shots/late-$how.txt || true
+            grep spike-press shots/late-$how.log || true
+            stop
+          done
+          echo "--- the pages' processes are killed"
+          start killed
+          screencapture -x shots/before-killed.png || true
+          pgrep -fl com.apple.WebKit.WebContent || true
+          pkill -9 -f com.apple.WebKit.WebContent || true
+          sleep 6
+          screencapture -x shots/killed.png || true
+          pgrep -fl com.apple.WebKit.WebContent || echo "none came back"
+          cat shots/killed.log
+          stop
 
       - name: Its sound, and what it plays
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.part == 'media' }}

@@ -1597,9 +1597,13 @@ pub fn drag_start(app: &AppHandle, id: WindowId) {
 /// that may follow. No capture and no state beyond this, so a click stays a
 /// click; the next press overwrites it.
 pub fn press(app: &AppHandle) {
+    if let Some(ms) = std::env::var("HP_SPIKE_LATE").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     let cursor = platform::platform().cursor_pos();
-    eprintln!("spike-press {cursor:?}");
-    app.state::<Wm>().0.lock().unwrap().pressed_at = Some(cursor);
+    let at = platform::pressed().unwrap_or(cursor);
+    eprintln!("spike-press {at:?}, the cursor by now {cursor:?}");
+    app.state::<Wm>().0.lock().unwrap().pressed_at = Some(at);
 }
 
 /// One drag frame, driven by the webview pointermove that the compositor has

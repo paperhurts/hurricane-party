@@ -1032,6 +1032,7 @@ fn wm_drag_end(app: AppHandle, label: String, seq: u64, release: bool, why: Stri
 /// misses them. This is the pull half of that pair.
 #[tauri::command]
 fn wm_hello(app: AppHandle, label: String) -> Option<wm::Hello> {
+    eprintln!("spike-hello {label}");
     wm::id_of(&label).map(|id| wm::hello(&app, id))
 }
 
@@ -2248,6 +2249,7 @@ fn wire_library_close(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
+        .on_page_load(|w, p| eprintln!("spike-page {} {:?}", w.label(), p.event()))
         // First: whether there is a library for the rest to work on, and
         // whether it is ours to open (D217).
         .plugin(one_player::init())
