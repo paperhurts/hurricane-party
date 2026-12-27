@@ -1069,7 +1069,9 @@ fn wm_seam_down(app: AppHandle, label: String, edge: String, seq: u64) -> &'stat
 
 #[tauri::command]
 fn wm_splitter_move(app: AppHandle) {
-    wm::splitter_move(&app);
+    if !platform::follows() {
+        wm::splitter_move(&app);
+    }
 }
 
 #[tauri::command]
@@ -1131,7 +1133,9 @@ fn wm_resize_start(app: AppHandle, label: String, seq: u64) -> bool {
 
 #[tauri::command]
 fn wm_resize_move(app: AppHandle) {
-    wm::resize_move(&app);
+    if !platform::follows() {
+        wm::resize_move(&app);
+    }
 }
 
 #[tauri::command]

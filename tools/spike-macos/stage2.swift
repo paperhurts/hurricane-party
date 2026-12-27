@@ -3,27 +3,25 @@
 // person would, and prints the windows front to back after each click.
 //
 //   stage2           the harness
-//   stage2 --cover   the other app: one plain window, which it starts itself
-//                    and ends itself
+//   stage2 --cover X   the other app: one plain window from X points across,
+//                      which it starts itself and ends itself
 import AppKit
 import CoreGraphics
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
-if CommandLine.arguments.contains("--cover") {
+if let i = CommandLine.arguments.firstIndex(of: "--cover") {
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     let h = NSScreen.screens[0].frame.height
-    // From 200 points across: the classic windows start at 120, so their left
-    // edge and its title strips stay in reach.
-    let w = NSWindow(contentRect: NSRect(x: 200, y: h - 520, width: 420, height: 420),
+    let w = NSWindow(contentRect: NSRect(x: Double(CommandLine.arguments[i + 1])!, y: h - 520, width: 420, height: 420),
                      styleMask: [.titled], backing: .buffered, defer: false)
     w.title = "cover"
     w.backgroundColor = .systemOrange
     w.makeKeyAndOrderFront(nil)
     app.activate(ignoringOtherApps: true)
     // Never outlives the harness by much, whatever becomes of it.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 60) { exit(0) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 90) { exit(0) }
     app.run()
 }
 
@@ -46,12 +44,19 @@ guard classic.count == 3 else { print("\(classic.count) classic windows on the s
 var names = [classic[0].id: "MAIN", classic[1].id: "EQ", classic[2].id: "LIST"]
 for w in onScreen() where w.owner == owner && w.b.width >= 600 { names[w.id] = "library" }
 
-let cover = Process()
-cover.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-cover.arguments = ["--cover"]
-try! cover.run()
-pause(2)
-for w in onScreen() where w.owner != owner && w.b.width == 420 { names[w.id] = "[cover]" }
+/// The other app, from `x` points across. The classic windows are at 120 and
+/// 275 wide: from 200 it covers all but their left edge, and from 420 none of
+/// them.
+func other(_ x: Int) -> Process {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    p.arguments = ["--cover", "\(x)"]
+    try! p.run()
+    pause(2)
+    for w in onScreen() where w.owner != owner && w.b.width == 420 { names[w.id] = "[cover]" }
+    return p
+}
+var cover = other(200)
 
 /// Every change to what is on the screen, and when, for `s` seconds.
 func watch(_ s: Double) {
@@ -95,7 +100,10 @@ click(onCover); show("clicked the other app")
 click(at(2, 40, 60)); show("clicked inside the playlist")
 click(onCover); show("clicked the other app")
 
-// The first click on a window behind another app, as fast as a person's.
+// The first click on a button of a window while another app is in front: once
+// as fast as a click gets, once as a person's. The other app stands aside, or
+// it would be over the button.
+cover.terminate(); pause(1); cover = other(420)
 for held in [0.03, 0.12] {
 var took = 0
 for _ in 0..<10 {
@@ -115,6 +123,7 @@ for _ in 0..<4 {
     if onScreen().first(where: { $0.id == classic[1].id })!.b.height != before { second += 1 }
 }
 print("and with the player in front, \(second) times in 4")
+cover.terminate(); pause(1); cover = other(200)
 click(onCover); show("clicked the other app")
 
 // Shaded, Main floats and takes its group with it (D61).

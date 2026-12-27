@@ -70,6 +70,11 @@ export async function spikeSound(): Promise<void> {
   };
 
   el.addEventListener("pause", () => graph.idle());
+  let heardOf: string[] = [];
+  let since = 0;
+  for (const k of ["seeking", "seeked", "play", "playing", "waiting", "pause"]) {
+    el.addEventListener(k, () => heardOf.push(`${k} ${n(performance.now() - since, 0)}`));
+  }
   const play = async () => {
     await graph.resume();
     await el.play();
@@ -81,6 +86,8 @@ export async function spikeSound(): Promise<void> {
   async function hear(what: string, from: number, ms: number, act: () => Promise<unknown>) {
     blocks = [];
     const t0 = performance.now();
+    since = t0;
+    heardOf = [];
     let failed = "";
     await act().catch((e) => (failed = ` REFUSED ${String(e)}`));
     await wait(ms);
@@ -99,10 +106,10 @@ export async function spikeSound(): Promise<void> {
       const long = `${n(r.at - t0, 0)}-${n(r.to - t0, 0)}`;
       return r.what === "tone" ? `${long} tone from ${n(r.from)} (${r.off < 0 ? "" : "+"}${n(r.off)})` : `${long} ${r.what}`;
     });
-    await say(`${what}:${failed} wanted ${n(from)}, clock ends ${n(el.currentTime)}, context ${ctx.state} | ${told.slice(0, 12).join(" | ")}`);
+    await say(`${what}:${failed} wanted ${n(from)}, clock ends ${n(el.currentTime)}, context ${ctx.state}, ${heardOf.join(", ")} | ${told.slice(0, 12).join(" | ")}`);
   }
-  const load = async (path: string) => {
-    el.src = await mediaSrc(path);
+  const load = async (path: string, at?: number) => {
+    el.src = (await mediaSrc(path)) + (at === undefined ? "" : `#t=${at}`);
   };
 
   await say(`context ${ctx.state} at ${ctx.sampleRate}, ${files.length} files, ${navigator.userAgent}`);
@@ -134,6 +141,24 @@ export async function spikeSound(): Promise<void> {
     el.currentTime = 0;
     await wait(400);
     await hear(`${kind} stopped and played`, 0, 2000, play);
+    // The same three with the file loaded anew at the second wanted, so that
+    // nothing the element held before can come out of it.
+    el.pause();
+    at = el.currentTime;
+    await load(path, at);
+    await wait(500);
+    await hear(`${kind} on after a pause, loaded anew when paused`, at, 2000, play);
+    await hear(`${kind} at 30, loaded anew`, 30, 2000, async () => {
+      await load(path, 30);
+      await play();
+    });
+    await hear(`${kind} at 10, loaded anew and then sought`, 10, 2000, async () => {
+      const ready = new Promise((r) => el.addEventListener("loadedmetadata", r, { once: true }));
+      await load(path);
+      await ready;
+      el.currentTime = 10;
+      await play();
+    });
     el.pause();
   }
   for (let k = 0; k < 12; k++) {

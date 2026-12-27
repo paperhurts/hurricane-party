@@ -54,7 +54,20 @@
   let analyser = $state<AnalyserNode | null>(null);
   // The viz channel's source (control-api.md). Rust says when and how fast;
   // this reads the graph's unsmoothed tap and ships bytes, not JSON.
-  const viz = new VizCapture((bins, headers) => invoke("viz_frame", bins, { headers }));
+  const viz = new VizCapture(
+    (bins, headers) => invoke("viz_frame", bins, { headers }),
+    undefined,
+    undefined,
+    (tick) => {
+      const w = new Worker(new URL("../lib/spike-tick.worker.ts", import.meta.url), { type: "module" });
+      w.onmessage = tick;
+      w.onerror = (e) => invoke("spike_say", { line: `event worker ${e.message}` });
+      return () => w.terminate();
+    },
+  );
+  document.addEventListener("visibilitychange", () =>
+    invoke("spike_say", { line: `event main is ${document.visibilityState}` }),
+  );
   // The analyser's ramp is the skin's, and the theme's until one is worn
   // (D101): `VISCOLOR.TXT` is read at import for this, and an imported skin
   // that brings a green-on-black ramp should not draw Eyewall's radar.

@@ -94,7 +94,7 @@ jobs:
             kill $pid 2>/dev/null || true; sleep 3
             rm -rf "$data"
           }
-          heard() { for i in $(seq 1 ${2:-60}); do grep -qE 'sound (done|it stopped)' "shots/$1.log" && break; sleep 3; done; grep '^sound' "shots/$1.log" | grep -v '^sound event' | cut -c7- > "shots/$1.txt"; cat "shots/$1.txt"; }
+          heard() { for i in $(seq 1 ${2:-100}); do grep -qE 'sound (done|it stopped)' "shots/$1.log" && break; sleep 3; done; grep '^sound' "shots/$1.log" | grep -v '^sound event' | cut -c7- > "shots/$1.txt"; cat "shots/$1.txt"; }
           END
 
       - name: Its windows
@@ -120,26 +120,18 @@ jobs:
           tool/vdisplay 1280 800 2 > shots/vdisplay.txt 2>&1 &
           display=$!
           sleep 4; cat shots/vdisplay.txt
-          echo "--- stage 6 in points"
-          start points
-          tool/stage6 points 2>&1 | tee shots/stage6-points.txt || true
-          stop
-          echo "--- and with AppKit's own moves refused during a drag"
-          start kept --env HP_SPIKE_KEPT=1
-          tool/stage6 kept 2>&1 | tee shots/stage6-kept.txt || true
-          stop
-          echo "--- and with Rust following the pointer"
-          start follow --env HP_SPIKE_KEPT=1 --env HP_SPIKE_FOLLOW=1
-          tool/stage6 follow 2>&1 | tee shots/stage6-follow.txt || true
+          echo "--- stage 6"
+          start two
+          tool/stage6 two 2>&1 | tee shots/stage6-two.txt || true
           echo "--- the second display is unplugged"
           kill $display; sleep 8
           tool/wins | tee shots/unplugged.txt || true
           screencapture -x shots/unplugged.png || true
           stop
 
-          echo "--- stage 1 again, with Rust following the pointer"
-          start follow1 --env HP_SPIKE_KEPT=1 --env HP_SPIKE_FOLLOW=1
-          tool/stage1 2>&1 | tee shots/stage1-follow.txt || true
+          echo "--- stage 1 again, with the page driving the drag"
+          start page --env HP_SPIKE_PAGE=1
+          tool/stage1 2>&1 | tee shots/stage1-page.txt || true
           stop
 
           echo "--- what a drag costs with no app in it"
@@ -147,7 +139,7 @@ jobs:
           sleep 3
           tool/stage1 native 2 2>&1 | tee shots/stage1-native.txt || true
           kill $native 2>/dev/null || true
-          for l in one points kept follow; do echo "--- log: $l"; cat shots/$l.log; done
+          for l in one apart two page; do echo "--- log: $l"; cat shots/$l.log; done
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
 
       - name: Its sound, and what it plays
@@ -172,7 +164,7 @@ jobs:
           hear="-f lavfi -i sine=440:duration=10"
           see="-f lavfi -i testsrc2=size=1280x720:rate=30:duration=10"
           for k in mp3 m4a flac wav aiff opus ogg wma; do
-            case $k in ogg) c="-c:a libvorbis";; opus) c="-c:a libopus";; m4a) c="-c:a aac";; *) c="";; esac
+            case $k in ogg) c="-ac 2 -c:a vorbis -strict experimental";; opus) c="-c:a libopus";; m4a) c="-c:a aac";; *) c="";; esac
             ff $hear $c tool/kinds/a.$k
           done
           ff $hear -c:a aac tool/kinds/a.aac

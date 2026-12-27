@@ -125,7 +125,7 @@ fn button_down() -> bool {
 }
 
 fn adjusts(w: *const AnyObject, how: &str, to: NSRect) -> bool {
-    let keep = std::env::var_os("HP_SPIKE_KEPT").is_some() && button_down();
+    let keep = std::env::var_os("HP_SPIKE_LET").is_none() && button_down();
     eprintln!(
         "spike-adjust {how} from {:?} to {:.0},{:.0} {:.0}x{:.0}{}",
         frame_of(NativeWindow(w as _)),
@@ -169,9 +169,12 @@ unsafe extern "C-unwind" fn to_screen(
     }
 }
 
+/// A method, what TaoWindow is to do for it, and how its arguments are laid out.
+type Way = (Sel, Imp, &'static std::ffi::CStr);
+
 /// Who moves a window that the engine did not: AppKit's two ways to put a
 /// window right for the display it has come to, which Chromium refuses during
-/// a drag (`HP_SPIKE_KEPT` does the same), and anything else by its stack.
+/// a drag (so does this, unless `HP_SPIKE_LET`), and anything else by its stack.
 pub fn watch_moves() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
@@ -179,7 +182,7 @@ pub fn watch_moves() {
             eprintln!("spike-adjust no TaoWindow");
             return;
         };
-        let ways: [(Sel, Imp, &std::ffi::CStr); 2] = [
+        let ways: [Way; 2] = [
             (
                 sel!(_setFrameAfterMove:),
                 std::mem::transmute::<AfterMove, Imp>(after_move),
@@ -233,9 +236,10 @@ pub fn watch_moves() {
 
 /// Whether Rust follows the pointer itself during a drag, from the events
 /// AppKit hands the app, and not from what the page makes of them.
+/// `HP_SPIKE_PAGE` leaves it to the page.
 pub fn follows() -> bool {
     static FOLLOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOLLOWS.get_or_init(|| std::env::var_os("HP_SPIKE_FOLLOW").is_some())
+    *FOLLOWS.get_or_init(|| std::env::var_os("HP_SPIKE_PAGE").is_none())
 }
 
 /// NSEventMaskLeftMouseDragged. The page still begins the drag and ends it.
@@ -245,7 +249,10 @@ pub fn follow(app: &tauri::AppHandle) {
     }
     let app = app.clone();
     let dragged = block2::RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+        // Each does nothing unless its own gesture is on.
         crate::wm::drag_move(&app);
+        crate::wm::splitter_move(&app);
+        crate::wm::resize_move(&app);
         event
     });
     let watching: *mut AnyObject = unsafe {

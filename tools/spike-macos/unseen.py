@@ -110,12 +110,18 @@ if HOW == "covered":
 elif HOW == "minimised":
     subprocess.run([COVER, "min"], check=False)
 time.sleep(3)
+# A track first: a video opens over Main, and then nobody can see that either.
+track = next(t for t in tracks if t["kind"] == "audio")
+p.ask("play", media_id=track["id"])
+time.sleep(2)
+say("a track is on, viz: " + frames(p, 5))
 # Newest first is the library's order as well as the search's.
+began = time.time() - T0
 p.ask("play", media_id=tracks[0]["id"])
 time.sleep(2)
-say("viz: " + frames(p, 5))
+say("a video is on, viz: " + frames(p, 5))
 time.sleep(38)
-titles = [m["title"] for _, m in p.events if m["event"] == "now_playing_changed"]
+titles = [m["title"] for at, m in p.events if m["event"] == "now_playing_changed" and at > began]
 say(f"played by itself: {titles}")
 say(f"now: {p.ask('status')}")
 
