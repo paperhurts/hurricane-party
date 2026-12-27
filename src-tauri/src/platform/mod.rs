@@ -151,6 +151,18 @@ pub trait WindowPlatform: Send + Sync {
     /// Where there is no box, the log has had it already.
     fn message_box(&self, _text: &str, _wrong: bool) {}
 
+    /// D257: a window is about to be minimised. With Stage Manager on, a Mac
+    /// never calls it minimised, so there `is_minimized` has to know which
+    /// one to look for.
+    fn goes_down(&self, _w: NativeWindow) {}
+
+    /// D257: is a window minimised that the toolkit calls open? Part of
+    /// `is_minimized`, for a caller that has asked the toolkit already. Takes
+    /// the toolkit's window, since on X11 finding its handle is work.
+    fn is_put_aside(&self, _w: &tauri::WebviewWindow) -> bool {
+        false
+    }
+
     /// #191: show a window that has never been shown, minimised and without
     /// focus: into the taskbar and nowhere else. A video that comes up in the
     /// queue while the person has the player minimised gets its window this
@@ -265,7 +277,8 @@ pub trait WindowPlatform: Send + Sync {
         true
     }
 
-    /// Does the system call a minimised window not visible? A Mac does. Then
+    /// Does the system call a minimised window not visible? A Mac does, for
+    /// one in the Dock, and not for one in Stage Manager's strip (D257). Then
     /// one that is not visible may be one a person minimised, and not one
     /// they switched off (D109).
     fn hides_minimised(&self) -> bool {

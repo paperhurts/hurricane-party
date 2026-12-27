@@ -3562,10 +3562,10 @@ pub fn player_down(app: &AppHandle) -> bool {
 /// that is brought back, and this would bring it back with the rest.
 pub fn minimize_group(app: &AppHandle) {
     let p = platform::platform();
-    let members = {
+    let (members, main) = {
         let state = app.state::<Wm>();
         let s = state.0.lock().unwrap();
-        minimize_plan(&s)
+        (minimize_plan(&s), s.handle(MAIN))
     }; // D54: the lock is gone before any window is asked or touched.
     let up: Vec<(WindowId, tauri::WebviewWindow)> = members
         .into_iter()
@@ -3586,6 +3586,7 @@ pub fn minimize_group(app: &AppHandle) {
             s.put_away.extend(ids.filter(|id| *id != MAIN));
         }
     }
+    p.goes_down(main);
     for (id, w) in up {
         let _ = if hide && id != MAIN {
             w.hide()
@@ -3632,7 +3633,12 @@ fn take_down(app: &AppHandle) {
 /// next, and that arrives as a focus gain for Main before Main has even gone,
 /// which restored the whole group in the same event-loop turn that minimised
 /// it. 100 ms is well under the taskbar's own restore animation.
+///
+/// The pipe is told that the group went, here, and that it is back, in
+/// `restore_if_back` and `settle_now`: a window that is shown or hidden where
+/// it is sends no event of its own.
 fn watch_restore(app: &AppHandle) {
+    crate::layout::ping(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -3692,6 +3698,7 @@ fn restore_if_back(app: &AppHandle) {
         s.taken_down = None;
         s.down_too.clear();
     }
+    crate::layout::ping(app);
     // D191: a reconcile the minimise turned away is owed now.
     reconcile_later(app);
 }
@@ -3723,8 +3730,9 @@ pub fn restore_group(app: &AppHandle) {
 
 /// Whether a window is to come out of the taskbar. On Windows and X11 one that
 /// is minimised still counts as visible, and one that does not was switched
-/// off (D109). On a Mac none that is minimised counts as visible, and none
-/// that was switched off as minimised.
+/// off (D109). On a Mac one in the Dock does not count as visible, one in
+/// Stage Manager's strip does (D257), and none that was switched off counts as
+/// minimised.
 fn comes_back(visible: bool, minimised: bool, hides_minimised: bool) -> bool {
     minimised && (visible || hides_minimised)
 }
@@ -3854,6 +3862,7 @@ fn settle_now(app: &AppHandle, ids: &[WindowId]) {
         eprintln!("wm: the windows did not settle where the model has them");
     }
     refloat(app);
+    crate::layout::ping(app);
 }
 
 /// The windows Main's minimise takes with it: its component, Main last.
@@ -11540,8 +11549,9 @@ mod tests {
         // Windows and X11: minimised and still visible.
         assert!(comes_back(true, true, false));
         assert!(!comes_back(false, true, false), "switched off (D109)");
-        // A Mac: minimised and so not visible.
+        // A Mac: minimised and so not visible, except in the strip (D257).
         assert!(comes_back(false, true, true));
+        assert!(comes_back(true, true, true), "in Stage Manager's strip");
         for hides in [true, false] {
             assert!(!comes_back(false, false, hides), "switched off");
             assert!(!comes_back(true, false, hides), "up");

@@ -92,11 +92,15 @@ pub fn describe(
     LayoutInfo { windows, bonds }
 }
 
-/// Shown and not minimised, by the OS's account. A window that cannot be
+/// Shown and not minimised, by the OS's account, and by the player's own for
+/// a classic window that Stage Manager has (D257). A window that cannot be
 /// asked is not on screen.
 fn on_screen(app: &AppHandle, label: &str) -> bool {
-    app.get_webview_window(label)
-        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+    app.get_webview_window(label).is_some_and(|w| {
+        w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(false)
+            && !platform::platform().is_put_aside(&w)
+    })
 }
 
 /// The layout now. **Never call this on the UI thread**: the getters wait for

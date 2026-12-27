@@ -39,6 +39,7 @@ use super::{
 
 mod adjust;
 mod pointer;
+mod strip;
 
 pub struct MacPlatform;
 
@@ -174,11 +175,12 @@ impl WindowPlatform for MacPlatform {
     }
 
     /// Only a window that shows: ordering one to the front shows it, and one
-    /// that is switched off (D109) or in the Dock (D152) stays there.
+    /// that is switched off (D109) or down (D152) stays there. In the Dock it
+    /// is not visible, and in Stage Manager's strip it is (D257).
     fn raise_no_activate(&self, w: NativeWindow) {
-        later(w, "a raise", |w| {
-            if w.isVisible() {
-                w.orderFrontRegardless();
+        later(w, "a raise", move |has| {
+            if has.isVisible() && !strip::holds(w, has) {
+                has.orderFrontRegardless();
             }
         });
     }
@@ -212,15 +214,34 @@ impl WindowPlatform for MacPlatform {
         });
     }
 
+    /// The strip first: it forgets a window that turns out to be in the Dock.
     fn is_minimized(&self, w: NativeWindow) -> bool {
-        ask(w, NSWindow::isMiniaturized).unwrap_or(false)
+        ask(w, |has| strip::holds(w, has) || has.isMiniaturized()).unwrap_or(false)
     }
 
+    fn is_put_aside(&self, w: &tauri::WebviewWindow) -> bool {
+        let w = super::handle_of(w);
+        ask(w, |has| strip::holds(w, has)).unwrap_or(false)
+    }
+
+    fn goes_down(&self, w: NativeWindow) {
+        strip::asked(w);
+    }
+
+    /// Out of the Dock, or out of Stage Manager's strip (D257), which a window
+    /// leaves when it is ordered to the front.
     fn restore_no_activate(&self, w: NativeWindow) {
-        later(w, "a restore", |w| w.deminiaturize(None));
+        later(w, "a restore", |w| {
+            if w.isMiniaturized() {
+                w.deminiaturize(None);
+            } else {
+                w.orderFrontRegardless();
+            }
+        });
     }
 
     fn show_minimized_no_activate(&self, w: NativeWindow) {
+        strip::asked(w);
         later(w, "a minimise", |w| w.miniaturize(None));
     }
 
