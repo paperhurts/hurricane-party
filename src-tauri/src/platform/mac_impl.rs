@@ -92,7 +92,18 @@ fn ask<R: Send>(w: NativeWindow, f: impl FnOnce(&NSWindow) -> R + Send) -> Optio
     if w.is_none() {
         return None;
     }
-    run_on_main(|main| window(main, w).map(|w| f(&w)))
+    on_main("a window", |main| window(main, w).map(|w| f(&w)))
+}
+
+/// Asks something on the main thread and waits for the answer: never with the
+/// engine's lock held (D54). None too where it panicked, which must not go on
+/// through macOS's queue: that ends the app.
+fn on_main<R: Send>(what: &str, f: impl FnOnce(MainThreadMarker) -> Option<R> + Send) -> Option<R> {
+    run_on_main(|main| {
+        let mut answer = None;
+        contained(what, || answer = f(main));
+        answer
+    })
 }
 
 /// Does something to a window on the main thread, after what is queued there
@@ -117,7 +128,7 @@ fn ns_window<R: Send>(
     w: &tauri::WebviewWindow,
     f: impl FnOnce(&NSWindow) -> R + Send,
 ) -> Option<R> {
-    run_on_main(|_| {
+    on_main("a window of Tauri's", |_| {
         let at = w.ns_window().ok()?.cast::<NSWindow>();
         // SAFETY: Tauri has just taken it from a view that is in it, on the
         // thread that closes windows.
@@ -172,6 +183,11 @@ impl WindowPlatform for MacPlatform {
         });
     }
 
+    fn show_no_activate(&self, w: NativeWindow) -> bool {
+        later(w, "a show", NSWindow::orderFrontRegardless);
+        !w.is_none()
+    }
+
     fn raises_over_other_apps(&self) -> bool {
         true
     }
@@ -182,7 +198,7 @@ impl WindowPlatform for MacPlatform {
 
     /// Only on a change, since setting a level puts a window at the front of
     /// it. A window above the normal level goes along to every desktop unless
-    /// it says it is one of its own desktop's windows, so it says so (D249).
+    /// it says it is one of its own desktop's windows, so it says so (D256).
     fn set_topmost(&self, w: NativeWindow, on: bool) {
         later(w, "a float", move |w| {
             let level = if on { FLOATING } else { NSNormalWindowLevel };

@@ -116,6 +116,14 @@ pub trait WindowPlatform: Send + Sync {
     /// undecorated by design, so the constraint is permanent.
     fn restore_no_activate(&self, w: NativeWindow);
 
+    /// Show a window that was hidden and leave the keyboard where it is. False
+    /// where the toolkit's own show is the one to use. A Mac's hands the
+    /// window the keyboard, so the satellites that come back with Main (D86)
+    /// would take it from there, and the last of them would have it.
+    fn show_no_activate(&self, _w: NativeWindow) -> bool {
+        false
+    }
+
     /// D217: bring a window to the front with the keyboard, out of the taskbar
     /// if it is there, for a person who started the app again. False when the
     /// window system will not have it, and then the window is where it was:
@@ -756,6 +764,7 @@ mod tests {
         assert!(!p.hides_minimised());
         assert!(!p.work_area_moves());
         assert!(!p.displays_asleep());
+        assert!(!p.show_no_activate(super::NativeWindow::NONE));
         assert!(!p.pages_can_hang());
     }
 }

@@ -1943,6 +1943,14 @@ pub fn resync_spans(graph: &mut WindowGraph, layout: &Layout) {
     }
 }
 
+/// Whether a drag's end has one more move to make. Not where the platform
+/// tells of the pointer (D250): the release has drawn the last frame there,
+/// and the page's word of it can come after the next press, which would then
+/// be taken for this drag's pointer.
+fn last_move(s: &WmState, release: bool) -> bool {
+    release && s.press.is_none()
+}
+
 /// End a drag: form whatever bonds the final position earned, then re-apply the
 /// ownership topology so the new group shape is real in the z-order too.
 pub fn drag_end(app: &AppHandle, release: bool) {
@@ -1953,7 +1961,8 @@ pub fn drag_end(app: &AppHandle, release: bool) {
     // costs nothing (up to 24 px short without it, D182). Only on a release:
     // a drag whose release was lost is ended when the pointer comes back,
     // wherever that is, and is left where its last frame put it (D192).
-    if release {
+    let last = last_move(&app.state::<Wm>().0.lock().unwrap(), release);
+    if last {
         drag_move(app);
     }
     let confine = platform::platform().confines_to_work_area();
@@ -3727,13 +3736,21 @@ fn comes_back(visible: bool, minimised: bool, hides_minimised: bool) -> bool {
 /// as `confirm_layout` waits at startup. Off the main thread, which has to
 /// keep turning for the windows to map.
 fn show_hidden(app: &AppHandle) {
-    let hid = std::mem::take(&mut app.state::<Wm>().0.lock().unwrap().put_away);
+    let hid: Vec<(WindowId, NativeWindow)> = {
+        let state = app.state::<Wm>();
+        let mut s = state.0.lock().unwrap();
+        let hid = std::mem::take(&mut s.put_away);
+        hid.into_iter().map(|id| (id, s.handle(id))).collect()
+    }; // D54: the lock is gone before any window is asked.
+    let p = platform::platform();
     let shown: Vec<WindowId> = hid
         .into_iter()
-        .filter(|id| {
-            app.get_webview_window(label_of(*id))
-                .is_some_and(|w| !w.is_visible().unwrap_or(true) && w.show().is_ok())
+        .filter(|(id, handle)| {
+            app.get_webview_window(label_of(*id)).is_some_and(|w| {
+                !w.is_visible().unwrap_or(true) && (p.show_no_activate(*handle) || w.show().is_ok())
+            })
         })
+        .map(|(id, _)| id)
         .collect();
     settle(app, shown);
 }
@@ -10664,6 +10681,20 @@ mod tests {
         hear(&mut s, Pointer::Down(700, 500));
         assert!(!hear(&mut s, Pointer::Moved));
         assert_eq!(s.press.unwrap().up, None);
+    }
+
+    /// The page's word of a release can come after the next press, and the
+    /// pointer is that press's by then.
+    #[test]
+    fn a_late_end_makes_no_move_where_the_release_was_heard() {
+        let mut s = followed();
+        hear(&mut s, Pointer::Down(10, 20));
+        started(&mut s, MAIN, 1);
+        assert!(hear(&mut s, Pointer::Up(300, 40)), "the last frame");
+        hear(&mut s, Pointer::Down(700, 500));
+        assert!(!last_move(&s, true));
+        assert!(last_move(&stacked(), true), "Windows and Linux");
+        assert!(!last_move(&stacked(), false), "a lost release (D192)");
     }
 
     /// Windows and Linux.

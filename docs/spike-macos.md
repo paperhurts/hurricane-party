@@ -144,7 +144,7 @@ And with them:
 
 ### Files, downloads and the system
 
-- **Not written for a Mac yet:** ending a download's whole process tree, watching the library folders, a file still being copied, free space (the footer says the drive is not there), drives that come and go, opening a folder, and coming to the front when asked.
+- **Not written for a Mac yet:** ending a download's whole process tree, watching the library folders, a file still being copied, free space (the footer says the drive is not there), drives that come and go, and opening a folder.
 - **The pipe's socket** belongs at `~/Library/Caches/hurricane-party.sock`, where `docs/control-api.md` already says it is.
 - **SQLite needs `checkpoint_fullfsync`** for the job queue to survive a power cut as it does elsewhere.
 - **The browser list for cookies is empty**: its folders are elsewhere. Firefox needs no password; Chrome and its kin ask for the Keychain's.

@@ -147,7 +147,8 @@ unsafe extern "C-unwind" fn to_screen(
 mod tests {
     use super::*;
 
-    /// A macOS that changes either fails here, and not in a person's drag.
+    /// A macOS that changes either fails here, where the checks run on it
+    /// (D255), and not in a person's drag.
     #[test]
     fn appkit_still_has_both_in_the_shape_known_here() {
         for (name, shape, _) in ways() {

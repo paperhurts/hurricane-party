@@ -172,9 +172,14 @@ jobs:
         run: xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" cargo test --manifest-path crates/hp-companion/Cargo.toml
 
   macos:
-    # Apple silicon, and the oldest macOS GitHub has: AppKit's private methods
-    # the window engine leans on (D251) are looked for by a test here.
-    runs-on: macos-15
+    # Apple silicon, on the oldest macOS GitHub has and on a newer one: AppKit's
+    # private methods the window engine leans on (D251) are looked for by a test
+    # here, and it is a newer macOS that would change them.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -197,8 +202,8 @@ jobs:
             ~/.cargo/git
             src-tauri/target
             crates/hp-control/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock', 'crates/hp-control/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock', 'crates/hp-control/Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.os }}-
 
       # Not hp-companion yet: he has no window on a Mac, so clippy finds the
       # pointer he is told of never used. He is ported on his own (#187).
