@@ -5755,7 +5755,15 @@ fn look(
     let group: BTreeSet<WindowId> = s.graph.component(MAIN).into_iter().collect();
     let mut stays: BTreeSet<WindowId> = group.union(&s.down_too).copied().collect();
     let found = Found {
-        changed: monitors != s.monitors,
+        // On a Mac the Dock grows and shrinks with what is in it, a minimised
+        // window included, and the work area with it. Only the displays
+        // themselves say that one came or went.
+        changed: if cfg!(target_os = "macos") {
+            let set = |ms: &[MonitorInfo]| ms.iter().map(|m| (m.rect, m.scale)).collect::<Vec<_>>();
+            set(monitors) != set(&s.monitors)
+        } else {
+            monitors != s.monitors
+        },
         changed_lately: lately(s.displays_changed),
         up_since: s.up_since,
         by_user: s.minimized,
@@ -5765,6 +5773,9 @@ fn look(
         stray_iconic: !iconic.is_subset(&stays),
     };
     let says = watch_says(found, per_display);
+    if !found.changed {
+        s.monitors = monitors.to_vec();
+    }
     if found.changed {
         s.displays_changed = Some(now);
         s.up_since = false;

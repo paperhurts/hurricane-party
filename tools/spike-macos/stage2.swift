@@ -95,6 +95,18 @@ click(onCover); show("clicked the other app")
 click(at(2, 40, 60)); show("clicked inside the playlist")
 click(onCover); show("clicked the other app")
 
+// The first click on a window behind another app, as fast as a person's.
+var took = 0
+for _ in 0..<10 {
+    click(onCover)
+    let before = onScreen().first { $0.id == classic[1].id }!.b.height
+    let p = at(1, 264, 6)
+    post(.mouseMoved, p); pause(0.05); post(.leftMouseDown, p); pause(0.03); post(.leftMouseUp, p); pause(0.6)
+    if onScreen().first(where: { $0.id == classic[1].id })!.b.height != before { took += 1 }
+}
+print("the EQ's roll-up button took the first click, from another app, \(took) times in 10")
+click(onCover); show("clicked the other app")
+
 // Shaded, Main floats and takes its group with it (D61).
 click(at(0, 40, 6), times: 2); show("double-clicked Main's title: rolled up")
 for i in 0..<3 { if let w = onScreen().first(where: { $0.id == classic[i].id }) { print("   \(names[w.id]!) \(w.b)") } }

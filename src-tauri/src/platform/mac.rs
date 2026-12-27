@@ -175,6 +175,10 @@ impl WindowPlatform for MacPlatform {
             let to = NSRect::new(at, NSSize::new(cx as f64, cy as f64));
             unsafe {
                 let w = &*(w.0 as *const AnyObject);
+                // A window the system may not move by itself, to measure.
+                if std::env::var_os("HP_SPIKE_FIXED").is_some() {
+                    let _: () = msg_send![w, setMovable: false];
+                }
                 let _: () = msg_send![w, setFrame: to, display: true];
             }
             if let Some(is) = frame_of(w) {
@@ -213,6 +217,10 @@ impl WindowPlatform for MacPlatform {
         on_main(w, |w| unsafe {
             let _: () = msg_send![w, miniaturize: std::ptr::null::<AnyObject>()];
         });
+    }
+    // The loopback server Linux plays from (D185), or tauri's own scheme.
+    fn media_over_loopback(&self) -> bool {
+        std::env::var_os("HP_SPIKE_ASSET").is_none()
     }
     fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {
         REST.hold_tree(pid)

@@ -38,7 +38,7 @@ jobs:
           system_profiler SPDisplaysDataType SPAudioDataType || true
           mkdir -p shots
           mkdir -p tool
-          for t in wins stage1 stage2 stage6; do swiftc -O tools/spike-macos/$t.swift -o tool/$t; done
+          for t in wins stage1 stage2 stage6 native; do swiftc -O tools/spike-macos/$t.swift -o tool/$t; done
           clang -fobjc-arc -framework Foundation -framework CoreGraphics tools/spike-macos/vdisplay.m -o tool/vdisplay
           tool/wins || true
 
@@ -114,12 +114,37 @@ jobs:
           echo "--- stage 6 in points"
           start points
           tool/stage6 points 2>&1 | tee shots/stage6-points.txt || true
+          stop
+          echo "--- and in points, with windows the system may not move"
+          start fixed --env HP_SPIKE_FIXED=1
+          tool/stage6 fixed 2>&1 | tee shots/stage6-fixed.txt || true
           echo "--- the second display is unplugged"
           kill $display; sleep 8
           tool/wins | tee shots/unplugged.txt || true
           screencapture -x shots/unplugged.png || true
           stop
-          for l in one tao points; do echo "--- log: $l"; cat shots/$l.log; done
+
+          echo "--- what a drag costs with no app in it"
+          tool/native & native=$!
+          sleep 3
+          tool/stage1 native 2 2>&1 | tee shots/stage1-native.txt || true
+          kill $native 2>/dev/null || true
+
+          echo "--- the sound stage"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install lame > /dev/null 2>&1 || true
+          data="$HOME/Library/Application Support/dev.paperhurts.hurricane-party"
+          tones() { mkdir -p "$data/spike"; cp tool/tone.* "$data/spike/"; }
+          python3 tools/spike-macos/tones.py tool/tone.wav
+          lame --quiet -b 192 tool/tone.wav tool/tone.mp3
+          afconvert -f m4af -d aac -b 160000 tool/tone.wav tool/tone.m4a
+          afconvert -f flac -d flac tool/tone.wav tool/tone.flac
+          heard() { for i in $(seq 1 ${2:-60}); do grep -qE 'sound (done|it stopped)' "shots/$1.log" && break; sleep 3; done; grep '^sound' "shots/$1.log" | cut -c7- > "shots/$1.txt"; cat "shots/$1.txt"; }
+          tones; start sound --env "HP_SPIKE_SOUND=$data/spike"
+          heard sound; stop
+          echo "--- and from tauri's own scheme"
+          tones; start asset --env "HP_SPIKE_SOUND=$data/spike" --env HP_SPIKE_ASSET=1
+          heard asset; stop
+          for l in one tao points fixed; do echo "--- log: $l"; cat shots/$l.log; done
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
 
       - name: Keep what was seen

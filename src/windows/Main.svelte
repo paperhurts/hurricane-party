@@ -26,6 +26,8 @@
   import Kaleidoscope from "./Kaleidoscope.svelte";
   import { untrack } from "svelte";
   import { AudioGraph, clampVolume } from "../lib/audio";
+  import { spikeSound } from "../lib/spike-sound";
+  spikeSound().catch((e) => invoke("spike_say", { line: `it stopped: ${String(e)}` }));
   import { sourceFromAnalyser, VizCapture, type Demand } from "../lib/vizstream";
   import { loadEq, type EqState } from "../lib/eq";
   import { kaleidoscopeFor, rampWorn, viscolor, visualizerFor } from "../lib/theme";

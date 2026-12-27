@@ -39,7 +39,7 @@ let ids = frames().filter { shown.contains($0.key) && $0.value.width == 275 }.so
 guard ids.count == 3 else { print("\(ids.count) classic windows on the screen, wanted 3"); for f in frames() { print("  \(f)") }; exit(2) }
 
 func r(_ b: CGRect?) -> String { b.map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "gone" }
-var wrong = 0
+var wrong = 0, told = 0
 func look(_ what: String, _ want: CGPoint?) {
     let at = frames(), b = ids.map { at[$0] ?? .null }
     let flush = b[0].minX == b[1].minX && b[1].minX == b[2].minX && b[0].maxY == b[1].minY && b[1].maxY == b[2].minY
@@ -63,14 +63,23 @@ func click(_ dx: CGFloat, _ dy: CGFloat) {
 /// By (dx, dy) at 800 points a second. `free` says that nothing should stop
 /// the group on the way.
 func drag(_ what: String, _ dx: CGFloat, _ dy: CGFloat, free: Bool = true) {
-    let start = frames()[ids[0]]!, g = CGPoint(x: start.minX + 60, y: start.minY + 6)
+    // A window lying over two displays shows only on the one with most of it,
+    // so it is taken by a part of its title that can be seen.
+    let start = frames()[ids[0]]!
+    let on = displays().max { $0.b.intersection(start).width < $1.b.intersection(start).width }!
+    let g = CGPoint(x: on.b.contains(CGPoint(x: start.minX + 60, y: start.minY + 6)) ? start.minX + 60 : start.minX + 190, y: start.minY + 6)
     post(.mouseMoved, g); pause(0.2); post(.leftMouseDown, g); pause(0.15)
+    told = 0
     let n = max(1, Int(hypot(dx, dy) / 6.4))
     var last = start.minX, jump = 0.0, off = 0.0, jumpAt = 0.0
     for i in 1...n {
         let k = CGFloat(i) / CGFloat(n), p = CGPoint(x: (g.x + dx * k).rounded(), y: (g.y + dy * k).rounded())
         post(.leftMouseDragged, p); pause(0.008)
-        let b = frames()[ids[0]] ?? .null
+        let all = frames(), b = all[ids[0]] ?? .null
+        if abs(b.minX - last) > 60, told < 6 {
+            told += 1
+            print("     step of \(Int(b.minX - last)) with the pointer at \(Int(p.x)): \(ids.map { r(all[$0]) }.joined(separator: " | "))")
+        }
         if abs(b.minX - last) > jump { jump = abs(b.minX - last); jumpAt = p.x }
         off = max(off, abs((b.minX - start.minX) - (p.x - g.x)))
         last = b.minX

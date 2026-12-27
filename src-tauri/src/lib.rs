@@ -985,6 +985,27 @@ fn wm_drag_move(app: AppHandle) {
     wm::drag_move(&app);
 }
 
+/// The sound stage's files, in the order of their names, when it is asked for.
+#[tauri::command]
+fn spike_sound() -> Vec<String> {
+    let Some(dir) = std::env::var_os("HP_SPIKE_SOUND") else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|f| f.path().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    files
+}
+
+#[tauri::command]
+fn spike_say(line: String) {
+    eprintln!("sound {line}");
+}
+
 /// The end of a drag. `release` is whether the pointer was let go here,
 /// rather than the drag being ended late, its release lost (D192).
 #[tauri::command]
@@ -2350,6 +2371,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            spike_sound,
+            spike_say,
             probe_url,
             enqueue_url,
             names_a_video,

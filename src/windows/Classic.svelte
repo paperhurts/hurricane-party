@@ -415,7 +415,7 @@
       }
       if (ev.pointerId !== e.pointerId) return;
       if ((ev.buttons & 1) === 0) {
-        late ??= setTimeout(() => onUp(), 100);
+        late ??= setTimeout(() => onUp(), 1000);
         return;
       }
       if (!started) {
