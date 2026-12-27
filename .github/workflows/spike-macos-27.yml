@@ -1,0 +1,48 @@
+# Whether a page is drawn at all on GitHub's macOS 27, with no app of ours
+# (#187). It runs on this branch only, and the branch is not merged.
+name: spike-macos-27
+
+on:
+  push:
+    branches: [spike/macos-27]
+
+permissions:
+  contents: read
+
+jobs:
+  page:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: A page with no app
+        run: |
+          sw_vers
+          system_profiler SPDisplaysDataType || true
+          mkdir -p shots
+          swiftc -O tools/spike-macos/page.swift -o page
+          ./page > shots/page.txt 2>&1 &
+          sleep 12; screencapture -x shots/page.png
+          sleep 20; screencapture -x shots/page-later.png
+          cat shots/page.txt
+          log show --last 1m --style compact --predicate 'subsystem == "com.apple.WebKit" OR process CONTAINS "WebKit"' 2>/dev/null | grep -iE ' (E|F) |error|fail' | cut -c1-260 | sort | uniq -c | sort -rn | head -40 || true
+          wait || true
+          printf '<title>safari</title><body style="background:#224;color:#fff;font:32px sans-serif">words in Safari <b style="color:#7df">in blue</b><p style="background:#fc0;height:40px">' > safari.html
+          open -a Safari safari.html || true
+          sleep 12; screencapture -x shots/safari.png
+      - name: Keep what was seen
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: page-${{ matrix.os }}
+          path: shots
+          retention-days: 14
