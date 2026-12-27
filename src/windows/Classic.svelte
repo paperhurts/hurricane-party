@@ -395,6 +395,7 @@
     // come: WebKit on a Mac says which buttons are down now, not which were
     // when the pointer moved, so the last moves of a fast drag can say none.
     let late: ReturnType<typeof setTimeout> | undefined;
+    let lateAt = 0;
 
     const detach = () => {
       clearTimeout(late);
@@ -415,6 +416,7 @@
       }
       if (ev.pointerId !== e.pointerId) return;
       if ((ev.buttons & 1) === 0) {
+        lateAt ||= performance.now();
         late ??= setTimeout(() => onUp(), 1000);
         return;
       }
@@ -440,7 +442,7 @@
       // Ended under its own press, so Rust ends it if it is still live and
       // leaves alone the newer press's if that one has begun.
       if (kind === "splitter") invoke("wm_splitter_end", { label, seq });
-      else if (kind === "move") invoke("wm_drag_end", { label, seq, release, why: `${ev?.type ?? "no event"}${late ? ", after a move with no button" : ""}` });
+      else if (kind === "move") invoke("wm_drag_end", { label, seq, release, why: `${ev?.type ?? "no event"}${late ? `, ${Math.round(performance.now() - lateAt)} ms after a move with no button` : ""}` });
       else if (kind === "resize") invoke("wm_resize_end", { label, seq });
       // The shared state is the newer press's once there is one. Before
       // D192 a lost release's handler cleared it under the next press, whose
@@ -492,6 +494,17 @@
     lastTapKey = hit ? "" : key;
     return hit;
   }
+
+  // What a press becomes, event by event (docs/spike-macos.md, first clicks).
+  $effect(() => {
+    const kinds = ["pointerdown", "pointerup", "pointercancel", "lostpointercapture", "mousedown", "mouseup", "click"];
+    const say = (e: Event) => {
+      const at = e.target instanceof Element ? `${e.target.tagName} ${e.target.getAttribute("title") ?? e.target.className}` : "";
+      invoke("spike_say", { line: `event ${label} ${e.type} on ${at} at ${e.timeStamp.toFixed(0)}, focus ${document.hasFocus()}` });
+    };
+    for (const k of kinds) window.addEventListener(k, say, true);
+    return () => kinds.forEach((k) => window.removeEventListener(k, say, true));
+  });
 
   function titleDown(e: PointerEvent) {
     if (e.button === 0 && doubleTap("title")) {

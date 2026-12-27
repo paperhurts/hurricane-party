@@ -124,6 +124,7 @@ x11-dl = "2.21"
 # The macOS spike (#187). Both are already in the tree under tao, at these
 # versions: messages to an NSWindow, and the main thread they are sent on.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-foundation = "0.3"

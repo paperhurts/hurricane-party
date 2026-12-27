@@ -982,7 +982,9 @@ fn wm_press(app: AppHandle) {
 /// so this is called at roughly refresh rate and has to stay cheap.
 #[tauri::command]
 fn wm_drag_move(app: AppHandle) {
-    wm::drag_move(&app);
+    if !platform::follows() {
+        wm::drag_move(&app);
+    }
 }
 
 /// A stage's files, in the order of their names, when it is asked for.
@@ -2288,6 +2290,7 @@ pub fn run() {
             // is no useful work to do if it is wrong. Panics if awareness is
             // not per-monitor-v2 — deliberately, and permanently.
             eprintln!("DPI awareness: {}", platform::platform().assert_dpi_aware());
+            platform::follow(app.handle());
             // D185: where the webview cannot play from the asset protocol.
             if platform::platform().media_over_loopback() {
                 media_server::start(app.handle());

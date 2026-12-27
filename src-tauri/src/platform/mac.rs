@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Output};
 
 use dispatch2::DispatchQueue;
-use objc2::{msg_send, runtime::AnyObject};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::{class, ffi, msg_send, sel};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSThread};
 
 use super::stub::StubPlatform;
 use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform};
@@ -106,6 +110,154 @@ pub fn cursor_pos() -> (i32, i32) {
     ((at.x * scale).round() as i32, (at.y * scale).round() as i32)
 }
 
+/// Where `place` last put each window, to tell who else moves one.
+static PUT: Mutex<Option<HashMap<usize, (i32, i32, u32, u32)>>> = Mutex::new(None);
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSWindowDidMoveNotification: *const AnyObject;
+}
+
+/// Whether the primary button is down: a drag, as far as this needs to know.
+fn button_down() -> bool {
+    let down: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+    down & 1 == 1
+}
+
+fn adjusts(w: *const AnyObject, how: &str, to: NSRect) -> bool {
+    let keep = std::env::var_os("HP_SPIKE_KEPT").is_some() && button_down();
+    eprintln!(
+        "spike-adjust {how} from {:?} to {:.0},{:.0} {:.0}x{:.0}{}",
+        frame_of(NativeWindow(w as _)),
+        to.origin.x,
+        first_height() - to.origin.y - to.size.height,
+        to.size.width,
+        to.size.height,
+        if keep { ", refused" } else { "" }
+    );
+    !keep
+}
+
+type AfterMove = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSRect);
+type ToScreen =
+    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSRect, *mut AnyObject, *mut NSPoint, Bool);
+
+/// What NSWindow itself does for a method that TaoWindow is given here.
+fn own(name: Sel) -> Imp {
+    class!(NSWindow)
+        .instance_method(name)
+        .unwrap()
+        .implementation()
+}
+
+unsafe extern "C-unwind" fn after_move(w: *mut AnyObject, name: Sel, to: NSRect) {
+    if adjusts(w, "after a move", to) {
+        std::mem::transmute::<Imp, AfterMove>(own(name))(w, name, to);
+    }
+}
+
+unsafe extern "C-unwind" fn to_screen(
+    w: *mut AnyObject,
+    name: Sel,
+    to: NSRect,
+    screen: *mut AnyObject,
+    anchor: *mut NSPoint,
+    animate: Bool,
+) {
+    if adjusts(w, "to a screen", to) {
+        std::mem::transmute::<Imp, ToScreen>(own(name))(w, name, to, screen, anchor, animate);
+    }
+}
+
+/// Who moves a window that the engine did not: AppKit's two ways to put a
+/// window right for the display it has come to, which Chromium refuses during
+/// a drag (`HP_SPIKE_KEPT` does the same), and anything else by its stack.
+pub fn watch_moves() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let Some(tao) = AnyClass::get(c"TaoWindow") else {
+            eprintln!("spike-adjust no TaoWindow");
+            return;
+        };
+        let ways: [(Sel, Imp, &std::ffi::CStr); 2] = [
+            (
+                sel!(_setFrameAfterMove:),
+                std::mem::transmute::<AfterMove, Imp>(after_move),
+                c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}",
+            ),
+            (
+                sel!(_setFrame:fromAdjustmentToScreen:anchorIfNeeded:animate:),
+                std::mem::transmute::<ToScreen, Imp>(to_screen),
+                c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@^{CGPoint=dd}B",
+            ),
+        ];
+        for (name, imp, types) in ways {
+            let there = class!(NSWindow).instance_method(name).is_some();
+            let ours = there
+                && ffi::class_addMethod(tao as *const _ as *mut _, name, imp, types.as_ptr())
+                    .as_bool();
+            eprintln!("spike-adjust {name}: NSWindow has it {there}, watched {ours}");
+        }
+
+        let told = std::sync::atomic::AtomicUsize::new(0);
+        let moved = block2::RcBlock::new(move |note: *mut AnyObject| {
+            let w: *const AnyObject = msg_send![&*note, object];
+            let is = frame_of(NativeWindow(w as _));
+            let put = PUT
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|p| p.get(&(w as usize)).copied());
+            if put.is_none() || is == put {
+                return;
+            }
+            let n = told.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("spike-moved to {is:?}, was put at {put:?}");
+            if n < 8 {
+                for line in NSThread::callStackSymbols().iter().take(24) {
+                    eprintln!("spike-stack {n} {line}");
+                }
+            }
+        });
+        let centre: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+        let none = std::ptr::null::<AnyObject>();
+        let _: *mut AnyObject = msg_send![
+            &*centre,
+            addObserverForName: NSWindowDidMoveNotification,
+            object: none,
+            queue: none,
+            usingBlock: &*moved
+        ];
+    });
+}
+
+/// Whether Rust follows the pointer itself during a drag, from the events
+/// AppKit hands the app, and not from what the page makes of them.
+pub fn follows() -> bool {
+    static FOLLOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOLLOWS.get_or_init(|| std::env::var_os("HP_SPIKE_FOLLOW").is_some())
+}
+
+/// NSEventMaskLeftMouseDragged. The page still begins the drag and ends it.
+pub fn follow(app: &tauri::AppHandle) {
+    if !follows() {
+        return;
+    }
+    let app = app.clone();
+    let dragged = block2::RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+        crate::wm::drag_move(&app);
+        event
+    });
+    let watching: *mut AnyObject = unsafe {
+        msg_send![
+            class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: 1u64 << 6,
+            handler: &*dragged
+        ]
+    };
+    eprintln!("spike-follow {}", !watching.is_null());
+}
+
 /// The spike's platform: the few calls a stage needs, and the stub's answer
 /// for everything else.
 pub struct MacPlatform;
@@ -171,6 +323,11 @@ impl WindowPlatform for MacPlatform {
             return false;
         }
         let put = move || {
+            watch_moves();
+            PUT.lock()
+                .unwrap()
+                .get_or_insert_default()
+                .insert(w.0 as usize, (x, y, cx as u32, cy as u32));
             let at = NSPoint::new(x as f64, first_height() - (y + cy) as f64);
             let to = NSRect::new(at, NSSize::new(cx as f64, cy as f64));
             unsafe {

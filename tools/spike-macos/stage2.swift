@@ -96,15 +96,25 @@ click(at(2, 40, 60)); show("clicked inside the playlist")
 click(onCover); show("clicked the other app")
 
 // The first click on a window behind another app, as fast as a person's.
+for held in [0.03, 0.12] {
 var took = 0
 for _ in 0..<10 {
     click(onCover)
     let before = onScreen().first { $0.id == classic[1].id }!.b.height
     let p = at(1, 264, 6)
-    post(.mouseMoved, p); pause(0.05); post(.leftMouseDown, p); pause(0.03); post(.leftMouseUp, p); pause(0.6)
+    post(.mouseMoved, p); pause(0.05); post(.leftMouseDown, p); pause(held); post(.leftMouseUp, p); pause(0.6)
     if onScreen().first(where: { $0.id == classic[1].id })!.b.height != before { took += 1 }
 }
-print("the EQ's roll-up button took the first click, from another app, \(took) times in 10")
+print("the EQ's roll-up button took the first click, from another app, held \(Int(held * 1000)) ms, \(took) times in 10")
+// The same with the app already in front, to know the button is where it is.
+}
+click(at(1, 40, 6)); var second = 0
+for _ in 0..<4 {
+    let before = onScreen().first { $0.id == classic[1].id }!.b.height
+    click(at(1, 264, 6))
+    if onScreen().first(where: { $0.id == classic[1].id })!.b.height != before { second += 1 }
+}
+print("and with the player in front, \(second) times in 4")
 click(onCover); show("clicked the other app")
 
 // Shaded, Main floats and takes its group with it (D61).

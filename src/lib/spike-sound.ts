@@ -32,6 +32,15 @@ function second(x: Float32Array, rate: number): number {
   return (((count - 1) * rate) / (2 * (last - first)) - 400) / 100;
 }
 
+/** The same, for a block that is one stretch of the tone: not part silence, and
+ * not the end of one stretch and the start of another. */
+function whole(x: Float32Array, rate: number): number {
+  const half = x.length / 2;
+  const a = second(x.subarray(0, half), rate);
+  const b = second(x.subarray(half), rate);
+  return Math.abs(a - b) < 0.1 ? second(x, rate) : NaN;
+}
+
 export async function spikeSound(): Promise<void> {
   const files = await invoke<string[]>("spike_files", { which: "SOUND" });
   if (!files.length) return spikeKinds();
@@ -56,7 +65,7 @@ export async function spikeSound(): Promise<void> {
       at: performance.now(),
       clock: el.currentTime,
       loud,
-      heard: loud > 0.02 ? second(x, ctx.sampleRate) : NaN,
+      heard: loud > 0.02 ? whole(x, ctx.sampleRate) : NaN,
     });
   };
 
@@ -66,8 +75,8 @@ export async function spikeSound(): Promise<void> {
     await el.play();
   };
   /**
-   * What came out in the `ms` after `act`. `from` is the second it should
-   * begin at. Wrong is a block more than 0.15 s from where the clock is.
+   * What came out in the `ms` after `act`, in milliseconds since. `from` is
+   * the second it should begin at.
    */
   async function hear(what: string, from: number, ms: number, act: () => Promise<unknown>) {
     blocks = [];
@@ -76,29 +85,21 @@ export async function spikeSound(): Promise<void> {
     await act().catch((e) => (failed = ` REFUSED ${String(e)}`));
     await wait(ms);
     const got = blocks;
-    const i = got.findIndex((b) => Number.isFinite(b.heard));
-    if (i < 0) {
-      const top = Math.max(0, ...got.map((b) => b.loud));
-      await say(`${what}: SILENCE${failed}, ${got.length} blocks, loudest ${n(top, 4)}, clock ${n(el.currentTime)}, context ${ctx.state}`);
-      return;
+    // The same stretch of the tone, block after block, as one run: when it
+    // began, which second it was, and how far from the clock.
+    const runs: { at: number; to: number; what: string; off: number; from: number }[] = [];
+    for (const b of got) {
+      const off = b.heard - b.clock;
+      const what = b.loud < 0.02 ? "quiet" : Number.isNaN(b.heard) ? "mixed" : "tone";
+      const last = runs.at(-1);
+      if (last && last.what === what && (what !== "tone" || Math.abs(off - last.off) < 0.1)) last.to = b.at;
+      else runs.push({ at: b.at, to: b.at, off, what, from: b.heard });
     }
-    const on = got.slice(i);
-    const off = on.map((b) => b.heard - b.clock);
-    const mid = [...off].filter(Number.isFinite).sort((a, b) => a - b);
-    const usual = mid[Math.floor(mid.length / 2)];
-    const wrong = on.filter((b) => Number.isFinite(b.heard) && Math.abs(b.heard - b.clock - usual) > 0.15);
-    const quiet = on.filter((b) => !Number.isFinite(b.heard)).length;
-    // How the seconds run, block by block, where they jump.
-    const jumps: string[] = [];
-    for (let k = 1; k < on.length; k++) {
-      const d = on[k].heard - on[k - 1].heard;
-      if (Math.abs(d) > 0.12) jumps.push(`${n(on[k - 1].heard)}>${n(on[k].heard)}`);
-    }
-    await say(
-      `${what}:${failed} first sound after ${n(got[i].at - t0, 0)} ms at ${n(got[i].heard)} (wanted ${n(from)}), ` +
-        `heard minus clock ${n(usual)}, wrong ${wrong.length} and silent ${quiet} of ${on.length} blocks` +
-        (jumps.length ? `, jumps ${jumps.slice(0, 6).join(" ")}` : ""),
-    );
+    const told = runs.map((r) => {
+      const long = `${n(r.at - t0, 0)}-${n(r.to - t0, 0)}`;
+      return r.what === "tone" ? `${long} tone from ${n(r.from)} (${r.off < 0 ? "" : "+"}${n(r.off)})` : `${long} ${r.what}`;
+    });
+    await say(`${what}:${failed} wanted ${n(from)}, clock ends ${n(el.currentTime)}, context ${ctx.state} | ${told.slice(0, 12).join(" | ")}`);
   }
   const load = async (path: string) => {
     el.src = await mediaSrc(path);
@@ -106,7 +107,7 @@ export async function spikeSound(): Promise<void> {
 
   await say(`context ${ctx.state} at ${ctx.sampleRate}, ${files.length} files, ${navigator.userAgent}`);
   for (const path of files) {
-    const kind = path.split(".").pop();
+    const kind = path.split("/").pop()!.replace("tone.", "");
     await hear(`${kind} first play`, 0, 2500, async () => {
       await load(path);
       await play();
@@ -137,7 +138,7 @@ export async function spikeSound(): Promise<void> {
   }
   for (let k = 0; k < 12; k++) {
     const path = files[k % files.length];
-    await hear(`change ${k + 1} to ${path.split(".").pop()}`, 0, 900, async () => {
+    await hear(`change ${k + 1} to ${path.split("/").pop()}`, 0, 900, async () => {
       await load(path);
       await play();
     });

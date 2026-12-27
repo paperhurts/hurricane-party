@@ -613,6 +613,19 @@ pub fn unit(_scale: f64) -> f64 {
     1.0
 }
 
+/// Whether the platform moves a drag on by itself, and the page's own frames
+/// are not wanted.
+#[cfg(target_os = "macos")]
+pub use mac::{follow, follows};
+
+#[cfg(not(target_os = "macos"))]
+pub fn follow(_app: &tauri::AppHandle) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn follows() -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod windows_impl;
 
