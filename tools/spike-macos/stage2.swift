@@ -53,6 +53,15 @@ try! cover.run()
 pause(2)
 for w in onScreen() where w.owner != owner && w.b.width == 420 { names[w.id] = "[cover]" }
 
+/// Every change to what is on the screen, and when, for `s` seconds.
+func watch(_ s: Double) {
+    let t0 = Date(); var last = ""
+    while Date().timeIntervalSince(t0) < s {
+        let is_ = onScreen().compactMap { names[$0.id] }.joined(separator: " > ")
+        if is_ != last { print(String(format: "   %5.2f s  ", Date().timeIntervalSince(t0)) + is_); last = is_ }
+        usleep(20000)
+    }
+}
 func show(_ what: String) {
     let order = onScreen().compactMap { w in names[w.id].map { $0 + (w.layer == 0 ? "" : "(level \(w.layer))") } }
     let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "nobody"
@@ -98,7 +107,9 @@ for i in 0..<3 { if let w = onScreen().first(where: { $0.id == classic[i].id }) 
 // other app covers it, so it goes first.
 cover.terminate(); pause(1)
 show("the other app closed")
-click(at(0, 213, 7)); pause(1.2); show("clicked Main's minimise")
+let m = at(0, 213, 7)
+post(.mouseMoved, m); pause(0.3); post(.leftMouseDown, m); pause(0.05); post(.leftMouseUp, m)
+print("clicked Main's minimise"); watch(4); show("four seconds on")
 let left = onScreen().filter { names[$0.id] != nil }.map { names[$0.id]! }
 print("   still on the screen: \(left)")
 func run(_ tool: String, _ args: [String]) {
@@ -106,10 +117,9 @@ func run(_ tool: String, _ args: [String]) {
     try? p.run(); p.waitUntilExit()
 }
 run("/usr/sbin/screencapture", ["-x", "shots/minimised.png"])
-pause(3); show("three seconds on")
 // Back as the Dock does it: the app is asked to open again.
 if CommandLine.arguments.count > 1 {
-    run("/usr/bin/open", [CommandLine.arguments[1]]); pause(2.5); show("opened again, as a click in the Dock does")
+    run("/usr/bin/open", [CommandLine.arguments[1]]); watch(3); show("opened again, as a click in the Dock does")
     for i in 0..<3 { if let w = onScreen().first(where: { $0.id == classic[i].id }) { print("   \(names[w.id]!) \(w.b)") } }
 } else if let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == owner }) {
     print("   activate: \(app.activate())"); pause(1.5); show("activated, as Cmd+Tab does")

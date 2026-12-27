@@ -3463,6 +3463,7 @@ pub fn minimize_group(app: &AppHandle) {
         let s = state.0.lock().unwrap();
         minimize_plan(&s)
     }; // D54: the lock is gone before any window is asked or touched.
+    eprintln!("spike-minimize {members:?}");
     let up: Vec<(WindowId, tauri::WebviewWindow)> = members
         .into_iter()
         .filter_map(|id| Some((id, app.get_webview_window(label_of(id))?)))
@@ -3571,6 +3572,7 @@ fn restore_if_back(app: &AppHandle) {
     if main.is_none() || p.is_minimized(main) {
         return;
     }
+    eprintln!("spike-back Main is not minimised, so it is back");
     for w in members
         .iter()
         .filter(|w| !w.is_none() && p.is_minimized(**w))
@@ -5817,6 +5819,15 @@ pub fn check_displays(app: &AppHandle) {
         let now = std::time::Instant::now();
         look(&mut s, &monitors, &iconic, now, !p.one_scale())
     }; // D54: and again before any is touched.
+    eprintln!(
+        "spike-watch {}",
+        match says {
+            Watch::Nothing => "nothing",
+            Watch::TakeDown => "take down",
+            Watch::Rescue => "rescue",
+            Watch::RescueDown => "rescue down",
+        }
+    );
     match says {
         Watch::Nothing => return,
         Watch::TakeDown => return take_down(app),

@@ -108,6 +108,7 @@ jobs:
           sleep 4; cat shots/vdisplay.txt
           echo "--- stage 6 in tao's pixels"
           start tao --env HP_SPIKE_TAO=1
+          tool/stage1 hurricane-party 1 2>&1 | tee shots/stage1-tao.txt || true
           tool/stage6 tao 2>&1 | tee shots/stage6-tao.txt || true
           stop
           echo "--- stage 6 in points"

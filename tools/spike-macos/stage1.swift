@@ -124,4 +124,4 @@ func run(_ speed: Double, _ dist: Double = 400, _ step: Double = 0.008) {
 }
 
 // Three rounds: one number from a shared machine says little.
-for _ in 0..<3 { for v in [200.0, 800, 3000] { run(v) } }
+for _ in 0..<(CommandLine.arguments.count > 2 ? Int(CommandLine.arguments[2])! : 3) { for v in [200.0, 800, 3000] { run(v) } }

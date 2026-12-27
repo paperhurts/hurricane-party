@@ -96,8 +96,12 @@ drag("back down", 0, 200, free: false)
 drag("left past the edge", -(home.minX - a.b.minX) - 40, 0, free: false)
 drag("back", 200, 0, free: false)
 
-guard let b = displays().first(where: { $0.id != a.id && $0.b.minX >= a.b.maxX }) else { print("no second display to its right; \(wrong) wrong"); exit(0) }
-print("from \(a.scale)x to \(b.scale)x")
+guard let b = displays().first(where: { $0.id != a.id }) else { print("no second display; \(wrong) wrong"); exit(0) }
+let onRight = b.b.minX >= a.b.maxX
+print("from \(a.scale)x to \(b.scale)x, on its \(onRight ? "right" : "left")")
+// On the seam with 200 of its 275 points on the first display, or on the second.
+let mostFirst = onRight ? b.b.minX - 200 : a.b.minX - 75
+let mostSecond = onRight ? b.b.minX - 75 : a.b.minX - 200
 func x() -> CGFloat { frames()[ids[0]]!.minX }
 drag("over to the second display", b.b.minX + 300 - x(), 0)
 shot("second", 2)
@@ -110,7 +114,8 @@ shot("second-2x", 2)
 let bb = frames()[ids[0]]!
 if bb.width == 550 { let p = CGPoint(x: bb.minX + 494, y: bb.minY + 12); post(.mouseMoved, p); pause(0.2); post(.leftMouseDown, p); pause(0.05); post(.leftMouseUp, p); pause(1) }
 look("  and back at 1x", nil)
-drag("on to the seam, most of it on the first", b.b.minX - 200 - x(), 0)
+drag("on to the seam, most of it on the second", mostSecond - x(), 0)
+drag("along the seam, most of it on the first", mostFirst - x(), 0)
 shot("seam-first", 1); shot("seam-second", 2)
 drag("off the seam to the second", b.b.minX + 100 - x(), 0)
 drag("home again", home.minX - x(), 0)
