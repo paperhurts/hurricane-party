@@ -26,6 +26,7 @@ If no decision covers a choice, make the obvious call, write it down (a row in `
 | `docs/v0.4-brief.md` | History, v0.4 is built. What ported from the spike, which findings became requirements, and why stage 6 ran first |
 | `docs/spike-v0.0.md` | History, the spike returned go (D45). Its stage order and pass/fail criteria, when a window-engine question goes back to first principles |
 | `docs/spike-linux.md` | The port's first step (#187, D181): v0.0's stages asked of Linux under XWayland, in WSL first and on the owner's Linux laptop for the verdict, which was go (D182): the same app, with four Linux rules for the port |
+| `docs/spike-macos.md` | The Mac's turn (#187, D246): the same stages on GitHub's Macs, a provisional go with five rules for the port, and what WebKit does with the player's sound and pages; the verdict waits for the owner's Mac |
 | `docs/architecture.md` | Data model, import pipeline, yt-dlp/ffmpeg invocation, EQ audio graph |
 | `docs/windows.md` | Window bonding, snapping, splitter resize, skin formats. Read before touching anything window-related |
 | `docs/skin-manifest.md` | The `hp-skin/1` native format. Read before touching the skin renderer, the `.wsz` importer or the skin maker — all of them write *into* it |

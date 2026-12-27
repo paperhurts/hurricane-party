@@ -1,0 +1,164 @@
+# The macOS spike (#187)
+
+**Status:** the first read is done, on GitHub's Macs, and it is a **provisional go** (D246): the same app, not a reduced one. Every window-engine stage passes on macOS 15, 26 and 27, with five rules for the port (below). The verdict waits for the owner's Mac, by hand.
+
+**What it answers:** whether the player on a Mac is the same app, with three classic windows that bond, or a reduced one. That is the question v0.0 answered for Windows (D45) and `spike-linux.md` for Linux (D182).
+
+**What it produces:** the findings at the end of this file, with a measured number or a plain yes or no for each stage, and decision rows from them. Code is a means of measuring; anything worth keeping is ported in its own PR after the verdict.
+
+---
+
+## Where it runs
+
+1. **A first read on GitHub's Macs**: the `macos-15`, `macos-26` and `xcode-27` runners (macOS 15.8.3, 26.7.3 and 27.0.1), all Apple silicon, each with one 1024×768 display at scale 1 and 60 Hz. They are virtual machines with no speakers and no real mouse, so **a pass there is provisional**. The second display is one the harness makes (`CGVirtualDisplay`), 1280×800 at 2x, to the left of the first. While it is attached the first is 1920×1080, so unplugging it shrinks the first too.
+2. **The verdict on the owner's Mac**: an M1 MacBook Air (2020) on macOS 26, with a real trackpad, a Retina panel and a second display (D43).
+
+## How it differs from v0.0
+
+As the Linux spike did, it builds **the real app** and adds to `platform/` only what a stage needs in order to be measured, on a branch `spike/macos` that is not merged. The app is a debug build, packaged and signed ad hoc by tauri, with the page from `dist/`.
+
+The scripts are in `tools/spike-macos/` there: Swift for the input (`CGEvent`) and for reading where windows are (`CGWindowList`), Python for the control pipe and the test sounds, Objective-C for the second display. `.github/workflows/spike-macos.yml` there builds the app and runs every stage on each push to the branch. The logs and screenshots it uploads are kept for 14 days.
+
+It looks further than Linux's did. The web view is the other thing that could say no to a music player, so what WebKit does with sound, with files, and with a page nobody can see is measured here too. Not in the spike: the sidecars, the companion, and a signed download.
+
+## The stages
+
+v0.0's stages 0 to 6, in v0.0's order and with v0.0's criteria, and the Linux spike's stage 7. The mark for the drag is D39's: at most 1 px over the floor at 200 and 800 px/s, and at most 1.1 frames of latency, which is 18 ms at 60 Hz. What is new on a Mac:
+
+**0. Which unit.** macOS places windows in points, and a point is one or two pixels depending on the display. The engine counts in physical pixels. On a Mac with two displays at different scales, no single count of pixels runs across both; only points do.
+
+**1. The drag loop.** Whether AppKit, macOS's own window code, lets an app place its windows on every move, and what WebKit's pointer events cost.
+
+**2. Grouped z-order.** There are no owned windows (D41). A click raises one window, and the engine has to raise the rest.
+
+**3 to 5. Bonding, the splitter, breaking bonds**, as on Linux.
+
+**6. Two displays**, one at 1x and one at 2x, and one of them unplugged with the player on it (D57).
+
+**7. Topmost, minimising and restoring as a group**, and the cursor.
+
+---
+
+## Findings: the first read (2026-12-26)
+
+- **It builds nearly as it is.** The app compiles for a Mac on the stub, and its 768 tests and hp-control's 29 pass there. The companion's 95 pass too, but it does not get past clippy. WebKit draws the classic chrome correctly on 15 and 26.
+
+- **On GitHub's macOS 27 no page is drawn at all, and that is the machine's fault and not the app's.** Every screenshot of the player there has blank pages in windows that are otherwise right. Four plain web views with none of our code in them come out just as blank, and so does Safari, and WebKit's log says why: `IOSurface creation failed`, which is the memory a picture of a page is put in. The page itself is there: WebKit's own snapshot of it is right, and the buttons answer. So what is said of 27 below is where windows are, what they do and what is heard. **How the player looks on 27 has not been seen.**
+
+- **Stage 0: the engine counts in points, and nothing in it changes.** macOS has one grid that runs across every display, in points from the top left of the first one. With that as the engine's unit and every display's scale reported as 1, a position set reads back exactly, and `bond.rs` and the magnet work as they are. The 2x chrome was tried on the 2x display and is sharp there (15 and 26). Counting in pixels does not work. tao, the library under Tauri that handles windows, turns points into pixels by the scale of the display the window is on, so one spot has two numbers and windows land in the wrong place (14 times in each run).
+
+- **Stage 1: a pass, once Rust follows the pointer and not the page.** The page's pointer events are what drives a drag on Windows and Linux. On macOS 15 that passes here too. On 26 and 27 WebKit passes the pointer's moves on about half a frame late, and the drag misses the mark. A plain Mac window with no web page in it kept to it in every pass but one, so the delay is WebKit's. With Rust reading the same moves from AppKit itself (an `NSEvent` monitor, while the page still begins and ends the drag), the app does as well as the plain window. Excess in points, latency in frames; bold misses the mark:
+
+  | | Page drives: excess at 200 / 800 | Latency | Rust follows: excess at 200 / 800 | Latency | A plain window's latency |
+  |---|---|---|---|---|---|
+  | macOS 15 | −1.2 to −0.7 / −5.8 to −2.8 | 0.61–0.80 | −1.3 to −0.8 / −4.9 to −3.5 | 0.61–0.75 | 0.70–0.87 |
+  | macOS 26 | 0.1 to 1.0 / **1.3 to 4.6** | **1.11–1.35** | −1.2 to −0.9 / −7.2 to −3.6 | 0.53–0.74 | 0.67–0.79, once **1.14** |
+  | macOS 27 | **0.7 to 1.2 / 3.9 to 5.2** | **1.20–1.36** | −1.4 to −0.8 / −6.1 to −3.3 | 0.58–0.78 | 0.65–0.83 |
+
+  From three runs, with two or three passes at each speed in each, and without the one late press below. The three windows were never seen apart mid-drag: the app moves all three in one go, and macOS's window server has the three moves together. That is better than Linux, where they part for 2 to 3 ms.
+  - **The press is taken from the press itself.** Rust used to read where the pointer was when the page's word of a press arrived. On a Mac that can be late: one first drag on 26 ended 61 points behind the pointer, because the player had measured from where the pointer had got to. With that word held back by 300 ms on purpose, every drag ended 18 to 261 points behind; with the place taken from AppKit's own event, none did, on all three systems.
+
+- **Stage 2: a pass, by raising the group.** Clicking Main's title, the EQ's title, the playlist's title or inside the playlist brings all three in front of another app, and clicking the other app covers all three. The library stays where it was. A button takes the very click that brings the player forward, 20 times in 20 on each system, which is the app asking for it (`accept_first_mouse`): without that a window behind another app only comes to the front.
+
+- **Stages 3 to 5: a pass, 0 wrong.** The playlist's grip resizes it in its steps (275×116 to 325×203 and back) and stops at its least; the seam under Main moves the group; a seam double-clicked breaks, Main goes alone, and the EQ takes the playlist with it; Main let go 5 and 6 points short of the EQ snaps back and the three move as one. After twenty more drags every window is where it should be to the point. That is with the page driving and with Rust following.
+
+- **Stage 6: a pass, after one guard.** While a window is dragged over the edge between two displays, AppKit puts it "right" for the display it has come to: `_setFrame:fromAdjustmentToScreen:`, which sends it back to where it was at launch. The engine's next move brings it back, so on a slow crossing the player jumped home and back several times, by up to 375 points. All but two of 35 drags still ended in the right place (those two 51 and 154 points short), which is why it takes a check of every step on the way to see it. Chromium refuses the same two AppKit calls while a tab is dragged. With them refused while the button is down the jumps home are gone. With Rust following the pointer as well, all 66 drags ended in the right place and no step was longer than 19 points, which is three of the pointer's own. (With the page still driving, the group once stood still for 212 points and caught up in one step.)
+  - Bonded and flush at every rest, on both displays and across the seam between them. A window over the seam shows on one display at a time, as every window does on a Mac with *Displays have separate Spaces* on, its default.
+  - Pushed up past the menu bar, the group stops under it, together (D88). **Not tried:** a group hung off a side or the foot of the screen with no display beyond it, and snapping on the second display, which v0.0's stage 6 asks for.
+  - **The second display unplugged with the player on it:** the group comes to the display that is left, together and in reach.
+
+- **Stage 7: a pass, after one fix.** Rolled up, Main floats with its group (window level 3) and stays in front of another app that is clicked; unrolled, it comes down. Minimised, Main takes the EQ and the playlist with it (they are hidden, as on Linux), and opening the app again brings all three back where they were. At first it came straight back up by itself: a minimised window gets a place in the Dock, the Dock grows by a tile, the work area shrinks, and the display watchdog (D57, D224) took that for a lost display.
+
+- **Starting: on macOS 15 a window can stay blank, and there is a way round it.** Started again and again as it is now, the player came up short of a page in 11 of 60 starts there: Main, the EQ, the playlist or the library, with nothing in it for as long as it was watched. In 80 starts on 26 and 20 on 27 none of the three classic windows was ever blank (the library was not counted in those).
+  - **The fault is in Apple's code.** Each web page has a process of its own, and the player's all keep their compiled shaders in one folder. When several open it at the same moment, one can wait for good on a lock that another holds until it ends (`flock`, in `libCoreFSCache`, under Metal). Every blank page that was looked into was waiting there, before it had begun to load. No report of it was found.
+  - **Fewer pages, or one after another, does not cure it.** Without the three hidden root windows (D41), which a Mac has no use for, 7 of 60 starts were short; with the classic pages loaded in turn as well, 9 of 60, because the empty page a window starts with can get stuck too. Ending the stuck process is not enough by itself either: the page does not come back, having never begun.
+  - **Ending the stuck process and asking for the page again does.** Two seconds after the windows are made, any page that has not begun gets that. In 120 starts 18 needed it, and all four pages came up in every one, the first time they were asked for again.
+
+- **Sound: a pass on 15 and 26. On 27 there is a bug of WebKit's to get around, and a way round it.** Six files, whose pitch says which second is playing, went through the app's own EQ and analyser (D5). MP3, M4A, WAV and FLAC all come through; every change of track began at the beginning, after about half a second of silence; and from a quarter of a second after a start, what the analyser sees is within a tenth of a second of the clock.
+  - **After a pause, a seek or a stop, macOS 27 first plays old sound**: something from before, for anything from a tenth of a second to more than a second and a half, and only then the right place. In the first full run it happened every time, 30 of 30, with all four kinds of file. On 26 the same acts give up to 0.4 s of silence and then the right place. On 15 they give up to 0.2 s of silence, and after a seek or a stop about 0.15 s of old sound. It is [WebKit bug 328316](https://bugs.webkit.org/show_bug.cgi?id=328316), open, with a fix written and not merged.
+  - **Loading the file anew at the new position gets round it.** In 18 tries on 27, three with each file, no old sound was heard. Loaded anew at the moment of the pause, play begins again within an eighth of a second, sooner than it does now. Loaded anew for a seek, there are 0.2 to 0.5 s of silence first. The sound then runs up to a quarter of a second ahead of the clock, on 27 alone.
+  - **FLAC seeks land beside the mark** on all three: 0.9 to 2.6 s early after a seek ahead to 30 s, 0.6 to 1.3 s late after one back to 10. The clock does not know. A seek table in the file does not help. Loading anew at a position is worse for FLAC, by up to 7 s; loaded anew and then sought, it is no worse than a seek.
+  - After a pause, up to half a second of the song is skipped on 26, and a fifth of a second on 15.
+
+- **What plays.** MP3, M4A, AAC, FLAC, WAV, AIFF, Opus and Ogg Vorbis; H.264, HEVC and VP9 in MP4, H.264 in MOV, and VP9 in WebM, whose sound never reaches an EQ or analyser ([WebKit bug 276813](https://bugs.webkit.org/show_bug.cgi?id=276813)); the app plays WebM in the video window, which has neither. **What does not:** MKV, AVI and WMA on any Mac, and AV1 on one with no decoder in its chip, which is every Mac before the M3. YouTube's best picture is often AV1, so what the app downloads on a Mac is a decision.
+
+- **A player nobody can see keeps playing.** Covered by another app's window, behind the video window, and minimised: a video was started over the pipe, the two tracks after it followed by themselves, and a video paused for 30 s played again. That is on all three systems. WebKit has since added a rule that a page hidden and silent for ten seconds may not start sound by itself, and macOS 27.3 has it, which no runner did.
+  - **The stream of the music's levels (the visuals window, the companion, the pipe) falls to between one and two frames a second, of the 60 asked for**, because WebKit slows the timers of a page nobody can see. With the same timer in a Worker it holds 55 to 60 on all three, seen, covered or minimised.
+
+---
+
+## What the port needs
+
+From the runs above and from reading: Apple's documentation, WebKit's source and bug list, and tauri's, tao's and wry's source at the versions in `Cargo.lock`. A second reader checked most of it. **(measured)** is from a run here; the rest is read and not yet seen.
+
+### The windows: five rules
+
+None of them touches `bond.rs`. The first three are a Mac's own, the fourth is Linux's (D182, D201: only the group that was touched is raised), and the fifth is a mistake the watchdog could make anywhere.
+
+1. **Count in points (measured, D247).** The Mac's part of the code gives the engine its displays, windows and pointer in points, says every display is at scale 1, and puts windows where it is told. The control pipe's positions are then points on a Mac too, and `layout.rs` has to send them so.
+2. **Rust follows the pointer (measured)**, for a drag of a title, a seam and the grip alike, from where the press itself says it was. The page begins the gesture and ends it.
+3. **AppKit's two adjustments are refused while the button is down (measured)**: `_setFrame:fromAdjustmentToScreen:anchorIfNeeded:animate:` and `_setFrameAfterMove:`. They are Apple's private calls, which the Mac App Store does not allow and an update to macOS could change. Chromium overrides both.
+4. **The group is raised together, and the satellites hidden while Main is minimised (measured)**: `orderFrontRegardless`, and topmost as window level 3.
+5. **A changed work area is not a changed display (measured).**
+
+And with them:
+
+- **Every call to macOS's window code goes through one helper that runs it on the app's main thread.** Nothing may wait for that helper while it holds the engine's lock, or the app can lock up (D54's rule, on a Mac).
+- **Take the first click (measured)**: `accept_first_mouse` on every classic window.
+- **Opening the app again, or its Dock icon**, has to do what a second start does elsewhere (D217): bring the player up, the library too.
+- **A menu of our own.** Tauri's default one has Close and Minimise items that only beep on a window with no title bar. The Edit items have to stay, or paste stops working in the text boxes.
+- **`Playlist.svelte` takes Delete and not Backspace**, which is what a Mac's delete key sends.
+
+### Sound, video and the page
+
+- **Media over the loopback server**, as on Linux (D185). Tauri's own scheme answers at most 1 MB at a time, and long videos fail on it.
+- **On macOS 27 a pause, a seek and a stop load the file anew (measured)**, until WebKit's fix is out: at the moment of the pause or the stop, so that play is quick, and at the new position for a seek. FLAC is loaded anew and then sought.
+- **Main's levels tick from a Worker (measured)**, or the visuals, the companion and the pipe stop dancing when the player is covered.
+- **A page that has not begun two seconds after its window is made is ended and asked for again (measured)**, or on macOS 15 the player sometimes starts with a blank window. Tauri says when a page begins (`on_page_load`); ending its process is a private call of Apple's (`_killWebContentProcessAndResetState`).
+- **No hidden root windows on a Mac.** They exist to own the others (D41), and nothing owns a window there. Each costs a web page's process.
+- **A page that has begun, and whose process then ends, comes back by itself (measured)**: WebKit loads it again, on all three systems, and Main asks for the state as it does after any reload. What was playing has stopped.
+- **macOS 27.3 will not let a hidden, silent page start sound by itself.** A play sent from another window or the pipe should still work: it reaches Main as a Tauri event, which WebKit should count as a person's press. One that Main starts from its own timer, hidden and silent for ten seconds, may be refused. It needs a test on 27.3.
+- **2x chrome may be soft on macOS 15.** WebKit before Safari 26.4 does not count the page's zoom in `devicePixelRatio`, so a 1x display gets the 1x art and the canvases draw at half size. Rust can tell the page its zoom.
+- **Files it cannot play are called missing.** Main and the video window say the file was moved or deleted, and offer to take it out of the library. On a Mac that would be said of files that are fine.
+- **`window.prompt()` does nothing in this web view**, so no playlist can be made by hand. It needs a dialog of our own, which could serve all three systems.
+- **The media keys:** WebKit answers play and pause by itself, and next and previous do nothing without us. From macOS 27.3 a covered or minimised player may lose them ten seconds after a pause ([WebKit bug 336598](https://bugs.webkit.org/show_bug.cgi?id=336598), reported on iOS), so the app may have to take the keys itself, as on Windows (D231).
+- **Nothing keeps the Mac awake** through a night of downloads. macOS has an activity call for that. While music plays, macOS's own audio service should do it.
+
+### Files, downloads and the system
+
+- **Not written for a Mac yet:** ending a download's whole process tree, watching the library folders, a file still being copied, free space (the footer says the drive is not there), drives that come and go, opening a folder, and coming to the front when asked.
+- **The pipe's socket** belongs at `~/Library/Caches/hurricane-party.sock`, where `docs/control-api.md` already says it is.
+- **SQLite needs `checkpoint_fullfsync`** for the job queue to survive a power cut as it does elsewhere.
+- **The browser list for cookies is empty**: its folders are elsewhere. Firefox needs no password; Chrome and its kin ask for the Keychain's.
+- **The companion** does not pass clippy (his mouse code is unused where he has no window) and needs a window of his own, an `NSPanel`.
+
+### The download
+
+- **Apple silicon only.** macOS 27 is the last with Rosetta. By estimate 80 to 95 MB, depending on whose ffmpeg, against 139 for Windows.
+- **yt-dlp as its folder build**, cut to one architecture. The single file unpacks itself on every run, and some people report 5 to 45 seconds each time.
+- **deno** keeps its maker's own signature. **ffmpeg** has no Mac build from where ours comes from (D133), so its source is a decision.
+- **A `.dmg`, signed, notarised and stapled**, by a script of this repo's own: tauri signs every sidecar with the app's own rights and does not notarise the `.dmg`. Stapled, it opens on a Mac with no internet, which is what this app is for.
+- **The signing certificate stays out of the jobs that build**, as the publishing token does now.
+
+---
+
+## Left for the real Mac
+
+What GitHub's Macs cannot answer. By hand, with a real trackpad and mouse (D43):
+
+1. Stages 1 to 5 again, on a real display at 2x, where a frame is a frame.
+2. A real second display at another scale, plugged in and pulled out with the player on it, and snapping on it.
+3. A group hung off a side and the foot of the screen with nothing beyond.
+4. macOS's own ways with windows: Mission Control, Stage Manager, a drag to the screen's edge (which tiles a window), another app in full screen, Cmd+H and Cmd+Q.
+5. Sleep and waking, with music on.
+6. How it sounds, and the media keys.
+7. How the player looks on macOS 27, on some real Mac that has it.
+8. Whether a real Mac on macOS 15 leaves windows blank as GitHub's does. The owner's is on 26.
+
+## The owner's to decide, before the port is planned
+
+1. **Which Macs.** Apple silicon only, and macOS 15 and newer: the oldest GitHub still has to test on. (Recommended.) From 26 on only, the blank windows at the start and the soft 2x chrome would not be ours to get round.
+2. **What it downloads.** H.264 up to 1080p, which every Mac plays; the best that is not AV1, which adds VP9 (it played in MP4 on all three, at 720p); or the best of any kind, as now, which is often AV1 and then plays only from the M3 on. (Recommended: the best that is not AV1, and a choice in Settings for the rest.)
+3. **Whose ffmpeg.** yt-dlp's team makes none for a Mac (D133). Jellyfin's is ready-made and kept up (GPLv3); one built here is ours to keep up.
+4. **One release or two.** Whether a Mac build that fails holds back Windows and Linux too, as Linux's does now (D239).
+5. **The mini-player on other Spaces**, and over apps in full screen: whether it follows.
