@@ -1,0 +1,120 @@
+# The macOS spike's first read (#187): what GitHub's Macs can answer before
+# the owner's does. It runs on this branch only, and the branch is not merged.
+name: spike-macos
+
+on:
+  push:
+    branches: [spike/macos]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spike-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  first-read:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: What this Mac is
+        run: |
+          sw_vers
+          uname -m
+          echo "console user: $(stat -f%Su /dev/console)"
+          system_profiler SPDisplaysDataType SPAudioDataType || true
+          mkdir -p shots
+          swiftc -O tools/spike-macos/wins.swift -o shots/wins
+          shots/wins || true
+
+      - name: Stub the sidecars so tauri-build can run
+        run: |
+          mkdir -p src-tauri/binaries
+          for t in yt-dlp deno ffmpeg; do : > "src-tauri/binaries/$t-$(rustc -vV | sed -n 's/^host: //p')"; done
+          ls src-tauri/binaries
+
+      - name: Rust toolchain (pinned by rust-toolchain.toml)
+        run: rustup show && cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+            crates/hp-control/target
+            crates/hp-companion/target
+          key: spike-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock') }}
+          restore-keys: spike-${{ matrix.os }}-
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: The page
+        run: |
+          npm install -g pnpm@9.15.9
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      # Every one of these runs whatever the one before said: the list of what
+      # does not compile, or does not hold, is the finding.
+      - name: clippy (app)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+      - name: clippy (hp-control)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path crates/hp-control/Cargo.toml --all-targets
+      - name: clippy (hp-companion)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path crates/hp-companion/Cargo.toml --all-targets
+      - name: cargo test (app)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+      - name: cargo test (hp-control)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/hp-control/Cargo.toml
+      - name: cargo test (hp-companion)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/hp-companion/Cargo.toml
+
+      - name: Build the app on the page from dist
+        id: build
+        if: ${{ !cancelled() }}
+        run: cargo build --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+
+      - name: Start it and look
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          src-tauri/target/debug/hurricane-party > shots/run.log 2>&1 &
+          pid=$!
+          sleep 12
+          if kill -0 $pid 2>/dev/null; then echo "still running after 12 s"; else echo "it ended by itself"; fi
+          shots/wins | tee shots/wins.txt || true
+          screencapture -x shots/screen.png || echo "no screenshot"
+          kill $pid 2>/dev/null || true
+          echo "--- its log"
+          cat shots/run.log
+          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
+
+      - name: Keep what was seen
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spike-${{ matrix.os }}
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 14
