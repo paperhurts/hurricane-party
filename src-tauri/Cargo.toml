@@ -121,6 +121,12 @@ gtk = "0.18"
 libc = "0.2"
 x11-dl = "2.21"
 
+# The macOS spike (#187). Both are already in the tree under tao, at these
+# versions: messages to an NSWindow, and the main thread they are sent on.
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+
 # Warnings are errors everywhere this crate compiles: cargo build, cargo test,
 # cargo clippy, rust-analyzer. This is what keeps /land and CI honest with each
 # other without a flag anyone has to remember. New lints arrive only when

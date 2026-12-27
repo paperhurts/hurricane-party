@@ -37,7 +37,7 @@ jobs:
           echo "console user: $(stat -f%Su /dev/console)"
           system_profiler SPDisplaysDataType SPAudioDataType || true
           mkdir -p shots
-          for t in wins stage1; do swiftc -O tools/spike-macos/$t.swift -o shots/$t; done
+          for t in wins stage1 stage2; do swiftc -O tools/spike-macos/$t.swift -o shots/$t; done
           shots/wins || true
 
       - name: Stub the sidecars so tauri-build can run
@@ -87,6 +87,9 @@ jobs:
           echo "--- stage 1, the drag loop"
           shots/stage1 2>&1 | tee shots/stage1.txt || true
           screencapture -x shots/after-drag.png || true
+          echo "--- stage 2, what is in front of what"
+          shots/stage2 2>&1 | tee shots/stage2.txt || true
+          screencapture -x shots/after-stage2.png || true
           kill $pid 2>/dev/null || true
           echo "--- its log"
           cat shots/run.log

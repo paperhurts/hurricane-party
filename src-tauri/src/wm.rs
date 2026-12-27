@@ -817,6 +817,10 @@ pub fn build_classic_windows(app: &AppHandle) -> tauri::Result<()> {
             // satellites and follow it. Deliberate deviation from the spike,
             // which skipped the taskbar for all three and had no way back.
             .skip_taskbar(*id != MAIN)
+            // On a Mac a click on a window that is not the key one only makes
+            // it key, and each classic window is a window of its own: without
+            // this, going from Main to the EQ took two clicks.
+            .accept_first_mouse(true)
             .disable_drag_drop_handler()
             .visible(false)
             .build()?;
@@ -1612,6 +1616,7 @@ pub fn drag_start(app: &AppHandle, id: WindowId) {
 /// click; the next press overwrites it.
 pub fn press(app: &AppHandle) {
     let cursor = platform::platform().cursor_pos();
+    eprintln!("spike-press {cursor:?}");
     app.state::<Wm>().0.lock().unwrap().pressed_at = Some(cursor);
 }
 
@@ -1874,6 +1879,10 @@ pub fn resync_spans(graph: &mut WindowGraph, layout: &Layout) {
 /// End a drag: form whatever bonds the final position earned, then re-apply the
 /// ownership topology so the new group shape is real in the z-order too.
 pub fn drag_end(app: &AppHandle, release: bool) {
+    eprintln!(
+        "spike-end release {release} cursor {:?}",
+        platform::platform().cursor_pos()
+    );
     // The webview drops a pointermove while the last one is still in flight
     // (Classic.svelte's `frame`), so the final position can arrive only as the
     // release. One last move from the real cursor puts the group where the

@@ -1,0 +1,106 @@
+// stage2.swift [owner-name]: docs/spike-macos.md stages 2 and 7, what is in
+// front of what. Puts another app's window over part of the group, clicks as a
+// person would, and prints the windows front to back after each click.
+//
+//   stage2           the harness
+//   stage2 --cover   the other app: one plain window, which it starts itself
+//                    and ends itself
+import AppKit
+import CoreGraphics
+
+setvbuf(stdout, nil, _IOLBF, 0)
+
+if CommandLine.arguments.contains("--cover") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let h = NSScreen.screens[0].frame.height
+    // From 200 points across: the classic windows start at 120, so their left
+    // edge and its title strips stay in reach.
+    let w = NSWindow(contentRect: NSRect(x: 200, y: h - 520, width: 420, height: 420),
+                     styleMask: [.titled], backing: .buffered, defer: false)
+    w.title = "cover"
+    w.backgroundColor = .systemOrange
+    w.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    // Never outlives the harness by much, whatever becomes of it.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 60) { exit(0) }
+    app.run()
+}
+
+let owner = "hurricane-party"
+func pause(_ s: Double) { usleep(UInt32(s * 1e6)) }
+
+struct Win { let id: Int; let owner: String; let b: CGRect; let layer: Int }
+func onScreen() -> [Win] {
+    let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]]
+    return all.map { w in
+        Win(id: w[kCGWindowNumber as String] as! Int,
+            owner: (w[kCGWindowOwnerName as String] as? String) ?? "",
+            b: CGRect(dictionaryRepresentation: w[kCGWindowBounds as String] as! CFDictionary)!,
+            layer: w[kCGWindowLayer as String] as! Int)
+    }
+}
+
+let classic = onScreen().filter { $0.owner == owner && ($0.b.width == 275 || $0.b.width == 550) }.sorted { $0.b.minY < $1.b.minY }
+guard classic.count == 3 else { print("\(classic.count) classic windows on the screen, wanted 3"); exit(2) }
+var names = [classic[0].id: "MAIN", classic[1].id: "EQ", classic[2].id: "LIST"]
+for w in onScreen() where w.owner == owner && w.b.width >= 600 { names[w.id] = "library" }
+
+let cover = Process()
+cover.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+cover.arguments = ["--cover"]
+try! cover.run()
+pause(2)
+for w in onScreen() where w.owner != owner && w.b.width == 420 { names[w.id] = "[cover]" }
+
+func show(_ what: String) {
+    let order = onScreen().compactMap { w in names[w.id].map { $0 + (w.layer == 0 ? "" : "(level \(w.layer))") } }
+    let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "nobody"
+    let pad = what.padding(toLength: 46, withPad: " ", startingAt: 0)
+    print("\(pad) front to back: \(order.joined(separator: " > "))   active: \(front)")
+}
+
+let source = CGEventSource(stateID: .hidSystemState)
+func post(_ t: CGEventType, _ p: CGPoint, _ n: Int64 = 1) {
+    let e = CGEvent(mouseEventSource: source, mouseType: t, mouseCursorPosition: p, mouseButton: .left)!
+    e.setIntegerValueField(.mouseEventClickState, value: t == .mouseMoved ? 0 : n)
+    e.post(tap: .cghidEventTap)
+}
+func click(_ p: CGPoint, times: Int = 1) {
+    post(.mouseMoved, p); pause(0.15)
+    for n in 1...times { post(.leftMouseDown, p, Int64(n)); pause(0.04); post(.leftMouseUp, p, Int64(n)); pause(0.06) }
+    pause(0.9)
+}
+func at(_ i: Int, _ dx: CGFloat, _ dy: CGFloat) -> CGPoint {
+    let b = onScreen().first { $0.id == classic[i].id }?.b ?? classic[i].b
+    return CGPoint(x: b.minX + dx, y: b.minY + dy)
+}
+let onCover = CGPoint(x: 560, y: 480)
+
+show("the other app opened over them")
+click(at(0, 40, 6)); show("clicked Main's title")
+click(onCover); show("clicked the other app")
+click(at(1, 40, 6)); show("clicked the EQ's title")
+click(at(2, 40, 6)); show("clicked the playlist's title")
+click(onCover); show("clicked the other app")
+click(at(2, 40, 60)); show("clicked inside the playlist")
+click(onCover); show("clicked the other app")
+
+// Shaded, Main floats and takes its group with it (D61).
+click(at(0, 40, 6), times: 2); show("double-clicked Main's title: rolled up")
+for i in 0..<3 { if let w = onScreen().first(where: { $0.id == classic[i].id }) { print("   \(names[w.id]!) \(w.b)") } }
+click(onCover); show("clicked the other app")
+click(at(0, 40, 6), times: 2); show("double-clicked it again: unrolled")
+for i in 0..<3 { if let w = onScreen().first(where: { $0.id == classic[i].id }) { print("   \(names[w.id]!) \(w.b)") } }
+
+// Main's minimise button, the first of the four at the right of its title. The
+// other app covers it, so it goes first.
+cover.terminate(); pause(1)
+show("the other app closed")
+click(at(0, 213, 7)); pause(1.2); show("clicked Main's minimise")
+let left = onScreen().filter { names[$0.id] != nil }.map { names[$0.id]! }
+print("   still on the screen: \(left)")
+// Back as the Dock does it: the app is asked to open again.
+if let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == owner }) {
+    print("   activate: \(app.activate())"); pause(1.5); show("activated, as Cmd+Tab does")
+}

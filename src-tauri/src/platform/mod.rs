@@ -482,7 +482,15 @@ pub fn handle_of(w: &tauri::WebviewWindow) -> NativeWindow {
         .unwrap_or(NativeWindow::NONE)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// The NSWindow itself, which is there from the moment the window is built.
+#[cfg(target_os = "macos")]
+pub fn handle_of(w: &tauri::WebviewWindow) -> NativeWindow {
+    w.ns_window()
+        .map(|p| NativeWindow(p as isize))
+        .unwrap_or(NativeWindow::NONE)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn handle_of(_w: &tauri::WebviewWindow) -> NativeWindow {
     NativeWindow::NONE
 }
@@ -604,7 +612,12 @@ pub fn platform() -> &'static dyn WindowPlatform {
     &x11_impl::X11Platform
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn platform() -> &'static dyn WindowPlatform {
+    &mac::MacPlatform
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn platform() -> &'static dyn WindowPlatform {
     &stub::StubPlatform
 }

@@ -32,12 +32,6 @@ impl WindowPlatform for StubPlatform {
 
     fn raise_no_activate(&self, _w: NativeWindow) {}
 
-    #[cfg(target_os = "macos")]
-    fn cursor_pos(&self) -> (i32, i32) {
-        super::mac::cursor_pos()
-    }
-
-    #[cfg(not(target_os = "macos"))]
     fn cursor_pos(&self) -> (i32, i32) {
         (0, 0)
     }
