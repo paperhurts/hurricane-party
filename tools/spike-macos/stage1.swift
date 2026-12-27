@@ -38,6 +38,15 @@ func bounds(_ id: CGWindowID) -> CGRect {
     return CGRect(dictionaryRepresentation: d as! CFDictionary)!
 }
 
+/// Every window at one moment. Asked for one at a time, a window that moved
+/// between two answers reads as apart from its neighbour.
+func together(_ ids: [CGWindowID]) -> [CGRect] {
+    let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var at: [CGWindowID: CGRect] = [:]
+    for w in all { at[CGWindowID(w[kCGWindowNumber as String] as! Int)] = CGRect(dictionaryRepresentation: w[kCGWindowBounds as String] as! CFDictionary)! }
+    return ids.map { at[$0] ?? .null }
+}
+
 func pointer() -> CGPoint { CGEvent(source: nil)!.location }
 
 let source = CGEventSource(stateID: .hidSystemState)
@@ -79,10 +88,11 @@ func run(_ speed: Double, _ dist: Double = 400, _ step: Double = 0.008) {
             post(.leftMouseDragged, CGPoint(x: cx, y: g.y))
             let next = now() + step
             while now() < next {
-                let b = bounds(main.id)
+                let all = together([main.id] + offsets.map { $0.0 })
+                let b = all[0]
                 samples.append((now() - t0, cx - g.x, b.minX - start.minX))
-                for o in offsets {
-                    let e = abs(bounds(o.0).minX - b.minX - o.1)
+                for (i, o) in offsets.enumerated() {
+                    let e = abs(all[i + 1].minX - b.minX - o.1)
                     if e > 0.5 { sheared += 1; worst = max(worst, e) }
                 }
                 pause(0.0005)

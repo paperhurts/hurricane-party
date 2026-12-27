@@ -576,6 +576,14 @@ pub fn settle(
 pub fn rect_of(
     w: &tauri::WebviewWindow,
 ) -> Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
+    #[cfg(target_os = "macos")]
+    if mac::points() {
+        let (x, y, cx, cy) = mac::frame_of(handle_of(w))?;
+        return Some((
+            tauri::PhysicalPosition::new(x, y),
+            tauri::PhysicalSize::new(cx, cy),
+        ));
+    }
     if !w.is_visible().ok()? {
         return None;
     }
@@ -587,6 +595,22 @@ pub fn rect_of(
     w: &tauri::WebviewWindow,
 ) -> Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
     Some((w.outer_position().ok()?, w.outer_size().ok()?))
+}
+
+/// What a display's own numbers are divided by to get the engine's: its scale
+/// where the engine counts in points, or nothing.
+#[cfg(target_os = "macos")]
+pub fn unit(scale: f64) -> f64 {
+    if mac::points() {
+        scale
+    } else {
+        1.0
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn unit(_scale: f64) -> f64 {
+    1.0
 }
 
 #[cfg(windows)]

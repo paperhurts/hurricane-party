@@ -37,8 +37,10 @@ jobs:
           echo "console user: $(stat -f%Su /dev/console)"
           system_profiler SPDisplaysDataType SPAudioDataType || true
           mkdir -p shots
-          for t in wins stage1 stage2; do swiftc -O tools/spike-macos/$t.swift -o shots/$t; done
-          shots/wins || true
+          mkdir -p tool
+          for t in wins stage1 stage2 stage6; do swiftc -O tools/spike-macos/$t.swift -o tool/$t; done
+          clang -fobjc-arc -framework Foundation -framework CoreGraphics tools/spike-macos/vdisplay.m -o tool/vdisplay
+          tool/wins || true
 
       - name: Stub the sidecars so tauri-build can run
         run: |
@@ -73,26 +75,50 @@ jobs:
       - name: Build the app on the page from dist
         id: build
         if: ${{ !cancelled() }}
-        run: cargo build --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+        run: pnpm tauri build --debug --bundles app
 
       - name: Start it and look
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          src-tauri/target/debug/hurricane-party > shots/run.log 2>&1 &
-          pid=$!
-          sleep 12
-          if kill -0 $pid 2>/dev/null; then echo "still running after 12 s"; else echo "it ended by itself"; fi
-          shots/wins | tee shots/wins.txt || true
+          app="$PWD/$(ls -d src-tauri/target/debug/bundle/macos/*.app)"
+          codesign -dv "$app" 2>&1 | head -4 || true
+          start() { # name, then what to put in its environment
+            log="$PWD/shots/$1.log"; : > "$log"; shift
+            open -n --stdout "$log" --stderr "$log" "$@" "$app"
+            sleep 12
+            pid=$(pgrep -x hurricane-party) && echo "running after 12 s: $pid" || echo "it is not running"
+          }
+          stop() {
+            kill $pid 2>/dev/null || true; sleep 3
+            rm -rf "$HOME/Library/Application Support/dev.paperhurts.hurricane-party"
+          }
+          start one
+          tool/wins | tee shots/wins.txt || true
           screencapture -x shots/screen.png || echo "no screenshot"
           echo "--- stage 1, the drag loop"
-          shots/stage1 2>&1 | tee shots/stage1.txt || true
-          screencapture -x shots/after-drag.png || true
+          tool/stage1 2>&1 | tee shots/stage1.txt || true
           echo "--- stage 2, what is in front of what"
-          shots/stage2 2>&1 | tee shots/stage2.txt || true
+          tool/stage2 "$app" 2>&1 | tee shots/stage2.txt || true
           screencapture -x shots/after-stage2.png || true
-          kill $pid 2>/dev/null || true
-          echo "--- its log"
-          cat shots/run.log
+          stop
+
+          echo "--- a second display, that is not there"
+          tool/vdisplay 1280 800 2 > shots/vdisplay.txt 2>&1 &
+          display=$!
+          sleep 4; cat shots/vdisplay.txt
+          echo "--- stage 6 in tao's pixels"
+          start tao --env HP_SPIKE_TAO=1
+          tool/stage6 tao 2>&1 | tee shots/stage6-tao.txt || true
+          stop
+          echo "--- stage 6 in points"
+          start points
+          tool/stage6 points 2>&1 | tee shots/stage6-points.txt || true
+          echo "--- the second display is unplugged"
+          kill $display; sleep 8
+          tool/wins | tee shots/unplugged.txt || true
+          screencapture -x shots/unplugged.png || true
+          stop
+          for l in one tao points; do echo "--- log: $l"; cat shots/$l.log; done
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
 
       - name: Keep what was seen

@@ -90,7 +90,8 @@ click(onCover); show("clicked the other app")
 click(at(0, 40, 6), times: 2); show("double-clicked Main's title: rolled up")
 for i in 0..<3 { if let w = onScreen().first(where: { $0.id == classic[i].id }) { print("   \(names[w.id]!) \(w.b)") } }
 click(onCover); show("clicked the other app")
-click(at(0, 40, 6), times: 2); show("double-clicked it again: unrolled")
+// The strip is the mini-player now, so its roll-up button and not its title.
+click(at(0, 230, 6)); show("clicked its roll-up button: unrolled")
 for i in 0..<3 { if let w = onScreen().first(where: { $0.id == classic[i].id }) { print("   \(names[w.id]!) \(w.b)") } }
 
 // Main's minimise button, the first of the four at the right of its title. The
@@ -100,7 +101,16 @@ show("the other app closed")
 click(at(0, 213, 7)); pause(1.2); show("clicked Main's minimise")
 let left = onScreen().filter { names[$0.id] != nil }.map { names[$0.id]! }
 print("   still on the screen: \(left)")
+func run(_ tool: String, _ args: [String]) {
+    let p = Process(); p.executableURL = URL(fileURLWithPath: tool); p.arguments = args
+    try? p.run(); p.waitUntilExit()
+}
+run("/usr/sbin/screencapture", ["-x", "shots/minimised.png"])
+pause(3); show("three seconds on")
 // Back as the Dock does it: the app is asked to open again.
-if let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == owner }) {
+if CommandLine.arguments.count > 1 {
+    run("/usr/bin/open", [CommandLine.arguments[1]]); pause(2.5); show("opened again, as a click in the Dock does")
+    for i in 0..<3 { if let w = onScreen().first(where: { $0.id == classic[i].id }) { print("   \(names[w.id]!) \(w.b)") } }
+} else if let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == owner }) {
     print("   activate: \(app.activate())"); pause(1.5); show("activated, as Cmd+Tab does")
 }

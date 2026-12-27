@@ -1404,6 +1404,7 @@ dependencies = [
  "libc",
  "lofty",
  "objc2",
+ "objc2-foundation",
  "percent-encoding",
  "png 0.18.1",
  "reqwest",

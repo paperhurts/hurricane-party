@@ -1102,34 +1102,13 @@ fn drop_disagreeing(s: &mut WmState) {
 pub fn register(app: &AppHandle) -> tauri::Result<()> {
     let scale = app
         .primary_monitor()?
-        .map(|m| m.scale_factor())
+        .map(|m| m.scale_factor() / platform::unit(m.scale_factor()))
         .unwrap_or(1.0);
 
     // D55: read the topology once, here. Every interaction afterwards is a
     // lookup against this cache, because monitor_from_point() from a sync
     // command deadlocks and displays move about once a day.
-    let monitors: Vec<MonitorInfo> = app
-        .available_monitors()?
-        .iter()
-        .map(|m| MonitorInfo {
-            rect: Rect::new(
-                m.position().x,
-                m.position().y,
-                m.size().width as Px,
-                m.size().height as Px,
-            ),
-            scale: m.scale_factor(),
-            work: {
-                let wa = m.work_area();
-                Rect::new(
-                    wa.position.x,
-                    wa.position.y,
-                    wa.size.width as Px,
-                    wa.size.height as Px,
-                )
-            },
-        })
-        .collect();
+    let monitors = read_monitors(app);
 
     let mut handles = Vec::with_capacity(CLASSIC.len());
     let mut layout = Layout::new();
@@ -1441,6 +1420,9 @@ pub fn push_to_os(app: &AppHandle, layout: &Layout, ids: &[WindowId]) {
         let (Some(r), Some(win)) = (layout.get(id), app.get_webview_window(label_of(*id))) else {
             continue;
         };
+        if platform::platform().place(platform::handle_of(&win), r.x, r.y, r.w, r.h) {
+            continue;
+        }
         let was = confined.then(|| platform::rect_of(&win)).flatten();
         let _ = win.set_position(PhysicalPosition::new(r.x, r.y));
         platform::hold_size(&win, r.w as u32, r.h as u32);
@@ -3526,6 +3508,15 @@ fn take_down(app: &AppHandle) {
     {
         let h = platform::handle_of(&w);
         if w.is_visible().unwrap_or(true) && !p.is_minimized(h) {
+            // Where the satellites are hidden, they are here too, and Main is
+            // down already.
+            if !p.minimises_taskbarless() {
+                if let Some(id) = id_of(w.label()).filter(|id| *id != MAIN) {
+                    app.state::<Wm>().0.lock().unwrap().put_away.insert(id);
+                    let _ = w.hide();
+                }
+                continue;
+            }
             p.show_minimized_no_activate(h);
         }
     }
@@ -3620,6 +3611,8 @@ pub fn restore_group(app: &AppHandle) {
         let on = app
             .get_webview_window(label_of(id))
             .is_some_and(|w| w.is_visible().unwrap_or(false));
+        // A Mac says that a minimised window is not visible.
+        let on = on || cfg!(target_os = "macos");
         if on && !w.is_none() && p.is_minimized(w) {
             p.restore_no_activate(w);
         }
@@ -5648,23 +5641,25 @@ pub fn read_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
     app.available_monitors()
         .map(|ms| {
             ms.iter()
-                .map(|m| MonitorInfo {
-                    rect: Rect::new(
-                        m.position().x,
-                        m.position().y,
-                        m.size().width as Px,
-                        m.size().height as Px,
-                    ),
-                    scale: m.scale_factor(),
-                    work: {
-                        let wa = m.work_area();
-                        Rect::new(
-                            wa.position.x,
-                            wa.position.y,
-                            wa.size.width as Px,
-                            wa.size.height as Px,
-                        )
-                    },
+                .map(|m| {
+                    let u = platform::unit(m.scale_factor());
+                    let px = |v: f64| (v / u).round() as Px;
+                    let wa = m.work_area();
+                    MonitorInfo {
+                        rect: Rect::new(
+                            px(m.position().x as f64),
+                            px(m.position().y as f64),
+                            px(m.size().width as f64),
+                            px(m.size().height as f64),
+                        ),
+                        scale: m.scale_factor() / u,
+                        work: Rect::new(
+                            px(wa.position.x as f64),
+                            px(wa.position.y as f64),
+                            px(wa.size.width as f64),
+                            px(wa.size.height as f64),
+                        ),
+                    }
                 })
                 .collect()
         })

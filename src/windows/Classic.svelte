@@ -391,7 +391,13 @@
     // newer press has begun, `gesture` is that press's (D192).
     let mine: Gesture = "none";
 
+    // A move with the button up is a release that was lost, or one still to
+    // come: WebKit on a Mac says which buttons are down now, not which were
+    // when the pointer moved, so the last moves of a fast drag can say none.
+    let late: ReturnType<typeof setTimeout> | undefined;
+
     const detach = () => {
+      clearTimeout(late);
       root.removeEventListener("pointermove", onMove);
       root.removeEventListener("pointerup", onUp);
       root.removeEventListener("pointercancel", onUp);
@@ -409,7 +415,7 @@
       }
       if (ev.pointerId !== e.pointerId) return;
       if ((ev.buttons & 1) === 0) {
-        onUp();
+        late ??= setTimeout(() => onUp(), 100);
         return;
       }
       if (!started) {
@@ -434,7 +440,7 @@
       // Ended under its own press, so Rust ends it if it is still live and
       // leaves alone the newer press's if that one has begun.
       if (kind === "splitter") invoke("wm_splitter_end", { label, seq });
-      else if (kind === "move") invoke("wm_drag_end", { label, seq, release });
+      else if (kind === "move") invoke("wm_drag_end", { label, seq, release, why: `${ev?.type ?? "no event"}${late ? ", after a move with no button" : ""}` });
       else if (kind === "resize") invoke("wm_resize_end", { label, seq });
       // The shared state is the newer press's once there is one. Before
       // D192 a lost release's handler cleared it under the next press, whose

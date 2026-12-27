@@ -988,7 +988,8 @@ fn wm_drag_move(app: AppHandle) {
 /// The end of a drag. `release` is whether the pointer was let go here,
 /// rather than the drag being ended late, its release lost (D192).
 #[tauri::command]
-fn wm_drag_end(app: AppHandle, label: String, seq: u64, release: bool) {
+fn wm_drag_end(app: AppHandle, label: String, seq: u64, release: bool, why: String) {
+    eprintln!("spike-why {why}");
     // D191: an end for another press than the live one is late, and leaves
     // the live gesture alone.
     if wm::id_of(&label).is_none_or(|id| wm::gesture_ends(&app, id, seq)) {
@@ -2499,6 +2500,12 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 jobs::before_exit(app);
+            }
+            // A click on the Dock's icon.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                eprintln!("spike-reopen");
+                wm::restore_group(app);
             }
         });
 }

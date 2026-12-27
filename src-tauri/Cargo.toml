@@ -126,6 +126,7 @@ x11-dl = "2.21"
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
 objc2 = "0.6"
+objc2-foundation = "0.3"
 
 # Warnings are errors everywhere this crate compiles: cargo build, cargo test,
 # cargo clippy, rust-analyzer. This is what keeps /land and CI honest with each
