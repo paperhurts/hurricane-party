@@ -1,9 +1,8 @@
-//! Non-Windows stub.
+//! The stub: what a system that has no answer of its own gives.
 //!
-//! The project is Windows-first and the window engine is not expected to run
-//! anywhere else yet. This exists so `cargo test` and any future port compile
-//! without `#[cfg(windows)]` leaking into the callers — it is a compile target,
-//! not a supported platform.
+//! Linux (`x11_impl`) and macOS (`mac_impl`) ask it for what they have not
+//! ported, and it is the whole platform anywhere else, so that `cargo test`
+//! and any future port compile without a `cfg` leaking into the callers.
 
 use super::{DiskSpace, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume, WindowPlatform};
 

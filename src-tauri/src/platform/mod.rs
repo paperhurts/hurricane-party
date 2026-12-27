@@ -33,6 +33,17 @@ impl NativeWindow {
     }
 }
 
+/// What the primary button and the pointer did, where the platform tells of it
+/// (D250). A place is in the engine's units, and is the event's own: by the
+/// time anybody hears of an event, the pointer has moved on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pointer {
+    Down(i32, i32),
+    /// It moved with the button down. Where to is `cursor_pos`.
+    Moved,
+    Up(i32, i32),
+}
+
 /// The whole non-portable surface of the window engine.
 ///
 /// **D54 — never call any of these while holding the window-state lock.** A
@@ -165,7 +176,8 @@ pub trait WindowPlatform: Send + Sync {
     /// may land after it returns (D191), so `window_scale` straight after is
     /// a hint, not the answer. False where there is no such call; the caller
     /// then uses the toolkit's setters. Called on the UI thread, which owns
-    /// the windows (D191); D54 applies all the same.
+    /// the windows (D191); D54 applies all the same. On a Mac it may be called
+    /// from another thread, and then waits for the UI thread.
     fn place(&self, _w: NativeWindow, _x: i32, _y: i32, _cx: i32, _cy: i32) -> bool {
         false
     }
@@ -185,7 +197,8 @@ pub trait WindowPlatform: Send + Sync {
     }
 
     /// D182: can a window that skips the taskbar be minimised? Mutter
-    /// refuses, so there Main's minimise hides its satellites instead (D86).
+    /// refuses, and on a Mac each window minimised takes a place of its own in
+    /// the Dock, so there Main's minimise hides its satellites instead (D86).
     fn minimises_taskbarless(&self) -> bool {
         true
     }
@@ -216,6 +229,63 @@ pub trait WindowPlatform: Send + Sync {
     fn one_scale(&self) -> bool {
         false
     }
+
+    /// D247: does the engine count in points? A Mac has one space over every
+    /// display, in points, whatever each one's scale. The toolkit answers in
+    /// pixels at the scale of the display a thing is on, so two displays at
+    /// different scales overlap in its numbers. So there a display is read
+    /// back into points, all of them at scale 1, and windows are only placed
+    /// with `place`.
+    fn counts_in_points(&self) -> bool {
+        false
+    }
+
+    /// D250: hear of the primary button and the pointer from the system
+    /// itself, wherever in the app's windows they are, until the app ends.
+    /// `heard` is called on the main thread, before the page has the event.
+    /// True where it is, and then the engine moves a gesture on by it and not
+    /// by the page's moves, which WebKit hands over late. The page still
+    /// begins the gesture and ends it. Asked once, on the main thread.
+    fn follow_pointer(&self, _heard: Box<dyn Fn(Pointer)>) -> bool {
+        false
+    }
+
+    /// D41: do hidden roots own the groups? Where a window cannot be given an
+    /// owner, three webviews with nothing to do are not built. X11 has them
+    /// and does without (D182).
+    fn hidden_roots(&self) -> bool {
+        true
+    }
+
+    /// Does the system call a minimised window not visible? A Mac does. Then
+    /// one that is not visible may be one a person minimised, and not one
+    /// they switched off (D109).
+    fn hides_minimised(&self) -> bool {
+        false
+    }
+
+    /// D246: does the room on a display change with no display having changed?
+    /// A Mac's Dock grows with what is in it, a minimised window included. So
+    /// there that alone rescues nobody.
+    fn work_area_moves(&self) -> bool {
+        false
+    }
+
+    /// D248: is every display asleep? A Mac has none to list then, or lists
+    /// what it has otherwise, and neither is a display lost. Any thread.
+    fn displays_asleep(&self) -> bool {
+        false
+    }
+
+    /// D246: can a page never begin to load, and its window stay blank? On
+    /// macOS 15, when several are asked for at once.
+    fn pages_can_hang(&self) -> bool {
+        false
+    }
+
+    /// End the process of a page that never began, so that it can be asked for
+    /// again: WebKit does not start one that is stuck by itself.
+    fn end_page(&self, _w: &tauri::WebviewWindow) {}
 
     /// D219: the address the webview is given for the app's own pages.
     /// WebView2 has no schemes of an app's own, so there Tauri answers for a
@@ -482,7 +552,15 @@ pub fn handle_of(w: &tauri::WebviewWindow) -> NativeWindow {
         .unwrap_or(NativeWindow::NONE)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// The NSWindow, which is there from the moment the window is built. Off the
+/// main thread this waits for it, as every getter of Tauri's does, so not
+/// with a lock held (D54).
+#[cfg(target_os = "macos")]
+pub fn handle_of(w: &tauri::WebviewWindow) -> NativeWindow {
+    mac_impl::handle_of(w)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn handle_of(_w: &tauri::WebviewWindow) -> NativeWindow {
     NativeWindow::NONE
 }
@@ -563,7 +641,8 @@ pub fn settle(
 /// window's own rect is the inner one. And X keeps no geometry for a window
 /// that is not mapped (GTK reports tao's default 800x600 at 0,0 for one), so a
 /// hidden window has no answer yet: None. On Windows an undecorated window's
-/// outer rect is its own, and a hidden window has its real rect.
+/// outer rect is its own, and a hidden window has its real rect. So on a Mac,
+/// in points (D247).
 #[cfg(target_os = "linux")]
 pub fn rect_of(
     w: &tauri::WebviewWindow,
@@ -578,7 +657,40 @@ pub fn rect_of(
 pub fn rect_of(
     w: &tauri::WebviewWindow,
 ) -> Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
+    outer_rect_of(w)
+}
+
+/// Any window's rect with its title bar, in the units the engine counts in
+/// (D247): what the pipe says of the library beside the classic windows.
+#[cfg(not(target_os = "macos"))]
+pub fn outer_rect_of(
+    w: &tauri::WebviewWindow,
+) -> Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
     Some((w.outer_position().ok()?, w.outer_size().ok()?))
+}
+
+#[cfg(target_os = "macos")]
+pub fn outer_rect_of(
+    w: &tauri::WebviewWindow,
+) -> Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
+    let (x, y, width, height) = mac_impl::frame_of(w)?;
+    Some((
+        tauri::PhysicalPosition::new(x, y),
+        tauri::PhysicalSize::new(width, height),
+    ))
+}
+
+/// Whether the person has started the app again while it runs, by the system's
+/// own word: a click on its icon in a Mac's Dock, which starts no second copy
+/// (D217).
+#[cfg(target_os = "macos")]
+pub fn opened_again(event: &tauri::RunEvent) -> bool {
+    matches!(event, tauri::RunEvent::Reopen { .. })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn opened_again(_event: &tauri::RunEvent) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -589,6 +701,9 @@ mod stub;
 
 #[cfg(target_os = "linux")]
 mod x11_impl;
+
+#[cfg(target_os = "macos")]
+mod mac_impl;
 
 /// The one place the platform is chosen.
 #[cfg(windows)]
@@ -601,7 +716,12 @@ pub fn platform() -> &'static dyn WindowPlatform {
     &x11_impl::X11Platform
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn platform() -> &'static dyn WindowPlatform {
+    &mac_impl::MacPlatform
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn platform() -> &'static dyn WindowPlatform {
     &stub::StubPlatform
 }
@@ -621,4 +741,21 @@ pub fn link_folder(to: &std::path::Path, at: &std::path::Path) {
 #[cfg(all(test, not(windows)))]
 pub fn link_folder(to: &std::path::Path, at: &std::path::Path) {
     std::os::unix::fs::symlink(to, at).unwrap();
+}
+
+/// What a Mac is asked and the others are not (D247 to D250). Windows and
+/// Linux answer by the defaults, so a default moved here would move them.
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    #[test]
+    fn a_macs_questions_are_answered_as_before() {
+        let p = super::platform();
+        assert!(!p.counts_in_points());
+        assert!(!p.follow_pointer(Box::new(|_| {})));
+        assert!(p.hidden_roots());
+        assert!(!p.hides_minimised());
+        assert!(!p.work_area_moves());
+        assert!(!p.displays_asleep());
+        assert!(!p.pages_can_hang());
+    }
 }

@@ -10,13 +10,37 @@
 //! plugin about every webview: the library, which `tauri.conf.json` makes and
 //! no builder here does, and any window added later by someone who has not
 //! read this.
+//!
+//! And that it shows one at all (D254): see [`ask_again`].
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use tauri::plugin::TauriPlugin;
-use tauri::{Manager, Runtime};
+use tauri::webview::PageLoadEvent;
+use tauri::{AppHandle, Manager, Runtime};
 use url::Url;
+
+use crate::platform;
+use crate::wm;
+
+/// The windows whose page has begun to load.
+#[derive(Default)]
+struct Begun(Mutex<BTreeSet<String>>);
 
 pub fn own_pages_only<R: Runtime>() -> TauriPlugin<R> {
     tauri::plugin::Builder::new("own-pages")
+        .setup(|app, _| {
+            app.manage(Begun::default());
+            Ok(())
+        })
+        .on_page_load(|webview, page| {
+            if page.event() == PageLoadEvent::Started {
+                let begun = webview.state::<Begun>();
+                begun.0.lock().unwrap().insert(webview.label().into());
+            }
+        })
         .on_navigation(|webview, to| {
             let dev_server = webview.config().build.dev_url.as_ref();
             may_go(webview.label(), to, &home(dev_server, tauri::is_dev()))
@@ -30,8 +54,58 @@ pub fn own_pages_only<R: Runtime>() -> TauriPlugin<R> {
 fn home(dev_server: Option<&Url>, is_dev: bool) -> Url {
     match dev_server {
         Some(at) if is_dev => at.clone(),
-        _ => Url::parse(crate::platform::platform().own_pages()).expect("a constant"),
+        _ => Url::parse(platform::platform().own_pages()).expect("a constant"),
     }
+}
+
+/// D254: on macOS 15 a page asked for at the same time as others can be left
+/// for good before it begins, and its window is blank (D246). So a while after
+/// the launch, one that has not begun has its process ended, without which
+/// WebKit does not start it afresh, and is asked for again. Nothing where that
+/// does not happen.
+///
+/// Where it goes is worked out here and not asked of the webview: one that has
+/// never begun has no address, and wry panics on that.
+pub fn ask_again(app: &AppHandle) {
+    let p = platform::platform();
+    if !p.pages_can_hang() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let home = home(app.config().build.dev_url.as_ref(), tauri::is_dev());
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_secs(2));
+            let late = not_begun(&app.state::<Begun>().0.lock().unwrap());
+            if late.is_empty() {
+                return;
+            }
+            for (label, page) in late {
+                let Some(w) = app.get_webview_window(label) else {
+                    continue;
+                };
+                eprintln!("pages: {label}'s has not begun; asking for it again");
+                p.end_page(&w);
+                if let Err(e) = w.navigate(page_at(&home, page)) {
+                    eprintln!("pages: {label}'s could not be asked for: {e}");
+                }
+            }
+        }
+    });
+}
+
+/// Of the windows there are from the launch on, those whose page has not begun,
+/// with the page.
+fn not_begun(begun: &BTreeSet<String>) -> Vec<(&'static str, &'static str)> {
+    let classic = wm::CLASSIC.map(|id| (wm::label_of(id), wm::entry_of(id)));
+    std::iter::once(("library", "index.html"))
+        .chain(classic)
+        .filter(|(label, _)| !begun.contains(*label))
+        .collect()
+}
+
+fn page_at(home: &Url, page: &str) -> Url {
+    home.join(page).expect("one of ours")
 }
 
 /// What Tauri is answered when `window` is sent to an address.
@@ -130,6 +204,40 @@ mod tests {
         ] {
             assert!(!own(to, home), "{to} at {home}");
         }
+    }
+
+    #[test]
+    fn a_page_is_asked_for_again_at_its_own_address() {
+        for home in [WINDOWS, LINUX, DEV] {
+            let at = Url::parse(home).unwrap();
+            for (_, page) in not_begun(&BTreeSet::new()) {
+                let to = page_at(&at, page);
+                assert_eq!(to.as_str(), format!("{home}/{page}"));
+                assert!(is_own_page(&to, &at), "{to}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_page_that_has_not_begun_is_asked_for_again() {
+        let late = |begun: &[&str]| -> Vec<&str> {
+            let begun = begun.iter().map(|l| l.to_string()).collect();
+            not_begun(&begun).into_iter().map(|(l, _)| l).collect()
+        };
+        assert_eq!(late(&[]), ["library", "main", "eq", "playlist"]);
+        assert_eq!(late(&["library", "eq", "video"]), ["main", "playlist"]);
+        assert!(late(&["library", "main", "eq", "playlist"]).is_empty());
+    }
+
+    /// The library's is the one page the config names, by naming none.
+    #[test]
+    fn the_librarys_page_is_the_one_a_window_has_by_default() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = conf["app"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["label"], "library");
+        assert!(windows[0]["url"].is_null());
     }
 
     #[test]

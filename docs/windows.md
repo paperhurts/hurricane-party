@@ -110,6 +110,8 @@ Expect to fight jitter. `set_position` on every mousemove can lag behind the cur
 
 Every window can be on a different monitor at a different scale factor. Snap math must happen in **physical pixels**, consistently. Mixing logical and physical coordinates here produces snapping that works on one monitor and is off by 40% on the other. Pick physical, convert at the boundaries, write it down.
 
+On a Mac the one unit is the **point** (D247): macOS has one space over every display and places windows in it, so a display is read into points as it comes in and nothing after that has a scale.
+
 ### 5. Non-rectangular windows (`REGION.TXT`)
 
 Some skins define non-rectangular shapes. Defer this entirely to v0.5+ and treat it as best-effort. Options are transparent windows with per-pixel hit-testing, or `SetWindowRgn` on Windows. Most skins' main windows are rectangular; ship without it. *Still unbuilt*: the `.wsz` importer does not read `REGION.TXT`, and a classic skin wears as rectangles (D110).

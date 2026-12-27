@@ -203,7 +203,8 @@ pub enum Event {
 
 /// Every window a client could put something on, and the bond graph between
 /// the classic three (#181). Physical pixels, the app's own convention, so a
-/// client compositing against these never guesses a scale factor.
+/// client compositing against these never guesses a scale factor. On a Mac,
+/// points (D247), which is what a window is placed in there.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LayoutInfo {
     pub windows: Vec<WindowRect>,

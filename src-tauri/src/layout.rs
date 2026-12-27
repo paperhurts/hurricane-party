@@ -3,8 +3,8 @@
 //! A program outside the player (Cap'n Capy first, D147; an overlay; an LED
 //! rig that wants to know where the screen's windows sit) asks `layout` once
 //! and then hears `layout_changed`. Both carry the same thing: every window a
-//! companion could stand on, in physical pixels, and the bond graph between
-//! the classic three.
+//! companion could stand on, in physical pixels (points on a Mac, D247), and
+//! the bond graph between the classic three.
 //!
 //! **Visibility comes from the OS, not from this app's bookkeeping** (D58):
 //! what a window reports is what is on screen. That means window getters,
@@ -17,6 +17,7 @@
 
 use crate::bond::{Layout, WindowGraph, WindowId};
 use crate::control::Broadcaster;
+use crate::platform;
 use crate::wm::{self, Wm};
 use hp_control::{BondRect, Event, LayoutInfo, WindowRect};
 use std::collections::BTreeSet;
@@ -110,8 +111,7 @@ pub fn current(app: &AppHandle) -> LayoutInfo {
         .iter()
         .filter_map(|label| {
             let w = app.get_webview_window(label)?;
-            let pos = w.outer_position().ok()?;
-            let size = w.outer_size().ok()?;
+            let (pos, size) = platform::outer_rect_of(&w)?;
             Some(Decorated {
                 id: (*label).into(),
                 x: pos.x,
