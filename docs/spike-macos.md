@@ -147,6 +147,7 @@ And with them:
 ### Files, downloads and the system
 
 - **Not written for a Mac yet:** watching the library folders, a file still being copied, and drives that come and go. Ending a download's whole process tree and free space are (D264), and so is opening a folder.
+- **Killing a parent before its children can end the player (measured).** A Mac counts such a child's end against the player's process group, and with anything in the group stopped at that moment tells all of it to hang up. So children go first (D264). It shows only in what launchd starts, an app opened from Finder or a step on GitHub's Macs, and never from a terminal: `kern_proc.c` in Apple's xnu source, `fixjobc` and `orphanpg`, and [the same fault in .NET](https://github.com/dotnet/runtime/pull/135624).
 - **The pipe's socket** belongs at `~/Library/Caches/hurricane-party.sock`, where `docs/control-api.md` already says it is.
 - **SQLite needs `checkpoint_fullfsync`** for the job queue to survive a power cut as it does elsewhere. It is on (D264).
 - **The browser list for cookies was empty**: its folders are elsewhere. Firefox needs no password and is in it; Chrome and its kin ask for the Keychain's, and are not (D266).

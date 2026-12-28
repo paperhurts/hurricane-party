@@ -444,6 +444,22 @@ impl WindowPlatform for MacPlatform {
         Some(Box::new(awake::Awake::new(why)))
     }
 
+    /// A Mac sends this to a whole process group by a miscount (`procs`), and
+    /// a program that has not said otherwise is ended by it. `end_all` keeps
+    /// to an order that does not lead there; a yt-dlp that dies by itself and
+    /// leaves an ffmpeg behind does not. Only in launchd's session, where an
+    /// app opened from Finder is: from a terminal there is no miscount, and
+    /// closing the terminal is to end the player.
+    fn never_hang_up(&self) {
+        // SAFETY: two numbers asked for, and no code of ours runs for the
+        // signal.
+        unsafe {
+            if libc::getsid(0) == libc::getsid(1) {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
+        }
+    }
+
     fn spawn_quiet(&self, exe: &Path, args: &[&str]) -> std::io::Result<Child> {
         StubPlatform.spawn_quiet(exe, args)
     }

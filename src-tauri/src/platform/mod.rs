@@ -358,6 +358,12 @@ pub trait WindowPlatform: Send + Sync {
         None
     }
 
+    /// Take no notice of being told to hang up where a Mac may say so by
+    /// mistake (D264), and nor do the programs started from here on. Before
+    /// the first of them. Nothing on Windows, which has no such signal, nor
+    /// on Linux.
+    fn never_hang_up(&self) {}
+
     /// Start a program of our own with no console window and nothing on its
     /// standard streams (#192, D157: Cap'n Capy). Here for the reason
     /// `hold_tree` is: without the flag, a console program started from a GUI
