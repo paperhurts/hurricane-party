@@ -14,6 +14,7 @@ mod library;
 mod localimport;
 mod media_keys;
 mod media_server;
+mod mp4;
 mod one_player;
 mod packs;
 mod pages;

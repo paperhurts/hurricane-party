@@ -17,6 +17,7 @@
 
 use crate::db::{self, Db, DbError};
 use crate::drives::{self, Presence};
+use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::prelude::ItemKey;
 use lofty::probe::Probe;
@@ -230,16 +231,26 @@ fn read_tags(path: &Path) -> io::Result<Tags> {
 
 fn tags_of(file: impl Read + Seek, path: &Path) -> io::Result<Tags> {
     let failed = Cell::new(false);
-    let file = Heard {
+    let mut file = Heard {
         file,
         failed: &failed,
     };
-    let mut probe = Probe::new(BufReader::new(file));
     // By its extension, as `Probe::open` has it.
-    if let Some(kind) = FileType::from_path(path) {
-        probe = probe.set_file_type(kind);
+    let kind = FileType::from_path(path);
+    let mut read = |options| {
+        file.rewind()?;
+        let mut probe = Probe::new(BufReader::new(&mut file)).options(options);
+        if let Some(kind) = kind {
+            probe = probe.set_file_type(kind);
+        }
+        probe.read()
+    };
+    let mut tagged = read(ParseOptions::new());
+    // A film with no sound is refused for having no length of one to read
+    // (D270), and its title with it. Asked for the tags alone, it gives them.
+    if tagged.is_err() && kind == Some(FileType::Mp4) {
+        tagged = read(ParseOptions::new().read_properties(false));
     }
-    let tagged = probe.read();
     if failed.get() {
         return Err(io::Error::other("the disk would not read it"));
     }
@@ -1140,6 +1151,54 @@ mod tests {
         assert_eq!(row, "Some Old Rip");
         assert!(t.artist.is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A film with no sound has a title like any other (D270). It was refused
+    /// with the length of a sound it does not have, and went by its name.
+    #[test]
+    fn a_film_with_no_sound_keeps_its_title() {
+        let film = crate::mp4::tests::mp4(&[b"vide"], "Beach");
+        let says = tags_of(io::Cursor::new(film.clone()), Path::new("clip-1.mp4")).unwrap();
+        assert_eq!(says.title.as_deref(), Some("Beach"));
+        assert!(says.duration_s.is_none() && says.bitrate_kbps.is_none());
+        // A drive that goes at any point on the way is still told from a film
+        // with no title, the second asking included (D218).
+        let mut answers: Vec<_> = (0..200_000)
+            .step_by(499)
+            .map(|left| {
+                let film = Stops {
+                    file: io::Cursor::new(film.clone()),
+                    left,
+                };
+                tags_of(film, Path::new("clip-1.mp4"))
+                    .ok()
+                    .map(|says| says.title)
+            })
+            .collect();
+        answers.dedup();
+        assert_eq!(answers, [None, Some(Some("Beach".to_string()))]);
+    }
+
+    /// A file on a drive that gives up `left` bytes in all and then none.
+    struct Stops {
+        file: io::Cursor<Vec<u8>>,
+        left: usize,
+    }
+    impl Read for Stops {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left == 0 {
+                return Err(io::Error::other("the device is not ready"));
+            }
+            let most = buf.len().min(self.left);
+            let got = self.file.read(&mut buf[..most])?;
+            self.left -= got;
+            Ok(got)
+        }
+    }
+    impl Seek for Stops {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
     }
 
     /// A file the disk stops giving up part way. The stand-in answers as a
