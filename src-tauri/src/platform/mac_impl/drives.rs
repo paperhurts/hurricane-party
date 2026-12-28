@@ -307,9 +307,9 @@ mod tests {
         format!("{kind} from {from}, mounted with {mounted:02X?}, probed {probed:02X?}")
     }
 
-    /// A stick and a copy of it, both in: macOS mounts the second with a
-    /// random UUID, every time and on every macOS. It is the same as what a
-    /// stick put straight back is given on macOS 15, with no luck needed.
+    /// A stick and a copy of it, both in: macOS 26 mounts the second with a
+    /// random UUID every time, as macOS 15 does a stick put straight back. A
+    /// macOS that does not would pass this without `probed` being asked.
     #[test]
     fn a_fat_stick_keeps_its_id_when_macos_mounts_it_with_another() {
         let stick = Stick::new("fat", "MS-DOS FAT32");
