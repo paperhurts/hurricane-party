@@ -5,7 +5,8 @@
 //! a Cancel or a quit (D117, D221), it does not, and nothing else ever does.
 //! A cookie read leaves more than space: the copy of the browser's cookie
 //! database it was reading. So each yt-dlp is given a folder of its own for
-//! its temp folder, and the folder goes when it has gone.
+//! its temp folder, and the folder goes when it has gone. On a Mac yt-dlp is a
+//! folder and unpacks nothing (D262); its temp folder there is for the cookies.
 //!
 //! The folders are in the app's own cache folder and not in the system's temp
 //! folder: on Linux anyone may write there, and a name another user can guess

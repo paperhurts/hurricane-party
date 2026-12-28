@@ -187,7 +187,7 @@ jobs:
       - name: Stub the sidecars so tauri-build can run
         run: |
           mkdir -p src-tauri/binaries
-          for t in yt-dlp deno ffmpeg; do : > "src-tauri/binaries/$t-aarch64-apple-darwin"; done
+          for t in deno ffmpeg; do : > "src-tauri/binaries/$t-aarch64-apple-darwin"; done
 
       - name: Rust toolchain (pinned by rust-toolchain.toml)
         run: |

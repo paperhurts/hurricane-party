@@ -140,23 +140,26 @@ And with them:
 - **Files it cannot play were called missing.** Main and the video window said the file was moved or deleted, and offered to take it out of the library. On a Mac that would be said of files that are fine. Now the disk is asked first (D259).
 - **An AV1 video can fail without an error (measured on the owner's M1)**: a WebM opens and never starts, and an MP4 with chapters plays its sound with no picture (D259).
 - **A track played and paused while Main is out of sight starts by itself when Main is back (measured)**, [WebKit bug 325646](https://bugs.webkit.org/show_bug.cgi?id=325646) (D261).
+- **Every dropdown closed as it opened (measured).** WebKit on a Mac gives a pressed button no focus and takes it from what has it, and the list closes when its control loses it. The press now keeps the focus where the list put it (`src/lib/Dropdown.svelte`, D240). Anything else that waits for a clicked button to have the focus will wait in vain here.
 - **`window.prompt()` does nothing in this web view**, so no playlist can be made by hand. It needs a dialog of our own, which could serve all three systems.
 - **The media keys:** WebKit answers play and pause by itself, and next and previous do nothing without us, so the pages pass them all to the router (D260). From macOS 27.3 a covered or minimised player may lose them ten seconds after a pause ([WebKit bug 336598](https://bugs.webkit.org/show_bug.cgi?id=336598), reported on iOS), so the app may have to take the keys itself, as on Windows (D231).
-- **Nothing keeps the Mac awake** through a night of downloads. macOS has an activity call for that. While music plays, macOS's own audio service should do it.
+- **Nothing kept the Mac awake** through a night of downloads. macOS has an activity call for that, held now while one runs and for the first half hour of a wait for the connection (D264). While music plays, macOS's own audio service should do it.
 
 ### Files, downloads and the system
 
-- **Not written for a Mac yet:** ending a download's whole process tree, watching the library folders, a file still being copied, free space (the footer says the drive is not there), drives that come and go, and opening a folder.
+- **Not written for a Mac yet:** watching the library folders, a file still being copied, and drives that come and go. Ending a download's whole process tree and free space are (D264), and so is opening a folder.
+- **Killing a parent before its children can end the player (measured).** A Mac counts such a child's end against the player's process group, and with anything in the group stopped at that moment tells all of it to hang up. So children go first (D264). It shows only in what launchd starts, an app opened from Finder or a step on GitHub's Macs, and never from a terminal: `kern_proc.c` in Apple's xnu source, `fixjobc` and `orphanpg`, and [the same fault in .NET](https://github.com/dotnet/runtime/pull/135624).
 - **The pipe's socket** belongs at `~/Library/Caches/hurricane-party.sock`, where `docs/control-api.md` already says it is.
-- **SQLite needs `checkpoint_fullfsync`** for the job queue to survive a power cut as it does elsewhere.
-- **The browser list for cookies is empty**: its folders are elsewhere. Firefox needs no password; Chrome and its kin ask for the Keychain's.
+- **SQLite needs `checkpoint_fullfsync`** for the job queue to survive a power cut as it does elsewhere. It is on (D264).
+- **The browser list for cookies was empty**: its folders are elsewhere. Firefox needs no password and is in it; Chrome and its kin ask for the Keychain's, and are not (D266).
+- **A stick gets a second file beside each one (measured)**, `._` and the name of the first, which a scan and the lookup of a download took for the real one (D265).
 - **The companion** does not pass clippy (his mouse code is unused where he has no window) and needs a window of his own, an `NSPanel`.
 
 ### The download
 
 - **Apple silicon only.** macOS 27 is the last with Rosetta. By estimate 80 to 95 MB, depending on whose ffmpeg, against 139 for Windows.
-- **yt-dlp as its folder build**, cut to one architecture. The single file unpacks itself on every run, and some people report 5 to 45 seconds each time.
-- **deno** keeps its maker's own signature. **ffmpeg** has no Mac build from where ours comes from (D133), so its source is a decision.
+- **yt-dlp as its folder build (measured)**, cut to one architecture. The single file unpacks itself on every run, and some people report 5 to 45 seconds each time (D262).
+- **deno** keeps its maker's own signature. **ffmpeg** has no Mac build from where ours comes from (D133), so it is Jellyfin's (D262).
 - **A `.dmg`, signed, notarised and stapled**, by a script of this repo's own: tauri signs every sidecar with the app's own rights and does not notarise the `.dmg`. Stapled, it opens on a Mac with no internet, which is what this app is for.
 - **The signing certificate stays out of the jobs that build**, as the publishing token does now.
 
@@ -178,7 +181,7 @@ What GitHub's Macs cannot answer. By hand, with a real trackpad and mouse (D43).
 ## The owner's to decide, before the port is planned
 
 1. **Which Macs.** Apple silicon only, and macOS 15 and newer: the oldest GitHub still has to test on. (Recommended.) From 26 on only, the blank windows at the start and the soft 2x chrome would not be ours to get round.
-2. **What it downloads.** H.264 up to 1080p, which every Mac plays; the best that is not AV1, which adds VP9 (it played in MP4 on all three, at 720p); or the best of any kind, as now, which is often AV1 and then plays only from the M3 on. (Recommended: the best that is not AV1, and a choice in Settings for the rest.)
-3. **Whose ffmpeg.** yt-dlp's team makes none for a Mac (D133). Jellyfin's is ready-made and kept up (GPLv3); one built here is ours to keep up.
+2. ~~**What it downloads.**~~ The best that is not AV1, or AV1 where the chip decodes it (D263). The choice in Settings was not built, and is still there to ask for. It was: H.264 up to 1080p, which every Mac plays; the best that is not AV1, which adds VP9 (it played in MP4 on all three, at 720p); or the best of any kind, as now, which is often AV1 and then plays only from the M3 on. (Recommended: the best that is not AV1, and a choice in Settings for the rest.)
+3. ~~**Whose ffmpeg.**~~ Jellyfin's (D262). It was: yt-dlp's team makes none for a Mac (D133). Jellyfin's is ready-made and kept up (GPLv3); one built here is ours to keep up.
 4. **One release or two.** Whether a Mac build that fails holds back Windows and Linux too, as Linux's does now (D239).
 5. ~~**The mini-player on other Spaces**, and over apps in full screen: whether it follows.~~ It does not (D249).

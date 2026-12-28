@@ -223,6 +223,8 @@ struct Seen {
     /// How often in a row each download got no answer beside another one
     /// getting one (`BESIDE`).
     passed_over: HashMap<i64, u32>,
+    /// When there was last a connection, as far as the queue has seen.
+    there: i64,
 }
 
 /// What a download that got no answer has run into. The number is how many
@@ -259,6 +261,7 @@ impl Network {
     /// what was counted.
     fn answered(&self, by: Option<i64>, now: i64) {
         let mut seen = self.0.lock().unwrap();
+        seen.there = now;
         seen.answers.retain(|_, then| beside(*then, now));
         seen.answers.insert(by, now);
         seen.silent = 0;
@@ -280,6 +283,11 @@ impl Network {
         seen.answers.clear();
         seen.unmatched.clear();
         seen.passed_over.clear();
+    }
+
+    /// A run has ended that had a connection, whatever else became of it.
+    fn was_there(&self, now: i64) {
+        self.0.lock().unwrap().there = now;
     }
 
     /// A new download has the id a cancelled one had.
@@ -893,6 +901,31 @@ fn finish(conn: &Connection, id: i64) -> Result<(), DbError> {
 /// of its downloads tries again (D141, D222).
 pub const OFFLINE_RETRY_SECS: i64 = 60;
 
+/// How long an idle computer is kept awake for a queue that only waits for a
+/// connection, from when there last was one (D264).
+const AWAKE_OFFLINE_SECS: i64 = 30 * 60;
+
+/// Whether to keep an idle computer awake for the queue while nothing in it
+/// runs (D264). A router that starts again at night is back in minutes, and a
+/// computer that had gone to sleep by then would try nothing more until
+/// somebody woke it. A storm's cut lasts hours, and through one of those a
+/// laptop would run its battery down for nothing. A download that waits for
+/// its folder keeps nothing awake: only a person brings a drive back. One
+/// whose folder is only slow to answer has no words on it yet, and does.
+fn worth_staying_awake(conn: &Connection, network: &Network, now: i64) -> bool {
+    let there = network.0.lock().unwrap().there;
+    (0..AWAKE_OFFLINE_SECS).contains(&(now - there))
+        && conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM jobs
+                                WHERE status = 'queued'
+                                  AND (not_before IS NOT NULL OR error IS NULL))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+}
+
 /// The words on a download that is waiting for the connection to come back.
 pub const OFFLINE_WAIT: &str =
     "No connection. It tries again every minute until there is one, and carries on from where it stopped.";
@@ -1044,6 +1077,7 @@ fn came_to_nothing(
         // the connection, so a queue that rests for one goes on. A yt-dlp
         // that a stop ended has said nothing, and its row takes no failure.
         if fail(conn, id, &e.to_string())? && matches!(e, pipeline::PipelineError::YtDlp { .. }) {
+            runner.network.was_there(db::now());
             lift(conn)?;
         }
         Ok(())
@@ -1071,6 +1105,7 @@ fn no_answer(
         )
         .unwrap_or((true, false));
     if had_bytes {
+        network.was_there(db::now());
         network.dropped();
         return hold_offline(conn, id, 1);
     }
@@ -1583,7 +1618,7 @@ fn leftovers(root: &Path, video_id: &str) -> Vec<Leftover> {
         .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
+        .filter(|e| e.file_type().is_file() && !crate::localimport::is_macs_own(e.path()))
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let (_, after) = name.split_once(&marker)?;
@@ -1911,6 +1946,7 @@ async fn run_one(app: AppHandle, job: Job) {
     let db = app.state::<Db>();
     match result {
         Ok(track) => {
+            app.state::<RunnerHandle>().network.was_there(db::now());
             let default_root = pipeline::default_root(&app).ok();
             if let Err(e) = drives::drop_wrong_mark(&db, &track.root) {
                 eprintln!("job {}: couldn't check its folder's drive: {e}", job.id);
@@ -1992,6 +2028,26 @@ fn said(round: &HashMap<String, bool>, presence: &Presence, dir: &Path) -> Optio
     answered.or_else(|| presence.out(&dir).then_some(false))
 }
 
+/// A run that has started, for the runner's count of them. Dropped when the
+/// run is over, by a panic too, or its slot would be taken and the computer
+/// kept awake (D264) until the app is closed.
+struct Slot {
+    id: i64,
+    active: Arc<AtomicUsize>,
+    in_flight: Arc<Holds>,
+    notify: Arc<Notify>,
+    awake: Option<Arc<dyn Send + Sync>>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.in_flight.run_returns(self.id);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        self.awake = None; // before the loop looks who has one
+        self.notify.notify_one(); // a slot freed
+    }
+}
+
 /// The runner loop. One task, spawning up to `concurrency` jobs at a time.
 pub fn spawn_runner(app: AppHandle) {
     let handle = app.state::<RunnerHandle>();
@@ -2001,6 +2057,11 @@ pub fn spawn_runner(app: AppHandle) {
     let asking = Arc::new(Asking::default());
 
     tauri::async_runtime::spawn(async move {
+        // What keeps an idle computer awake (D264). Each run has a hold of
+        // it and the loop has one, which it lets go of only when no run has
+        // and none is about to start: in the moment between two, a Mac long
+        // left alone would go to sleep.
+        let mut awake: Option<Arc<dyn Send + Sync>> = None;
         loop {
             let limit = {
                 let db = app.state::<Db>();
@@ -2031,6 +2092,16 @@ pub fn spawn_runner(app: AppHandle) {
                 }
             };
 
+            let runs = awake.as_ref().is_some_and(|a| Arc::strong_count(a) > 1);
+            if awake.is_some() && !runs && !matches!(claimed, Claim::Job(_)) {
+                let db = app.state::<Db>();
+                let conn = db.0.lock().unwrap();
+                let network = &app.state::<RunnerHandle>().network;
+                if !worth_staying_awake(&conn, network, db::now()) {
+                    awake = None;
+                }
+            }
+
             match claimed {
                 Claim::Waiting => {
                     let _ = app.emit("jobs-changed", ());
@@ -2046,16 +2117,22 @@ pub fn spawn_runner(app: AppHandle) {
                     let job = *job;
                     active.fetch_add(1, Ordering::SeqCst);
                     in_flight.run_starts(job.id);
+                    if awake.is_none() {
+                        awake = crate::platform::platform()
+                            .keep_awake("Downloading")
+                            .map(Arc::from);
+                    }
+                    let slot = Slot {
+                        id: job.id,
+                        active: active.clone(),
+                        in_flight: in_flight.clone(),
+                        notify: notify.clone(),
+                        awake: awake.clone(),
+                    };
                     let app2 = app.clone();
-                    let active2 = active.clone();
-                    let notify2 = notify.clone();
-                    let in_flight2 = in_flight.clone();
                     tauri::async_runtime::spawn(async move {
-                        let id = job.id;
+                        let _slot = slot;
                         run_one(app2, job).await;
-                        in_flight2.run_returns(id);
-                        active2.fetch_sub(1, Ordering::SeqCst);
-                        notify2.notify_one(); // a slot freed
                     });
                 }
                 Claim::Empty => {
@@ -2176,6 +2253,7 @@ mod tests {
         for then in seen.unmatched.values_mut() {
             *then -= secs;
         }
+        seen.there -= secs;
     }
 
     /// The queue's minute goes by.
@@ -2199,6 +2277,72 @@ mod tests {
         conn.execute("DELETE FROM jobs WHERE id > 1000", [])
             .unwrap();
         conn
+    }
+
+    /// A run that panics gives its slot back all the same, wakes the runner,
+    /// and lets go of what kept the computer awake.
+    #[tokio::test]
+    async fn a_run_that_panics_gives_its_slot_back() {
+        let runner = RunnerHandle::default();
+        let awake: Arc<dyn Send + Sync> = Arc::new(());
+        runner.active.fetch_add(1, Ordering::SeqCst);
+        runner.in_flight.run_starts(7);
+        let slot = Slot {
+            id: 7,
+            active: runner.active.clone(),
+            in_flight: runner.in_flight.clone(),
+            notify: runner.notify.clone(),
+            awake: Some(awake.clone()),
+        };
+        let run = tokio::spawn(async move {
+            let _slot = slot;
+            panic!("on purpose, for a test");
+        });
+        assert!(run.await.is_err());
+        assert_eq!(runner.active.load(Ordering::SeqCst), 0);
+        assert_eq!(runner.in_flight.busy(), Some(HashSet::new()));
+        assert_eq!(Arc::strong_count(&awake), 1);
+        let told = std::time::Duration::from_secs(5);
+        tokio::time::timeout(told, runner.notify.notified())
+            .await
+            .expect("the runner was not told");
+    }
+
+    /// D264: a queue that waits for a connection keeps the computer awake for
+    /// half an hour from when there last was one, and no failed try makes
+    /// that longer. One that waits for its folder keeps nothing awake, and
+    /// nor does one that never had a connection, or an empty one.
+    #[test]
+    fn a_short_loss_of_the_connection_does_not_let_the_computer_sleep() {
+        let here = std::env::temp_dir();
+        let conn = queue_of(20, &here);
+        let runner = RunnerHandle::default();
+        let awake = || worth_staying_awake(&conn, &runner.network, db::now());
+        let none = |_| false;
+        assert!(turn(&conn, &runner, &here, none).is_some());
+        assert!(!awake(), "there was none since the app opened");
+        runner.network.answered(None, db::now());
+        for minute in 0..29 {
+            assert!(awake(), "after {minute} minutes");
+            pass(&conn, &runner.network, 60);
+            turn(&conn, &runner, &here, none);
+        }
+        pass(&conn, &runner.network, 61);
+        assert!(!awake(), "half an hour is over");
+        runner.network.was_there(db::now());
+        assert!(awake(), "it was back, and went again");
+        conn.execute("UPDATE jobs SET not_before = NULL, error = NULL", [])
+            .unwrap();
+        assert!(awake(), "their folder has not said yet");
+        conn.execute("UPDATE jobs SET error = ?1", [waiting_for(&here)])
+            .unwrap();
+        assert!(!awake(), "their folder is not there");
+        conn.execute("UPDATE jobs SET error = NULL", []).unwrap();
+        runner.network.was_there(db::now() + 86_400);
+        assert!(!awake(), "the clock was set back a day");
+        runner.network.was_there(db::now());
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        assert!(!awake(), "nothing waits");
     }
 
     /// Every job the runner would start now, one after another.
@@ -3308,8 +3452,16 @@ mod tests {
             ("Song [abc123].mp4", 11),
             ("Song [abc123].jpg", 1),
             ("Other [zzz999].f137.mp4", 5),
+            // A Mac's own, on a stick (D265).
+            ("._Song [abc123].f137.mp4", 4),
+            ("._Song [abc123].mp4.part", 4),
         ] {
-            std::fs::write(dir.join(name), vec![0u8; len]).unwrap();
+            let bytes = if name.starts_with("._") {
+                crate::localimport::APPLE_DOUBLE.to_vec()
+            } else {
+                vec![0u8; len]
+            };
+            std::fs::write(dir.join(name), bytes).unwrap();
         }
         let mut got: Vec<(String, u64)> = leftovers(&root, "abc123")
             .into_iter()

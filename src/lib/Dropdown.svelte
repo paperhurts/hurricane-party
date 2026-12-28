@@ -108,6 +108,9 @@
     heard = true;
     window.addEventListener("mouseup", () => setTimeout(() => (heard = false)), { once: true, capture: true });
     control.focus({ preventScroll: true });
+    // And it stays here. WebKit on a Mac gives a pressed button no focus and
+    // takes it from what has it, which closed the list as it opened.
+    e.preventDefault();
     if (open) open = false;
     else show();
     pressed = open;

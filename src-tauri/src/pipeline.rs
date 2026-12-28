@@ -464,7 +464,7 @@ fn bundled(name: &str) -> Option<PathBuf> {
 ///
 /// An allowlist because the value reaches argv: nothing a person picks goes
 /// near yt-dlp's flag surface, which is the same rule `validate_url` keeps
-/// about `--exec`. Safari is macOS-only and left out.
+/// about `--exec`. Safari is left out (D266).
 pub const BROWSERS: [&str; 7] = [
     "firefox", "brave", "chrome", "chromium", "edge", "opera", "vivaldi",
 ];
@@ -631,8 +631,9 @@ fn firefox_profiles(on: &Browsers) -> Vec<CookieSource> {
 /// Where Firefox keeps its profiles: `%APPDATA%\Mozilla\Firefox` on Windows;
 /// on Linux (#187) wherever the install put them, which on Ubuntu is the
 /// snap's folder, then Flatpak's, the classic `~/.mozilla`, and newer
-/// Firefox's XDG folder. Read from the environment, so neither platform
-/// needs a `cfg`: each lacks the other's variable.
+/// Firefox's XDG folder; and the one it has on a Mac (D266). Read from the
+/// environment, so no platform needs a `cfg`: Windows and the others lack each
+/// other's variable, and a folder that is not there has no profiles.
 fn firefox_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -644,6 +645,7 @@ fn firefox_roots() -> Vec<PathBuf> {
             "snap/firefox/common/.mozilla/firefox",
             ".var/app/org.mozilla.firefox/.mozilla/firefox",
             ".config/mozilla/firefox",
+            "Library/Application Support/Firefox",
         ] {
             out.push(rel.split('/').fold(home.clone(), |p, part| p.join(part)));
         }
@@ -1286,11 +1288,14 @@ fn start_ytdlp(
             .inspect_err(|e| eprintln!("yt-dlp unpacks into the system's temp folder: {e}"))
             .ok()
     });
-    let mut command = app
-        .shell()
-        .sidecar("yt-dlp")
-        .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?
-        .args(args);
+    let shell = app.shell();
+    let mut command = match crate::platform::platform().ytdlp() {
+        Some(program) => shell.command(program),
+        None => shell
+            .sidecar("yt-dlp")
+            .map_err(|e| PipelineError::Sidecar(format!("yt-dlp sidecar missing: {e}")))?,
+    }
+    .args(args);
     if let Some(unpacked) = &unpacked {
         command = command.envs(unpacked::TEMP_NAMES.map(|name| (name, unpacked.path())));
     }
@@ -1858,6 +1863,23 @@ fn parse_progress(line: &str) -> Option<ProgressLine> {
     ))
 }
 
+/// What yt-dlp is asked for (`-f`) for a video: the best picture and the best
+/// sound, or the best file that has both.
+///
+/// Where this computer has no picture for some codecs (D263), the best that is
+/// in none of them comes first. What was asked for before stays at the end,
+/// for a site that has nothing else: its sound plays, and the file is good on
+/// another computer. A format that does not say its codec is kept, by the `?`.
+fn video_formats(cannot_show: &[&str]) -> String {
+    const BEST: &str = "bv*+ba/b";
+    if cannot_show.is_empty() {
+        return BEST.into();
+    }
+    let names = cannot_show.join("|").replace('.', r"\.");
+    let shown = format!("[vcodec!~=?'(?i)^({names})']");
+    format!("bv*{shown}+ba/b{shown}/{BEST}")
+}
+
 /// Phase 2 — fetch the best audio stream to a deterministic path.
 async fn download_media(
     app: &AppHandle,
@@ -1896,7 +1918,7 @@ async fn download_media(
         if want_video {
             // D3: one download. The MP3, if ever wanted, is derived from this
             // file locally rather than fetched a second time.
-            "bv*+ba/b".to_string()
+            video_formats(crate::platform::platform().cannot_show())
         } else {
             // Audio-only request: architecture.md sanctions skipping video
             // entirely rather than pulling a stream we'd immediately discard.
@@ -2320,6 +2342,7 @@ fn older_picture(site: &Path, id: &str, added: i64) -> Option<PathBuf> {
         let text = |s: Option<&std::ffi::OsStr>| s.and_then(|s| s.to_str()).map(str::to_string);
         text(p.extension()).is_some_and(|x| COVERS.contains(&x.to_ascii_lowercase().as_str()))
             && text(p.file_stem()).is_some_and(|stem| stem.ends_with(&marker))
+            && !crate::localimport::is_macs_own(p)
             && holds_something(p)
             && !written_since(p, added)
     })
@@ -2472,7 +2495,10 @@ fn is_media_ext(p: &Path) -> bool {
 /// "downloaded file" turns out to be a JPEG.
 fn carries(p: &Path, marker: &str) -> bool {
     let stem = p.file_stem().and_then(|s| s.to_str());
-    is_media_ext(p) && !is_scratch(p) && stem.is_some_and(|stem| stem.ends_with(marker))
+    is_media_ext(p)
+        && !is_scratch(p)
+        && stem.is_some_and(|stem| stem.ends_with(marker))
+        && !crate::localimport::is_macs_own(p)
 }
 
 /// `foo.part.mp3` is a transcode in flight, not a finished track.
@@ -3745,6 +3771,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// D265: on a stick a Mac writes `._Clip [abc123].mp4` beside the video,
+    /// four kilobytes with the same `[id]`, and it can be listed first. In
+    /// both orders it is made in, no lookup takes it for the download, nor for
+    /// a second one that leaves the first untold.
+    #[test]
+    fn what_a_mac_writes_beside_a_download_is_not_the_download() {
+        use crate::localimport::APPLE_DOUBLE;
+        let root = std::env::temp_dir().join("hp-d265-lookup");
+        let dir = root.join("youtube");
+        for twin_first in [true, false] {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&dir).unwrap();
+            let put = |name: &str| {
+                let real = dir.join(name);
+                let twin = dir.join(format!("._{name}"));
+                if twin_first {
+                    std::fs::write(&twin, APPLE_DOUBLE).unwrap();
+                }
+                std::fs::write(&real, b"a video or a song").unwrap();
+                std::fs::write(&twin, APPLE_DOUBLE).unwrap();
+                real
+            };
+            let (video, song) = (put("Clip [abc123].mp4"), put("Tune [def456].mp3"));
+            // yt-dlp keeps the dots a title begins with.
+            let dots = put("._. when the power goes [jkl012].mp4");
+            assert_eq!(find_video_by_id(&root, "abc123"), Some(video.clone()));
+            assert_eq!(sole_output(&root, "abc123", true), Some(video.clone()));
+            assert_eq!(downloaded_output(&root, "abc123", true), Some(video));
+            assert_eq!(find_by_id(&root, "def456"), Some(song.clone()));
+            assert_eq!(sole_output(&root, "def456", false), Some(song));
+            assert_eq!(sole_output(&root, "jkl012", true), Some(dots));
+        }
+        // Alone, it is no download at all, and no cover of a person's own.
+        std::fs::write(dir.join("._Solo [ghi789].mp4"), APPLE_DOUBLE).unwrap();
+        std::fs::write(dir.join("._Solo [ghi789].jpg"), APPLE_DOUBLE).unwrap();
+        assert_eq!(find_by_id(&root, "ghi789"), None);
+        let later = crate::db::now() + 60;
+        assert_eq!(older_picture(&dir, "ghi789", later), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D263: with every codec shown, what is asked for is what always was.
+    /// Without some, the best in the others comes first, and what was asked
+    /// for before is still the last thing tried.
+    #[test]
+    fn a_video_is_asked_for_in_a_codec_this_computer_shows() {
+        assert_eq!(video_formats(&[]), "bv*+ba/b");
+        assert_eq!(
+            video_formats(&["av01", "h.265"]),
+            r"bv*[vcodec!~=?'(?i)^(av01|h\.265)']+ba/b[vcodec!~=?'(?i)^(av01|h\.265)']/bv*+ba/b"
+        );
+    }
+
     /// Found by hand test: the video downloaded, then the job reported the
     /// MP3's path, because the general lookup prefers it. The row collided
     /// with the audio row and the MP4 never reached the library.
@@ -4898,7 +4977,10 @@ mod tests {
         let silent = "ERROR: / [download] Got error: HTTPConnectionPool(host='127.0.0.1', port=56389): Read timed out. (read timeout=2.0). Giving up after 2 retries";
         let stopped = "ERROR: / [download] Got error: HTTPConnectionPool(host='127.0.0.1', port=55280): Read timed out.. Giving up after 2 retries";
         let never = "ERROR: / [download] Got error: (<HTTPConnection(host='127.0.0.1', port=56395) at 0x1c2b01fab00>, 'Connection to 127.0.0.1 timed out. (connect timeout=2.0)'). Giving up after 2 retries";
-        for gone in [dns, refused, silent, stopped, never] {
+        // The first two as a Mac says them (2026-12-27).
+        let mac_dns = "ERROR: [generic] x: Unable to download webpage: HTTPConnection(host='no-such-host.invalid', port=80): Failed to resolve 'no-such-host.invalid' ([Errno 8] nodename nor servname provided, or not known) (caused by TransportError(\"HTTPConnection(host='no-such-host.invalid', port=80): Failed to resolve 'no-such-host.invalid' ([Errno 8] nodename nor servname provided, or not known)\"))";
+        let mac_refused = "ERROR: [generic] x: Unable to download webpage: HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 61] Connection refused (caused by TransportError(\"HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 61] Connection refused\"))";
+        for gone in [dns, refused, silent, stopped, never, mac_dns, mac_refused] {
             assert!(is_offline(gone), "{gone}");
         }
         assert!(!is_offline(forbidden));
