@@ -26,6 +26,7 @@
   import surfer from "./assets/capybara-surfing.png";
   import type { Choice } from "./lib/dropdown";
   import Dropdown from "./lib/Dropdown.svelte";
+  import NameBox from "./lib/NameBox.svelte";
 
   type Job = {
     id: number;
@@ -319,9 +320,9 @@
   let saveable = $derived(selectedList == null && (terms.length > 0 || kind !== "all" || sort !== "added"));
 
   /** Keep what the find bar is showing as a list that stays current, and show it. */
-  async function saveSmart() {
+  async function keepSearch() {
     const rule = ruleFromFind(search, kind, sort);
-    const name = prompt("Smart playlist name", nameFor(rule))?.trim();
+    const name = await nameBox.ask("Smart playlist name", nameFor(rule));
     if (!name) return;
     try {
       const id = await invoke<number>("create_smart_playlist", { name, rule });
@@ -958,6 +959,11 @@
   // "stopping downloads" further down.
   const onPress = firstPresses(window);
 
+  /** Where a new playlist is named (#187, D271). What asks for a name is behind
+   * `onPress`, so that no second click of a double-click lands in the box. */
+  let nameBox: NameBox;
+  const saveSmart = onPress(keepSearch);
+
   /**
    * Make downloads audio only: the way out a warning offers, or a job's own
    * button. Not run for the second click of a double-click (D215, `onPress`):
@@ -1284,21 +1290,31 @@
     refreshJobs();
   });
 
-  async function newList() {
-    const name = prompt("Playlist name")?.trim();
+  const newList = onPress(async () => {
+    const name = await nameBox.ask("Playlist name");
     if (!name) return;
-    await invoke("create_playlist", { name });
+    error = null;
+    try {
+      await invoke("create_playlist", { name });
+    } catch (e) {
+      error = String(e);
+    }
     refreshLibrary();
-  }
+  });
 
   /** From a row's "+" menu: make the list and put this track in it, one step. */
-  async function newListWith(mediaId: number) {
-    const name = prompt("Playlist name")?.trim();
+  const newListWith = onPress(async (mediaId: number) => {
+    const name = await nameBox.ask("Playlist name");
     if (!name) return;
-    const id = await invoke<number>("create_playlist", { name });
-    await invoke("add_to_playlist", { playlistId: id, mediaId });
+    error = null;
+    try {
+      const id = await invoke<number>("create_playlist", { name });
+      await invoke("add_to_playlist", { playlistId: id, mediaId });
+    } catch (e) {
+      error = String(e);
+    }
     refreshLibrary();
-  }
+  });
 
   // Reorder by dragging the grip. Pointer events rather than HTML5 drag and
   // drop: on Windows the webview's own drop handler eats HTML5 drags unless
@@ -1601,9 +1617,8 @@
     return [...shownIds, ...rest];
   }
 
-  async function addSelectionTo(listId: number, name: string) {
+  async function addSelectionTo(listId: number, name: string, ids = selectionInOrder()) {
     selMenu = false;
-    const ids = selectionInOrder();
     if (!ids.length) return;
     clearNotice();
     try {
@@ -1617,17 +1632,28 @@
   }
 
   /** New playlist… from the bar: named, then filled, in one step. */
-  async function newListWithSelection() {
+  const newListWithSelection = onPress(async () => {
     selMenu = false;
-    const name = prompt("Playlist name")?.trim();
+    // What is checked now. The library goes on while the box is open, and a
+    // track loses its check when its drive goes out, but not its place in a
+    // playlist (D143). One that has left the library would have them all
+    // refused.
+    const checked = selectionInOrder();
+    const name = await nameBox.ask("Playlist name");
     if (!name) return;
+    error = null;
+    const ids = checked.filter((id) => tracks.some((t) => t.id === id));
+    if (!ids.length) {
+      notice = "No playlist was made: the checked tracks have left the library.";
+      return;
+    }
     try {
       const id = await invoke<number>("create_playlist", { name });
-      await addSelectionTo(id, name);
+      await addSelectionTo(id, name, ids);
     } catch (e) {
       error = String(e);
     }
-  }
+  });
 
   /**
    * The one destructive action in the app, and it reads like one: a warning
@@ -2427,7 +2453,7 @@
                   {:else}
                     <div class="none">No playlists yet</div>
                   {/each}
-                  <button role="menuitem" class="new" onclick={() => { addMenuFor = null; newListWith(t.id); }}>+ New playlist…</button>
+                  <button role="menuitem" class="new" onclick={(e) => { addMenuFor = null; newListWith(e, t.id); }}>+ New playlist…</button>
                   {#if t.kind === "video"}
                     <!-- The storage budget's way out for a video already downloaded (#162). -->
                     <button role="menuitem" class="new" onclick={() => { addMenuFor = null; audioFromVideo(t); }}>Make it audio only…</button>
@@ -2519,6 +2545,9 @@
       {/if}
     {/if}
   </footer>
+
+  <!-- In here for the library's own type. -->
+  <NameBox bind:this={nameBox} {onPress} />
 </main>
 
 <style>
