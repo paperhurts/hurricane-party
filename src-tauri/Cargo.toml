@@ -121,6 +121,53 @@ gtk = "0.18"
 libc = "0.2"
 x11-dl = "2.21"
 
+# macOS (D246, D248). All already in the tree under tao and wry, at these
+# versions: AppKit's windows and events, the displays and the pointer from Core
+# Graphics, and the main thread they are asked on (platform/mac_impl.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "libc",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+  "NSApplication",
+  "NSEvent",
+  "NSGraphics",
+  "NSResponder",
+  "NSRunningApplication",
+  "NSWindow",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "CFArray",
+  "CFCGTypes",
+  "CFDictionary",
+  "CFNumber",
+  "CFString",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+  "std",
+  "libc",
+  "CGDirectDisplay",
+  "CGDisplayConfiguration",
+  "CGError",
+  "CGEvent",
+  "CGEventTypes",
+  "CGGeometry",
+  "CGWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSEnumerator",
+  "NSGeometry",
+  "NSString",
+] }
+
 # Warnings are errors everywhere this crate compiles: cargo build, cargo test,
 # cargo clippy, rust-analyzer. This is what keeps /land and CI honest with each
 # other without a flag anyone has to remember. New lints arrive only when

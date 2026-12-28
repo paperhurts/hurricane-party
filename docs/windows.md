@@ -45,7 +45,7 @@ You changed this and I think it's better than classic Winamp. Stating it precise
 | Drag a window near another | Bond forms within ~10px |
 | Drag a group toward a screen edge | Snaps to the edge within ~10px; never past the point where a member's title bar leaves the display's work area (D88) |
 | **Double-click a title bar**, or its shade button | Rolls the window up to its strip (D60). Its top stays where it is; what is docked under it comes up, and so does a window docked beside the part that is gone (D245). A window still beside one it is docked to stays. Unrolling puts them all back |
-| **Minimise** on Main's title bar | The whole bonded group goes to the taskbar behind Main's one button; restoring Main brings it back. The satellites have no button of their own (D59, D86). Main minimised any other way, from the taskbar or with Win+M, takes them too (D224) |
+| **Minimise** on Main's title bar | The whole bonded group goes to the taskbar behind Main's one button; restoring Main brings it back. The satellites have no button of their own (D59, D86). Main minimised any other way, from the taskbar or with Win+M, takes them too (D224). On a Mac Main goes to the Dock, or with Stage Manager on to the strip at the side of the screen, and the rest is hidden until it is back (D257) |
 
 This is a tiling-window-manager model wearing Winamp's clothes, and it's genuinely nicer than positional adhesion. It also means the graph edges carry more than an offset:
 
@@ -109,6 +109,8 @@ Expect to fight jitter. `set_position` on every mousemove can lag behind the cur
 ### 4. DPI and multi-monitor
 
 Every window can be on a different monitor at a different scale factor. Snap math must happen in **physical pixels**, consistently. Mixing logical and physical coordinates here produces snapping that works on one monitor and is off by 40% on the other. Pick physical, convert at the boundaries, write it down.
+
+On a Mac the one unit is the **point** (D247): macOS has one space over every display and places windows in it, so a display is read into points as it comes in and nothing after that has a scale.
 
 ### 5. Non-rectangular windows (`REGION.TXT`)
 

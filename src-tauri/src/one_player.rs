@@ -196,7 +196,10 @@ fn done_within<T: Send + 'static>(
 /// theirs can send it, so it does no more than that press would: nothing is
 /// played, stopped or changed, and on Windows the keyboard is not taken from
 /// someone who is typing (`WindowPlatform::activate`).
-fn come_forward(app: &AppHandle) -> bool {
+///
+/// A click on the app's icon in a Mac's Dock is that same press (D253): macOS
+/// starts no second copy for it, and tells the one there is.
+pub fn come_forward(app: &AppHandle) -> bool {
     let p = platform::platform();
     let window = |label: &str| {
         app.get_webview_window(label)

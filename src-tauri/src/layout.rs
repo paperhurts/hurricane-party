@@ -3,8 +3,8 @@
 //! A program outside the player (Cap'n Capy first, D147; an overlay; an LED
 //! rig that wants to know where the screen's windows sit) asks `layout` once
 //! and then hears `layout_changed`. Both carry the same thing: every window a
-//! companion could stand on, in physical pixels, and the bond graph between
-//! the classic three.
+//! companion could stand on, in physical pixels (points on a Mac, D247), and
+//! the bond graph between the classic three.
 //!
 //! **Visibility comes from the OS, not from this app's bookkeeping** (D58):
 //! what a window reports is what is on screen. That means window getters,
@@ -17,6 +17,7 @@
 
 use crate::bond::{Layout, WindowGraph, WindowId};
 use crate::control::Broadcaster;
+use crate::platform;
 use crate::wm::{self, Wm};
 use hp_control::{BondRect, Event, LayoutInfo, WindowRect};
 use std::collections::BTreeSet;
@@ -91,11 +92,15 @@ pub fn describe(
     LayoutInfo { windows, bonds }
 }
 
-/// Shown and not minimised, by the OS's account. A window that cannot be
+/// Shown and not minimised, by the OS's account, and by the player's own for
+/// a classic window that Stage Manager has (D257). A window that cannot be
 /// asked is not on screen.
 fn on_screen(app: &AppHandle, label: &str) -> bool {
-    app.get_webview_window(label)
-        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+    app.get_webview_window(label).is_some_and(|w| {
+        w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(false)
+            && !platform::platform().is_put_aside(&w)
+    })
 }
 
 /// The layout now. **Never call this on the UI thread**: the getters wait for
@@ -110,8 +115,7 @@ pub fn current(app: &AppHandle) -> LayoutInfo {
         .iter()
         .filter_map(|label| {
             let w = app.get_webview_window(label)?;
-            let pos = w.outer_position().ok()?;
-            let size = w.outer_size().ok()?;
+            let (pos, size) = platform::outer_rect_of(&w)?;
             Some(Decorated {
                 id: (*label).into(),
                 x: pos.x,

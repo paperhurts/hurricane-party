@@ -979,10 +979,13 @@ fn wm_press(app: AppHandle) {
 }
 
 /// One drag frame. The webview coalesces pointermove to one per display frame,
-/// so this is called at roughly refresh rate and has to stay cheap.
+/// so this is called at roughly refresh rate and has to stay cheap. Nothing to
+/// do where the pointer itself is followed (D250), here and in the two below.
 #[tauri::command]
 fn wm_drag_move(app: AppHandle) {
-    wm::drag_move(&app);
+    if !wm::follows(&app) {
+        wm::drag_move(&app);
+    }
 }
 
 /// The end of a drag. `release` is whether the pointer was let go here,
@@ -1039,7 +1042,9 @@ fn wm_seam_down(app: AppHandle, label: String, edge: String, seq: u64) -> &'stat
 
 #[tauri::command]
 fn wm_splitter_move(app: AppHandle) {
-    wm::splitter_move(&app);
+    if !wm::follows(&app) {
+        wm::splitter_move(&app);
+    }
 }
 
 #[tauri::command]
@@ -1101,7 +1106,9 @@ fn wm_resize_start(app: AppHandle, label: String, seq: u64) -> bool {
 
 #[tauri::command]
 fn wm_resize_move(app: AppHandle) {
-    wm::resize_move(&app);
+    if !wm::follows(&app) {
+        wm::resize_move(&app);
+    }
 }
 
 #[tauri::command]
@@ -2324,6 +2331,8 @@ pub fn run() {
             wm::seed_state(&handle)?;
             wm::build_classic_windows(&handle)?;
             wm::register(&handle)?;
+            // Where the system tells of the pointer, that drives a drag (D250).
+            wm::follow_pointer(&handle);
             wire_focus_events(&handle);
             wire_library_close(&handle);
             // The media keys, in Main's name (D231).
@@ -2333,6 +2342,8 @@ pub fn run() {
             // Last: the windows are only revealed once the bond graph and the
             // ownership topology behind them are real.
             wm::show_classic_windows(&handle)?;
+            // And on macOS 15, whichever page never began (D254).
+            pages::ask_again(&handle);
             // D62: the display watchdog. Polls rather than hooking
             // WM_DISPLAYCHANGE, and covers a group already stranded at launch
             // as well as one stranded while running.
@@ -2493,12 +2504,16 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        // The one thing done on the way out: what is still downloading is
-        // ended (D221) and the kills are waited for (D210). The exits
-        // themselves (D63, D87) are untouched.
+        // On the way out, one thing: what is still downloading is ended
+        // (D221) and the kills are waited for (D210). The exits themselves
+        // (D63, D87) are untouched.
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 jobs::before_exit(app);
+            }
+            // The other way to start the player a second time (D253).
+            if platform::opened_again(&event) {
+                one_player::come_forward(app);
             }
         });
 }
