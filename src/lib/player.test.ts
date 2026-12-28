@@ -23,6 +23,7 @@ import {
   trackSays,
   trackShows,
   videoState,
+  videoStep,
   wearLevel,
   stripSays,
   windowTitle,
@@ -443,6 +444,23 @@ describe("asked for the track it already holds, a window plays it", () => {
   it("does nothing with no element: the one being built plays by itself", () => {
     expect(() => playHeld(undefined)).not.toThrow();
     expect(() => playHeld(null)).not.toThrow();
+  });
+});
+
+describe("what the video window does with a video it is asked for", () => {
+  it("plays on with the one it holds", () => {
+    expect(videoStep(7, 7, false)).toBe("resume");
+  });
+
+  it("opens any other from its row", () => {
+    expect(videoStep(7, 8, false)).toBe("open");
+    expect(videoStep(null, 8, false)).toBe("open");
+  });
+
+  // Its drive came back as F: and the window still had the address on E:.
+  it("opens the one it holds from its row too, once it has failed (D143, D209)", () => {
+    expect(videoStep(7, 7, true)).toBe("open");
+    expect(videoStep(7, 8, true)).toBe("open");
   });
 });
 
