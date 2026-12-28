@@ -13,6 +13,7 @@
     playHeld,
     soundAlone,
     videoState,
+    videoStep,
     wearLevel,
     windowTitle,
     type Level,
@@ -264,25 +265,16 @@
       return;
     }
     // Re-clicking the track already showing is not a switch. Returning here is
-    // what keeps it playing from where it was instead of restarting (D68). A
-    // failed switch since then may have left its message over the video, and
-    // this click is the user asking for the track back.
-    if (track?.id === id) {
+    // what keeps it playing from where it was instead of restarting (D68).
+    const again = track?.id === id;
+    if (videoStep(track?.id ?? null, id, !!error) === "resume") {
       // A video that has yet to play here is still the window's first, and
-      // plays where Main's volume is now (D214): one that would not open,
-      // asked for again once its file is back, used to play at the level
-      // Main had when it failed, and that became the window's own. Asked
-      // before the message goes, since that builds the element that wears
-      // it. The track may be let go of while Rust is asked, and then there
-      // is nothing here to play.
+      // plays where Main's volume is now (D214). The track may be let go of
+      // while Rust is asked, and then there is nothing here to play.
       if (!own) {
         await takeTracksLevel();
         if (track?.id !== id) return;
       }
-      // What was asked of it was of the failure, which goes with its message.
-      // With none it is the same showing, and may still be looked at (`opened`).
-      if (error) showing++;
-      error = null;
       // And it is asked to play: nothing to a video that is playing, a resume
       // for one left paused (D69), from the top for one that has ended, which
       // is repeat one (#115). Returning without this left a video that had
@@ -291,17 +283,25 @@
       resume();
       return;
     }
+    // Any other, and the one held here with a message in its place: one that
+    // would not play, or one a failed switch left its message over. The
+    // element went when the message came, so it is opened as any other is,
+    // from its row as it is now (`videoStep`).
     try {
       const rows = await invoke<MediaRow[]>("list_tracks");
       const found = rows.find((r) => r.id === id);
       if (!found) {
-        error = "That track is no longer in the library.";
+        letGo("That track is no longer in the library.");
         return;
       }
       const url = await mediaSrc(found.path);
       // Until a video has played here the level is the track's, asked for
-      // before this one is shown (`takeTracksLevel`, D214).
+      // before this one is shown (`takeTracksLevel`, D214): one that would
+      // not open, asked for again once its file is back, used to play at the
+      // level Main had when it failed, and that became the window's own.
       if (!own) await takeTracksLevel();
+      // Taken out of the library while Rust was asked: it stays let go of.
+      if (again && track?.id !== id) return;
       showing++;
       held = false;
       blind = false;
@@ -311,6 +311,7 @@
       missing = false;
     } catch (e) {
       error = String(e);
+      missing = false;
       return;
     }
 

@@ -43,6 +43,19 @@ export function playAsks(step: PlayStep): "player:start" | "player:reopen" | nul
 }
 
 /**
+ * What the video window does when it is asked for a video. The one it holds
+ * plays on from where it is (D68), and any other is opened from its row. So
+ * is the one it holds while a message stands in its place, as Main's failed
+ * track is (`playAsks`, D209): the address the window has is the one that
+ * failed, and a drive that came back under another letter has taken the file
+ * to a new one (D143). Tried again there, the video was said to be one this
+ * computer can't play, and it was not.
+ */
+export function videoStep(held: number | null, asked: number, failed: boolean): "resume" | "open" {
+  return held === asked && !failed ? "resume" : "open";
+}
+
+/**
  * What the library does with a track Main handed back: open the row again
  * and leave the pick at `pick`, or have Main let go of the track.
  */
