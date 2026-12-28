@@ -214,9 +214,39 @@ jobs:
       - name: clippy (hp-control)
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path crates/hp-control/Cargo.toml --all-targets
+      # For the length of a search only (#187): the whole of it hung on both
+      # Macs, and a run that is stopped keeps no log. So each part runs with a
+      # limit, and one that is over it says where it stands.
       - name: cargo test (app)
         if: ${{ !cancelled() }}
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        timeout-minutes: 15
+        run: |
+          t=$(cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run 2>&1 | tee /dev/stderr | sed -n 's/.*(\(.*hurricane_party_lib-[^)]*\)).*/\1/p')
+          t=$PWD/${t#"$PWD"/}; [ -x "$t" ] || t=$PWD/src-tauri/${t#"$PWD"/}
+          set +e; out=${RUNNER_TEMP:-$(mktemp -d)}; bad=0; cd src-tauri
+          # limited <seconds> <name> <command...>: 0 when it ended by itself.
+          limited() {
+            limit=$1 name=$2; shift 2
+            RUNNER_TRACKING_ID= "$@" > "$out/$name.log" 2>&1 < /dev/null &
+            pid=$!; i=0
+            while kill -0 $pid 2>/dev/null && [ $i -lt $limit ]; do sleep 1; i=$((i+1)); done
+            if kill -0 $pid 2>/dev/null; then return 1; fi
+            wait $pid; echo "$name: exit $? after $i s"
+          }
+          part() {
+            if limited "$@"; then tail -n 3 "$out/$2.log"; grep -A6 panicked "$out/$2.log"; return 0; fi
+            bad=1; stuck=$pid; echo "::error::$2 is stuck"; tail -n 25 "$out/$2.log"
+            limited 20 sample sample $stuck 2 -mayDie && cat "$out/sample.log" | head -n 150
+            limited 10 ps ps -axo pid,ppid,stat,wchan,etime,command && grep -v ' /System\| /usr/libexec' "$out/ps.log" | cut -c1-150 | head -n 120
+            kill -9 $stuck; sleep 2; kill -0 $stuck 2>/dev/null && echo "$stuck does not die"
+            return 0
+          }
+          part 120 rest "$t" --skip platform::mac_impl
+          m=platform::mac_impl
+          for one in awake tests drives strip adjust; do part 40 $one "$t" $m::$one; done
+          for one in $("$t" $m::procs --list | sed -n 's/^\(.*\): test$/\1/p'); do part 40 "${one##*::}" "$t" --exact $one; done
+          part 120 everything "$t"
+          exit $bad
       - name: cargo test (hp-control)
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/hp-control/Cargo.toml
