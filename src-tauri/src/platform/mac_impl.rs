@@ -14,8 +14,7 @@
 //! (D247). wry turns off objc2's own check of a message's types, so the calls
 //! here are the crates' typed ones wherever there is one.
 //!
-//! The folder watch, which drive a folder is on, and the companion are the
-//! stub's until they are ported (#187).
+//! The companion is the stub's until it is ported (#187).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -43,7 +42,10 @@ mod awake;
 mod drives;
 mod pointer;
 mod procs;
+#[cfg(test)]
+mod stick;
 mod strip;
+mod tree;
 
 pub struct MacPlatform;
 
@@ -460,6 +462,25 @@ impl WindowPlatform for MacPlatform {
         }
     }
 
+    /// As many as macOS says a program may count on. Only ever more: a
+    /// terminal gives a hundred times that.
+    fn room_for_files(&self) {
+        /// `sys/syslimits.h`, which libc does not have for a Mac.
+        const OPEN_MAX: libc::rlim_t = 10240;
+        // SAFETY: a struct of two numbers, read and written by the call.
+        unsafe {
+            let mut room: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut room) != 0 {
+                return;
+            }
+            let want = room.rlim_max.min(OPEN_MAX);
+            if room.rlim_cur < want {
+                room.rlim_cur = want;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &room);
+            }
+        }
+    }
+
     fn spawn_quiet(&self, exe: &Path, args: &[&str]) -> std::io::Result<Child> {
         StubPlatform.spawn_quiet(exe, args)
     }
@@ -485,11 +506,11 @@ impl WindowPlatform for MacPlatform {
         root: &Path,
         on_event: Box<dyn FnMut(TreeEvent) + Send>,
     ) -> Result<TreeWatch, String> {
-        StubPlatform.watch_tree(root, on_event)
+        tree::watch(root, on_event)
     }
 
     fn in_use(&self, path: &Path) -> bool {
-        StubPlatform.in_use(path)
+        procs::in_use(path)
     }
 
     fn disk_space(&self, path: &Path) -> Option<DiskSpace> {
@@ -497,17 +518,84 @@ impl WindowPlatform for MacPlatform {
     }
 
     fn volume_of(&self, path: &Path) -> Option<Volume> {
-        StubPlatform.volume_of(path)
+        drives::volume_of(path)
     }
 
     fn mounts_of(&self, id: &str) -> Vec<PathBuf> {
-        StubPlatform.mounts_of(id)
+        drives::mounts_of(id)
+    }
+
+    /// A drive's place under `/Volumes` goes with it, and the next drive of
+    /// that name gets the same one. So a root marked with a drive is there
+    /// only on that drive, as on Linux (#275). The folder is not asked for
+    /// its list, as it is there: that is what macOS asks a person's leave
+    /// for, and this runs at launch.
+    fn root_here(&self, path: &Path, volume: Option<&str>) -> bool {
+        match volume.filter(|v| !v.is_empty()) {
+            Some(id) => drives::volume_of(path).is_some_and(|v| v.id == id),
+            None => path.is_dir(),
+        }
+    }
+
+    /// By what the file is, and by its path once links are followed: two hard
+    /// links are one file, and deleting one leaves the other. The path by its
+    /// letters alone, since a stick gives it back as it was last asked for.
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let what = |p: &Path| {
+            let meta = p.metadata().ok()?;
+            let real = p.canonicalize().ok()?;
+            let real = crate::localimport::letters(&real.to_string_lossy());
+            Some((meta.dev(), meta.ino(), real))
+        };
+        what(a).is_some_and(|a| Some(a) == what(b))
+    }
+
+    /// By what each folder on the way lists, for the same reason.
+    fn as_spelled(&self, root: &Path, rel: &Path) -> bool {
+        super::family::as_spelled(root, rel)
+    }
+
+    fn as_listed(&self, root: &Path, rel: &Path) -> PathBuf {
+        tree::Listed::default().spell(root, rel.to_path_buf())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Started as Finder starts an app, with room for 256. In a program of
+    /// its own, since the room is the whole program's.
+    #[test]
+    fn there_is_room_for_more_files_than_an_app_is_given() {
+        const WANT: &str = "HP_WANT_ROOM";
+        let room = || {
+            // SAFETY: a struct of two numbers for the call to fill.
+            unsafe {
+                let mut room: libc::rlimit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut room), 0);
+                room.rlim_cur
+            }
+        };
+        if let Ok(want) = std::env::var(WANT) {
+            MacPlatform.room_for_files();
+            assert_eq!(room().to_string(), want);
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        for (given, want) in [("256", "10240"), ("20000", "20000")] {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"ulimit -S -n "$1" && exec "$0" "$2""#])
+                .arg(&me)
+                .args([given, "there_is_room_for_more_files"])
+                .env(WANT, want)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("1 passed"), "{given}: {said}");
+        }
+    }
 
     #[test]
     fn a_seek_loads_anew_from_macos_27s_webkit_on() {

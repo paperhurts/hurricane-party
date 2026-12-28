@@ -98,7 +98,7 @@ CREATE TABLE library_roots (
   path          TEXT UNIQUE NOT NULL, -- absolute, resolved at mount time
   is_removable  INTEGER NOT NULL DEFAULT 0,
   last_seen_at  INTEGER,
-  volume        TEXT,                 -- the drive's serial, which follows it to a new letter (D143)
+  volume        TEXT,                 -- the drive's serial, or its UUID on Linux and a Mac, which follows it to a new letter (D143)
   volume_rel    TEXT                  -- where on that drive the root is
 );
 
@@ -274,8 +274,8 @@ Three verbs, in `library.rs`, kept apart on purpose (D83, #78):
 A root on a drive that is out keeps its rows, and the library window leaves them out of
 what it lists and what plays, with one line to show them greyed (D143). The watcher says
 within seconds when a drive goes or comes back. A root that is there remembers its drive by
-the volume's serial number, so a flash drive back under another letter takes its root with
-it (`drives.rs`).
+the volume's serial number, or its UUID on Linux and a Mac, so a flash drive back under
+another letter takes its root with it (`drives.rs`).
 
 There is one database connection behind one lock, and the thread that serves the windows
 takes it too. So nothing asks or reads a disk with the lock held: read the paths, let go,

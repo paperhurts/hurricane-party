@@ -1,5 +1,7 @@
-//! Whose child a process is, from a list of every pid and its parent: what
-//! Linux and a Mac end a download's tree by (D117).
+//! What Linux and a Mac do alike: end a download's tree by whose child each
+//! process is (D117), and take a file's name from the folder that lists it.
+
+use std::path::Path;
 
 /// `pid` and everything it started, parents before children.
 pub fn descendants(pid: u32, table: &[(u32, u32)]) -> Vec<u32> {
@@ -17,6 +19,21 @@ pub fn descendants(pid: u32, table: &[(u32, u32)]) -> Vec<u32> {
         i += 1;
     }
     tree
+}
+
+/// Whether each folder on the way from `root` down lists the name `rel` has
+/// there, letter for letter.
+pub fn as_spelled(root: &Path, rel: &Path) -> bool {
+    let mut at = root.to_path_buf();
+    rel.components().all(|part| {
+        let listed = std::fs::read_dir(&at).is_ok_and(|names| {
+            names
+                .flatten()
+                .any(|entry| entry.file_name() == part.as_os_str())
+        });
+        at.push(part);
+        listed
+    })
 }
 
 #[cfg(test)]

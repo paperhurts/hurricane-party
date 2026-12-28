@@ -364,6 +364,12 @@ pub trait WindowPlatform: Send + Sync {
     /// on Linux.
     fn never_hang_up(&self) {}
 
+    /// See to it that this program may have enough files open at once, before
+    /// the library is watched. A Mac gives an app 256 unless it asks for more,
+    /// and a watch there takes one for each folder on the way to the root
+    /// (D272). Nothing on Windows or Linux, where a watch takes one.
+    fn room_for_files(&self) {}
+
     /// Start a program of our own with no console window and nothing on its
     /// standard streams (#192, D157: Cap'n Capy). Here for the reason
     /// `hold_tree` is: without the flag, a console program started from a GUI
@@ -452,8 +458,8 @@ pub trait WindowPlatform: Send + Sync {
 
     /// The drive a folder is on, and where that drive is mounted (D28,
     /// D143). `None` when the folder is not there. The id is the volume's
-    /// serial number, which travels with a flash drive from one letter to
-    /// the next, so a root can be found again when its drive comes back
+    /// serial number, or its UUID on Linux and a Mac, which travels with a
+    /// flash drive from one letter to the next, so a root can be found again when its drive comes back
     /// somewhere else.
     fn volume_of(&self, path: &std::path::Path) -> Option<Volume>;
 
@@ -490,6 +496,15 @@ pub trait WindowPlatform: Send + Sync {
         root.join(rel)
             .canonicalize()
             .is_ok_and(|real| real.ends_with(rel))
+    }
+
+    /// `rel`, a file's path under `root`, in the names the folders on the way
+    /// list, which are the ones a scan has. The same path, but on a Mac: a
+    /// stick there lists an accented name in other letters than it was
+    /// written in (D272). It asks the disk.
+    fn as_listed(&self, root: &std::path::Path, rel: &std::path::Path) -> std::path::PathBuf {
+        let _ = root;
+        rel.to_path_buf()
     }
 }
 

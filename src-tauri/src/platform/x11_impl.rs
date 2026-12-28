@@ -524,16 +524,7 @@ impl WindowPlatform for X11Platform {
 
     /// By what each folder on the way lists, for the same reason.
     fn as_spelled(&self, root: &std::path::Path, rel: &std::path::Path) -> bool {
-        let mut at = root.to_path_buf();
-        rel.components().all(|part| {
-            let listed = std::fs::read_dir(&at).is_ok_and(|names| {
-                names
-                    .flatten()
-                    .any(|entry| entry.file_name() == part.as_os_str())
-            });
-            at.push(part);
-            listed
-        })
+        super::family::as_spelled(root, rel)
     }
 }
 

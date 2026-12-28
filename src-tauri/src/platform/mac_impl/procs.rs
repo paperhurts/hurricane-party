@@ -3,7 +3,13 @@
 
 use super::super::family::descendants;
 use super::super::ProcessTree;
+use std::collections::HashSet;
 use std::mem::{size_of, zeroed};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// What the kernel says of a process: its parent, and when it was started.
@@ -43,20 +49,25 @@ fn started(pid: u32) -> Option<u64> {
     info(pid).map(|i| i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec)
 }
 
-/// Every pid of this user's and its parent, as they are now. One that is
-/// ending is among them until its parent has heard.
-fn table() -> Vec<(u32, u32)> {
+/// Every pid there is.
+fn pids() -> Vec<libc::pid_t> {
     // SAFETY: asked for a number first, then given room for that many and
     // some more, and told how much room there is.
-    let pids = unsafe {
+    unsafe {
         let there = libc::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize;
         let mut pids: Vec<libc::pid_t> = vec![0; there + 64];
         let room = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
         let got = libc::proc_listallpids(pids.as_mut_ptr().cast(), room);
         pids.truncate(got.max(0) as usize);
         pids
-    };
-    pids.into_iter()
+    }
+}
+
+/// Every pid of this user's and its parent, as they are now. One that is
+/// ending is among them until its parent has heard.
+fn table() -> Vec<(u32, u32)> {
+    pids()
+        .into_iter()
         .filter_map(|p| {
             let pid = u32::try_from(p).ok()?;
             Some((pid, ask(pid, true)?.pbi_ppid))
@@ -170,6 +181,190 @@ fn stop_all(
     stopped.iter().filter_map(row).collect()
 }
 
+/// A file, by its drive and its number there.
+type FileId = (u32, u64);
+
+/// #111 on a Mac, where nothing refuses an open the way Windows does while a
+/// copy is writing. FSEvents tells of a file when it is made and again when it
+/// is closed, and of nothing in between: a slow copy looks settled from its
+/// third second on, and this is all that says otherwise. It is any of three.
+///
+/// - **Finder's own mark**, which it puts on a file it has not finished. It
+///   stays on one whose copy was cut off, which nobody has open any more.
+/// - **It was changed a moment ago**, whoever by. Finder may leave a copy to a
+///   program of the system's, whose files the next one cannot see.
+/// - **Another program has it open to write in**, as on Linux (D194). Only
+///   this user's programs can be seen.
+///
+/// The last is asked of `Looks`.
+pub fn in_use(path: &Path) -> bool {
+    static LOOKS: Looks = Looks(Mutex::new(None));
+    let Ok(file) = std::fs::metadata(path) else {
+        return false;
+    };
+    if marked_unfinished(path) || changed_just_now(&file) {
+        return true;
+    }
+    LOOKS.find((file.dev() as u32, file.ino()), being_written)
+}
+
+/// How long one look at every program does for. It takes about ten
+/// milliseconds, and a folder of a thousand songs asks a thousand times.
+const FRESH: Duration = Duration::from_millis(250);
+/// How long a look is waited for. Both together are less than the two seconds
+/// that a file has been let be when it is asked about, so whoever has it open
+/// had it open when the look began.
+const LONGEST: Duration = Duration::from_secs(1);
+
+/// The look at what every program has open, on a thread of its own. macOS
+/// asks a file's own drive about it, whoever has it open and wherever it is,
+/// and one on a server that has gone answers when the server does. The thread
+/// that asks holds every watch (D218). So it goes on without the answer after
+/// `LONGEST`, by the first two signs alone, and there is one such look at a
+/// time, however many files are asked about behind it.
+struct Looks(Mutex<Option<Look>>);
+
+struct Look {
+    began: Instant,
+    files: Receiver<HashSet<FileId>>,
+    /// When it was done, and what it saw.
+    seen: Option<(Instant, HashSet<FileId>)>,
+}
+
+impl Looks {
+    fn find(&self, file: FileId, look: impl FnOnce() -> HashSet<FileId> + Send + 'static) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let over = match last.as_ref() {
+            None => true,
+            Some(Look { seen: Some(s), .. }) => s.0.elapsed() > FRESH,
+            // One that comes too late is from before the file was let be.
+            Some(l) if l.began.elapsed() > LONGEST => {
+                !matches!(l.files.try_recv(), Err(TryRecvError::Empty))
+            }
+            Some(_) => false,
+        };
+        if over {
+            let (done, files) = channel();
+            let began = Instant::now();
+            // With no thread to be had there is no answer, as from a server.
+            let _ = std::thread::Builder::new()
+                .name("hp-open-files".into())
+                .spawn(move || done.send(look()));
+            *last = Some(Look {
+                began,
+                files,
+                seen: None,
+            });
+        }
+        let Some(l) = last.as_mut() else {
+            return false;
+        };
+        if l.seen.is_none() {
+            let left = LONGEST.checked_sub(l.began.elapsed());
+            let files = left.and_then(|left| l.files.recv_timeout(left).ok());
+            l.seen = files.map(|files| (Instant::now(), files));
+        }
+        l.seen
+            .as_ref()
+            .is_some_and(|(_, files)| files.contains(&file))
+    }
+}
+
+/// Whether Finder has marked the file as one it is still writing: the type
+/// `brok`, or one of the older `bzy ` to `bzy?` that Apple's headers name for
+/// any program to use.
+fn marked_unfinished(path: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut info = [0u8; 32];
+    // SAFETY: NUL-terminated names, and the kernel is told how much room
+    // there is.
+    let got = unsafe {
+        let name = c"com.apple.FinderInfo".as_ptr();
+        libc::getxattr(c.as_ptr(), name, info.as_mut_ptr().cast(), info.len(), 0, 0)
+    };
+    got >= 4 && (info.starts_with(b"brok") || info.starts_with(b"bzy"))
+}
+
+/// Whether the file was written to in the last two seconds, which is as long
+/// as the watch waits for quiet. By when anything of it changed and not by
+/// when it says it was written, which a copy sets to the first one's. On a
+/// stick those are one and the same (exFAT, FAT), so a copy that has set the
+/// date is not held by this one there.
+fn changed_just_now(file: &std::fs::Metadata) -> bool {
+    let at = Duration::new(file.ctime().max(0) as u64, file.ctime_nsec().max(0) as u32);
+    (std::time::UNIX_EPOCH + at)
+        .elapsed()
+        .is_ok_and(|ago| ago < Duration::from_secs(2))
+}
+
+/// `struct vnode_fdinfo` of `sys/proc_info.h`, which libc does not have: what
+/// a descriptor may do, and the file behind it.
+#[repr(C)]
+struct OpenFile {
+    flags: u32,
+    _status: u32,
+    _offset: libc::off_t,
+    _kind: i32,
+    _guard: u32,
+    file: libc::vnode_info,
+}
+
+/// Every file that a program other than this one has open to write in.
+fn being_written() -> HashSet<FileId> {
+    let me = std::process::id() as libc::pid_t;
+    let others = pids().into_iter().filter(|pid| *pid != me);
+    others.flat_map(written_by).collect()
+}
+
+/// PROC_PIDFDVNODEINFO and FWRITE, which libc does not have either.
+const OF_A_FILE: libc::c_int = 1;
+const MAY_WRITE: u32 = 0x2;
+
+fn written_by(pid: libc::pid_t) -> Vec<FileId> {
+    let of_a_file = |fd: &libc::proc_fdinfo| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32;
+    let file = |fd: libc::proc_fdinfo| {
+        let size = size_of::<OpenFile>() as libc::c_int;
+        // SAFETY: a struct of plain numbers, and the kernel is told its size.
+        let (got, open) = unsafe {
+            let mut open: OpenFile = zeroed();
+            let at = (&raw mut open).cast();
+            let got = libc::proc_pidfdinfo(pid, fd.proc_fd, OF_A_FILE, at, size);
+            (got, open)
+        };
+        let stat = &open.file.vi_stat;
+        let regular = stat.vst_mode & libc::S_IFMT == libc::S_IFREG;
+        (got == size && open.flags & MAY_WRITE != 0 && regular)
+            .then_some((stat.vst_dev, stat.vst_ino))
+    };
+    descriptors(pid)
+        .into_iter()
+        .filter(of_a_file)
+        .filter_map(file)
+        .collect()
+}
+
+/// What a program has open. None of another user's.
+fn descriptors(pid: libc::pid_t) -> Vec<libc::proc_fdinfo> {
+    let each = size_of::<libc::proc_fdinfo>();
+    // SAFETY: as in `pids`, in bytes. The room is of plain numbers.
+    unsafe {
+        let ask = |at: *mut libc::c_void, room: usize| {
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, at, room as libc::c_int).max(0)
+                as usize
+        };
+        let there = ask(std::ptr::null_mut(), 0) / each;
+        if there == 0 {
+            return Vec::new();
+        }
+        let mut fds: Vec<libc::proc_fdinfo> = (0..there + 16).map(|_| zeroed()).collect();
+        let got = ask(fds.as_mut_ptr().cast(), fds.len() * each);
+        fds.truncate(got / each);
+        fds
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +414,123 @@ mod tests {
             descendants(shell.id(), &table()).get(1).copied()
         });
         (shell, child)
+    }
+
+    fn id(path: &Path) -> FileId {
+        let meta = std::fs::metadata(path).unwrap();
+        (meta.dev() as u32, meta.ino())
+    }
+
+    /// #111: a file another program is writing is in use, and one that is
+    /// only being played is not. Two seconds are waited out first, in which
+    /// any file is.
+    #[test]
+    fn a_file_is_in_use_while_another_program_writes_it() {
+        let dir = std::env::temp_dir().join(format!("hp-in-use-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            path
+        };
+        let (copied, played, ours) = (file("copied.mp3"), file("played.mp3"), file("ours.mp3"));
+        assert!(in_use(&played), "written this moment");
+
+        let hold = |how: &str, path: &Path| {
+            apart(
+                "sh",
+                &[
+                    "-c",
+                    &format!("exec 3{how}'{}'; exec sleep 20", path.display()),
+                ],
+            )
+        };
+        let mut held = [hold(">>", &copied), hold("<", &played)];
+        let _mine = std::fs::File::options().append(true).open(&ours).unwrap();
+        soon("the writer never opened it", || {
+            being_written().contains(&id(&copied)).then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(in_use(&copied));
+        assert!(!in_use(&played), "a reader");
+        assert!(!in_use(&ours), "this program's own");
+        assert!(!in_use(&dir.join("gone.mp3")));
+        for child in &mut held {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!in_use(&copied), "closed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A look that waits for a server that has gone holds the first file up
+    /// for a second and the ones behind it not at all, no second look is
+    /// begun beside it, and what it says in the end is not listened to.
+    #[test]
+    fn a_look_that_does_not_come_back_is_done_without() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let looks = Looks(Mutex::new(None));
+        let begun = Arc::new(AtomicUsize::new(0));
+        let (server, gone) = channel::<()>();
+        let mut gone = Some(gone);
+        let mut find = |file: FileId| {
+            let (begun, gone) = (begun.clone(), gone.take());
+            let started = Instant::now();
+            let found = looks.find(file, move || {
+                begun.fetch_add(1, Ordering::SeqCst);
+                let of = gone.map_or(2, |server| server.recv().map_or(1, |_| 1));
+                HashSet::from([(of, 1)])
+            });
+            (found, started.elapsed())
+        };
+        let (found, took) = find((1, 1));
+        assert!(!found && took >= LONGEST, "{took:?}");
+        for _ in 0..20 {
+            let (found, took) = find((1, 1));
+            assert!(!found && took < LONGEST / 2, "{took:?}");
+        }
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+        server.send(()).unwrap();
+        // The next look is one of its own, and does for a moment.
+        soon("no look after the server was back", || {
+            find((2, 1)).0.then_some(())
+        });
+        assert!(!find((1, 1)).0, "what the late one said");
+        assert_eq!(begun.load(Ordering::SeqCst), 2);
+        std::thread::sleep(FRESH * 2);
+        assert!(find((2, 1)).0);
+        assert_eq!(begun.load(Ordering::SeqCst), 3);
+    }
+
+    /// A copy of Finder's that was cut off, which no program has open and
+    /// nobody has touched for a while.
+    #[test]
+    fn a_file_finder_has_not_finished_is_in_use() {
+        let named = |n| format!("hp-brok-{}-{n}.mp3", std::process::id());
+        let marks = [
+            (b"brokMACS", true),
+            (b"bzy MACS", true),
+            (b"MP3 hook", false),
+        ];
+        let files = [0, 1, 2].map(|n| std::env::temp_dir().join(named(n)));
+        for ((mark, _), path) in marks.iter().zip(&files) {
+            std::fs::write(path, b"x").unwrap();
+            let mut info = [0u8; 32];
+            info[..8].copy_from_slice(*mark);
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let name = c"com.apple.FinderInfo".as_ptr();
+            // SAFETY: NUL-terminated names, and as many bytes as there are.
+            let set = unsafe { libc::setxattr(c.as_ptr(), name, info.as_ptr().cast(), 32, 0, 0) };
+            assert_eq!(set, 0);
+        }
+        std::thread::sleep(Duration::from_millis(2100));
+        for ((mark, want), path) in marks.iter().zip(&files) {
+            assert_eq!(in_use(path), *want, "{}", mark.escape_ascii());
+            std::fs::remove_file(path).unwrap();
+            assert!(!marked_unfinished(path));
+        }
     }
 
     #[test]

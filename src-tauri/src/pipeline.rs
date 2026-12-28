@@ -2508,6 +2508,16 @@ fn is_scratch(p: &Path) -> bool {
         .is_some_and(|stem| stem.ends_with(".part"))
 }
 
+/// A finished file's path as its folder lists it, which is how a scan and the
+/// watch have it: its row is found by that, letter by letter (D272).
+fn listed(root: &Path, file: &Path) -> String {
+    let listed = match file.strip_prefix(root) {
+        Ok(rel) => root.join(crate::platform::platform().as_listed(root, rel)),
+        Err(_) => file.to_path_buf(),
+    };
+    listed.to_string_lossy().into_owned()
+}
+
 /// Is `path` inside `root`? Guards the one place an untrusted-ish path reaches
 /// a sidecar argument and, later, the webview's asset scope.
 fn is_within(root: &Path, path: &Path) -> bool {
@@ -2944,7 +2954,7 @@ pub async fn import_job(
             title: probed.title,
             uploader: probed.uploader,
             duration_s: probed.duration_s,
-            path: file.to_string_lossy().to_string(),
+            path: listed(&root, &file),
             filesize,
             kind: "video".into(),
             root: root.to_string_lossy().into_owned(),
@@ -3021,7 +3031,7 @@ pub async fn import_job(
         title: probed.title,
         uploader: probed.uploader,
         duration_s: probed.duration_s,
-        path: mp3.to_string_lossy().to_string(),
+        path: listed(&root, &mp3),
         filesize,
         kind: "audio".into(),
         root: root.to_string_lossy().into_owned(),
