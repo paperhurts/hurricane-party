@@ -27,22 +27,37 @@ fn hdiutil(args: &[&str], at: &Path, done: impl Fn() -> bool) -> bool {
     false
 }
 
+/// Nothing is mounted there. Asked of the folder and not of the drive, which
+/// may be in and have no id.
 fn out(at: &Path) -> bool {
-    super::drives::volume_of(at).is_none()
+    use std::os::unix::fs::MetadataExt;
+    let on = |p: &Path| p.metadata().ok().map(|m| m.dev());
+    on(at).is_none() || on(at) == at.parent().and_then(on)
 }
 
 impl Stick {
     /// `format` is how Disk Utility calls it: a stick as it is sold is
     /// `ExFAT`.
     pub fn new(name: &str, format: &'static str) -> Stick {
-        let base = std::env::temp_dir().join(format!("hp-stick-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let base = base.canonicalize().unwrap();
-        let stick = Stick { base, format };
+        let stick = Stick::none_yet(name, format);
         let args = "create -ov -quiet -size 40m -volname HP -fs".split(' ');
         let args: Vec<_> = args.chain([format]).collect();
         assert!(hdiutil(&args, &stick.image(), || false));
         stick
+    }
+
+    /// Another with the same on it, to its serial number.
+    pub fn copy(&self, name: &str) -> Stick {
+        let stick = Stick::none_yet(name, self.format);
+        std::fs::copy(self.image(), stick.image()).unwrap();
+        stick
+    }
+
+    fn none_yet(name: &str, format: &'static str) -> Stick {
+        let base = std::env::temp_dir().join(format!("hp-stick-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let base = base.canonicalize().unwrap();
+        Stick { base, format }
     }
 
     fn image(&self) -> PathBuf {
