@@ -282,7 +282,7 @@ fn complaint<R: Read + Seek>(
     let silent = read.is_err()
         && file.failed.is_none()
         && kind == FileType::Mp4
-        && localimport::kind_of(path) == Some("video")
+        && localimport::kind_of(path) != Some("audio")
         && mp4::is_silent_film(&mut BufReader::new(&mut file)).unwrap_or(false);
     if let Some(e) = file.failed {
         return Err(e);
@@ -1504,7 +1504,8 @@ mod tests {
     fn a_film_with_no_sound_is_not_unreadable_for_it() {
         let dir = scratch("silent");
         let film = mp4::tests::mp4(&[b"vide"], "Beach");
-        for name in ["film.mp4", "film.m4v"] {
+        // The last is named as a stream yt-dlp is making, and is a person's.
+        for name in ["film.mp4", "film.m4v", "Race [2021].f1.mp4"] {
             let f = dir.join(name);
             std::fs::write(&f, &film).unwrap();
             assert!(

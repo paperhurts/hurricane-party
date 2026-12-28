@@ -41,14 +41,24 @@ struct Shown {
 /// Invariant (D270): only a file whose list reads whole is said to be one. A
 /// list that is broken off or runs into zeros, a track that does not say what
 /// it is, a film that ends before its own parts do or has only its list: each
-/// is an error or a no here, so the caller has nothing better to go by than the refusal it came
-/// with. A sound that is there and was not seen would be damage passed over.
+/// is an error or a no here, so the caller has nothing better to go by than
+/// the refusal it came with. A sound that is there and was not seen would be
+/// damage passed over. What the parts hold, the pictures and the numbers that
+/// say where each is, is not looked at, and `lofty` does not look at them in
+/// a film with sound.
 pub fn is_silent_film(file: &mut (impl Read + Seek)) -> io::Result<bool> {
     let end = file.seek(SeekFrom::End(0))?;
     let mut shown = Shown::default();
     walk(file, FILE, 0..end, &mut shown)?;
     let has = |what: &[u8; 4]| shown.tracks.contains(what);
-    Ok(shown.data && has(b"vide") && !has(b"soun") && !has(&[0; 4]))
+    Ok(shown.data && shown.tracks.iter().all(is_name) && has(b"vide") && !has(b"soun"))
+}
+
+/// Whether these four bytes can be the name of a part, or of what a track is.
+/// It is `lofty`'s rule, which reads no further than one that cannot: a name
+/// that zeros have got into may have been the sound's.
+fn is_name(name: &[u8; 4]) -> bool {
+    name.iter().all(|b| matches!(b, b' '..=b'~' | 0xa9))
 }
 
 /// Read every part in `span`, which is inside `holder`, and all of the list of
@@ -87,12 +97,15 @@ fn walk(
             }
             return Err(ErrorKind::InvalidData.into());
         };
+        if holder != FILE && !is_name(&name) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         shown.data |= holder == FILE && name == *b"mdat";
         if holder == b"moov" && name == *b"trak" {
             shown.tracks.push([0; 4]);
         }
         if holder == b"mdia" && name == *b"hdlr" {
-            // Its version and flags, a word that is always nought, and then
+            // Its version and flags, a word that is QuickTime's own, and then
             // what the track is.
             let mut says = [0u8; 12];
             file.seek(SeekFrom::Start(from))?;
@@ -142,7 +155,10 @@ pub mod tests {
         let udta = part(b"udta", &part(b"meta", &[vec![0; 4], ilst].concat()));
         let mut holds = part(b"mvhd", &[0; 100]);
         tracks.iter().for_each(|t| holds.extend(track(t)));
-        holds.extend(udta);
+        // With no title the tracks are the last thing in the list.
+        if !title.is_empty() {
+            holds.extend(udta);
+        }
         part(b"moov", &holds)
     }
 
@@ -217,8 +233,9 @@ pub mod tests {
         }
     }
 
-    /// A film that has lost its tail is not vouched for, wherever it was cut:
-    /// not even when its list is there whole, and nothing after it.
+    /// A film written in one piece that has lost its tail is not vouched for,
+    /// wherever it was cut: not even when its list is there whole, and nothing
+    /// after it.
     #[test]
     fn a_film_cut_short_is_not_vouched_for() {
         for whole in [mp4(&[b"vide"], "Beach"), list_last(&[b"vide"], "Beach")] {
@@ -230,16 +247,32 @@ pub mod tests {
 
     /// A file can keep its length when the power goes as it is written, and
     /// what had not reached the disk reads as zeros. A sound lost in them must
-    /// not leave a silent film behind.
+    /// not leave a silent film behind, whatever else the list holds.
     #[test]
     fn a_list_that_runs_into_zeros_is_not_vouched_for() {
-        for tracks in [&[b"vide", b"soun"][..], &[b"vide"]] {
-            for whole in [list_last(tracks, "Beach"), mp4(tracks, "Beach")] {
-                for zeros in at(&whole, b"moov")..=at(&whole, b"udta") {
+        for tracks in [[b"vide", b"soun"], [b"soun", b"vide"]] {
+            for title in ["Beach", ""] {
+                for whole in [list_last(&tracks, title), mp4(&tracks, title)] {
                     let mut hurt = whole.clone();
-                    hurt[zeros..].fill(0);
-                    assert_ne!(silent(hurt), Some(true), "{tracks:?}, from {zeros}");
+                    for zeros in (0..whole.len()).rev() {
+                        hurt[zeros] = 0;
+                        assert_ne!(silent(hurt.clone()), Some(true), "from {zeros}");
+                    }
+                    for (zeros, long) in (0..whole.len()).flat_map(|z| [(z, 4), (z, 64), (z, 512)])
+                    {
+                        let mut hurt = whole.clone();
+                        hurt[zeros..whole.len().min(zeros + long)].fill(0);
+                        assert_ne!(silent(hurt), Some(true), "{long} from {zeros}");
+                    }
                 }
+            }
+        }
+        // And a silent film has lost more than its title.
+        for whole in [list_last(&[b"vide"], "Beach"), mp4(&[b"vide"], "Beach")] {
+            for zeros in at(&whole, b"moov")..=at(&whole, b"udta") {
+                let mut hurt = whole.clone();
+                hurt[zeros..].fill(0);
+                assert_ne!(silent(hurt), Some(true), "from {zeros}");
             }
         }
     }
