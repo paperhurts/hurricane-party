@@ -25,8 +25,8 @@ Everything below follows from that.
 | Shell | **Tauri v2** | ~10 MB bundle vs Electron's ~150 MB. "Lightweight" is in the brief. Also: you already know it from doc-md. |
 | UI | **Svelte 5 + Vite** | Same reason. No reason to learn a second frontend stack. |
 | DB | **SQLite** through `rusqlite` (bundled) | Library metadata, playlists, job queue, settings. WAL mode for crash safety. |
-| Fetch | **yt-dlp** as Tauri sidecar (`externalBin`), with **deno** beside it for YouTube's JS challenges (D46) | 1800+ site extractors, maintained by people who fight YouTube full-time. Do not write your own. |
-| Transcode | **ffmpeg** as sidecar: yt-dlp's own build, pinned by checksum, or a person's own copy (D133) | Derive the MP3 from the downloaded file and attach its cover art. |
+| Fetch | **yt-dlp** as Tauri sidecar (`externalBin`; on a Mac its folder build, D262), with **deno** beside it for YouTube's JS challenges (D46) | 1800+ site extractors, maintained by people who fight YouTube full-time. Do not write your own. |
+| Transcode | **ffmpeg** as sidecar: yt-dlp's own build (on a Mac Jellyfin's, D262), pinned by checksum, or a person's own copy (D133) | Derive the MP3 from the downloaded file and attach its cover art. |
 | Playback | **HTML5 `<audio>` / `<video>`** via `convertFileSrc()` | See below — this is a real decision, not a default. |
 
 ### Why HTML5 audio instead of Rust-side (rodio/symphonia)
@@ -371,7 +371,7 @@ For each selected item:
 ```bash
 yt-dlp \
   --ffmpeg-location <ffmpeg in use: the bundled one, or the person's own (D133)> \
-  -f "bv*+ba/b" \                      # "bestaudio/best" when only audio is wanted
+  -f "bv*+ba/b" \                      # "bestaudio/best" when only audio is wanted; on a Mac, first the best it can show (D263)
   --embed-metadata \
   --write-thumbnail --convert-thumbnails jpg \
   --no-playlist \

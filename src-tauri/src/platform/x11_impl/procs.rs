@@ -3,6 +3,7 @@
 //! Not about X at all; here because this is the Linux platform. Both calls
 //! answer the question the Windows ones answer, the way Linux keeps it.
 
+use super::super::family::descendants;
 use super::super::ProcessTree;
 use std::path::{Path, PathBuf};
 
@@ -39,24 +40,6 @@ fn started(pid: u32) -> Option<u64> {
         &std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?,
         19,
     )
-}
-
-/// `pid` and everything it started, parents before children.
-fn descendants(pid: u32, table: &[(u32, u32)]) -> Vec<u32> {
-    let mut tree = vec![pid];
-    let mut i = 0;
-    while i < tree.len() {
-        let parent = tree[i];
-        tree.extend(
-            table
-                .iter()
-                .filter(|(p, pp)| *pp == parent && !tree.contains(p))
-                .map(|(p, _)| *p)
-                .collect::<Vec<_>>(),
-        );
-        i += 1;
-    }
-    tree
 }
 
 /// A program the app started (D221). Nothing is held: the tree is looked for
@@ -191,14 +174,6 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none(), "a stranger was ended");
         Tree::new(child.id()).end();
         assert!(!child.wait().unwrap().success());
-    }
-
-    #[test]
-    fn the_tree_is_every_descendant_and_nothing_else() {
-        let t = [(10, 1), (11, 10), (12, 11), (13, 10), (20, 1), (21, 20)];
-        let mut d = descendants(10, &t);
-        d.sort();
-        assert_eq!(d, vec![10, 11, 12, 13]);
     }
 
     #[test]

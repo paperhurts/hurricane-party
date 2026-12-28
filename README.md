@@ -55,11 +55,13 @@ For its icon in the dock and a place in the app grid, `tools/desktop-entry.sh` w
 `.desktop` file for this user that starts that build (`--remove` takes it away; #268).
 While it is there, the app grid starts that build and not an installed one.
 
+On a Mac with Apple silicon `tools/fetch-sidecars.sh` fetches that Mac's own three (D262).
+
 | Sidecar | Why | Decision |
 |---|---|---|
 | `yt-dlp` | The only extractor, ever | D2, D47 |
 | `deno` | JS runtime for yt-dlp's EJS challenges | D46 |
-| `ffmpeg` | MP3 extraction and cover art. yt-dlp's own build, pinned by checksum; a person can point the app at their own | D3, D133 |
+| `ffmpeg` | MP3 extraction and cover art. yt-dlp's own build (on a Mac, Jellyfin's), pinned by checksum; a person can point the app at their own | D3, D133, D262 |
 
 ### Getting a build without the toolchain
 

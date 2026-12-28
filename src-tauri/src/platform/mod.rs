@@ -337,6 +337,27 @@ pub trait WindowPlatform: Send + Sync {
     /// to the child for as long as it keeps the answer.
     fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree>;
 
+    /// Where yt-dlp is, on a system whose build of it is a folder and not the
+    /// one file that `externalBin` puts beside the player: a Mac (D262).
+    fn ytdlp(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// The video codecs this computer has no picture for, by the beginnings
+    /// of the names yt-dlp's formats give them, so that another is asked for
+    /// where a site has one (D263). None on Windows and Linux, whose engines
+    /// have their decoders with them or beside them (D239).
+    fn cannot_show(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Keep an idle computer from going to sleep for as long as the answer is
+    /// held (D264). The screen may still go dark. `None` where nothing is
+    /// held: Windows and Linux are left to the person's own settings.
+    fn keep_awake(&self, _why: &str) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
+
     /// Start a program of our own with no console window and nothing on its
     /// standard streams (#192, D157: Cap'n Capy). Here for the reason
     /// `hold_tree` is: without the flag, a console program started from a GUI
@@ -751,6 +772,9 @@ mod windows_impl;
 #[cfg(not(windows))]
 mod stub;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod family;
+
 #[cfg(target_os = "linux")]
 mod x11_impl;
 
@@ -810,5 +834,8 @@ mod tests {
         assert!(!p.displays_asleep());
         assert!(!p.show_no_activate(super::NativeWindow::NONE));
         assert!(!p.pages_can_hang());
+        assert_eq!(p.ytdlp(), None);
+        assert!(p.cannot_show().is_empty());
+        assert!(p.keep_awake("a test").is_none());
     }
 }

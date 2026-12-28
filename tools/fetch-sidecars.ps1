@@ -24,7 +24,8 @@
     pre-release, never latest: the download page reads latest), and change the
     pins here and in fetch-sidecars.sh, with licenses/THIRD-PARTY-NOTICES.md and
     the matching licence text updated in the same change: the release zip carries
-    that folder (D133).
+    that folder (D133). The Mac's own three are pinned in fetch-sidecars.sh alone,
+    and kept in sidecars-2026-12-mac (D262).
 
     Tauri resolves externalBin by appending the target triple, so each file is
     named <tool>-x86_64-pc-windows-msvc.exe. binaries/ is gitignored.

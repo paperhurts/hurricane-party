@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "externalBin": [
+      "binaries/ffmpeg",
+      "binaries/deno"
+    ],
+    "macOS": {
+      "files": {
+        "Resources/yt-dlp_macos": "binaries/yt-dlp_macos"
+      }
+    }
+  }
+}

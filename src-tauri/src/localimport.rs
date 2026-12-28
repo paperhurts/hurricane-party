@@ -72,6 +72,9 @@ pub struct ScanReport {
 /// The returned string is written straight into `media.kind`, so the two lists
 /// and the column cannot drift apart.
 pub(crate) fn kind_of(p: &Path) -> Option<&'static str> {
+    if is_macs_own(p) {
+        return None;
+    }
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     let kind = if AUDIO_EXTS.contains(&ext.as_str()) {
         "audio"
@@ -85,6 +88,29 @@ pub(crate) fn kind_of(p: &Path) -> Option<&'static str> {
     };
     // Nor what yt-dlp is still making, whatever its last extension is (D216).
     (!is_ytdlp_work_file(p)).then_some(kind)
+}
+
+/// How every file that `is_macs_own` tells begins: AppleDouble's number.
+pub(crate) const APPLE_DOUBLE: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+
+/// Whether this is the file a Mac writes beside each one on a drive that
+/// cannot hold what it keeps about them (D265): `._Song [abc123].mp4`, four
+/// kilobytes, on a stick as it is sold (exFAT). It has the whole name of the
+/// real one after the `._`, so it was a track to a scan, and the finished
+/// download to a lookup by `[id]`.
+///
+/// Told by how it begins and not by its name alone: yt-dlp keeps the dots of
+/// a title like `._. when the power goes`, and that is a real file. Only a
+/// file of such a name is opened for it. One that cannot be read is no track.
+pub(crate) fn is_macs_own(p: &Path) -> bool {
+    let named = p
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"));
+    named && {
+        let mut head = [0; 4];
+        let read = std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head));
+        read.is_err() || head == APPLE_DOUBLE
+    }
 }
 
 /// Whether this is a file yt-dlp is still making (D216): one stream of a
@@ -969,6 +995,32 @@ mod tests {
         assert_eq!(kind_of(Path::new("a/b/track.mp3.part")), None);
         assert_eq!(kind_of(Path::new("a/b/notes.txt")), None);
         assert_eq!(kind_of(Path::new("a/b/no-extension")), None);
+    }
+
+    /// D265: the file a Mac writes beside each one on a stick has the whole
+    /// name of the real one. Nor is it a track on the machine the stick goes
+    /// to next. A name that only begins with a dot, or has `._` inside, is one.
+    #[test]
+    fn what_a_mac_writes_beside_a_track_is_not_a_track() {
+        assert_eq!(kind_of(Path::new("a/._Song [abc123].mp3")), None);
+        assert_eq!(kind_of(Path::new("a/._clip.mp4")), None);
+        assert_eq!(kind_of(Path::new("a/.5 mm.mp3")), Some("audio"));
+        assert_eq!(kind_of(Path::new("a/Vol._2.mp3")), Some("audio"));
+        assert_eq!(kind_of(Path::new("._a/track.mp3")), Some("audio"));
+
+        let dir = std::env::temp_dir().join("hp-d265-scan");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("track.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("._track.mp3"), APPLE_DOUBLE).unwrap();
+        // A title may begin so too, and then it is a track.
+        std::fs::write(dir.join("._. (live).mp3"), b"ID3 and more").unwrap();
+        let mut found: Vec<_> = media_files(&dir)
+            .map(|e| e.file_name().to_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["._. (live).mp3", "track.mp3"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// D216: what yt-dlp is still making is not a track. The shapes are the

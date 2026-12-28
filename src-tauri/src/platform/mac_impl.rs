@@ -14,8 +14,8 @@
 //! (D247). wry turns off objc2's own check of a message's types, so the calls
 //! here are the crates' typed ones wherever there is one.
 //!
-//! Processes, folders, drives and the companion are the stub's until they are
-//! ported (#187).
+//! The folder watch, which drive a folder is on, and the companion are the
+//! stub's until they are ported (#187).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -39,7 +39,10 @@ use super::{
 };
 
 mod adjust;
+mod awake;
+mod drives;
 mod pointer;
+mod procs;
 mod strip;
 
 pub struct MacPlatform;
@@ -70,6 +73,50 @@ fn to_appkit(x: i32, y: i32, w: i32, h: i32, first_height: f64) -> NSRect {
 
 fn first_height() -> f64 {
     CGDisplayBounds(CGMainDisplayID()).size.height
+}
+
+/// The folder of yt-dlp's Mac build, and the program in it (D262).
+const YTDLP: &str = "yt-dlp_macos";
+
+/// Where that folder is: in the app's own, or in a debug build where
+/// `tools/fetch-sidecars.sh` puts it, so that nothing is copied. macOS looks
+/// through every library of a copy the first time it runs.
+fn ytdlp_folder() -> Option<PathBuf> {
+    let mut places = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let contents = exe.parent().and_then(Path::parent);
+        places.extend(contents.map(|c| c.join("Resources").join(YTDLP)));
+    }
+    #[cfg(debug_assertions)]
+    places.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(YTDLP),
+    );
+    places.into_iter().find(|dir| dir.join(YTDLP).is_file())
+}
+
+/// What WebKit has no picture for (D263): AV1 without a decoder in the chip,
+/// and HEVC by the name `hev1`, where `hvc1` plays. A format that says only
+/// h265 could be either.
+fn no_picture_for(av1_decoder: bool) -> &'static [&'static str] {
+    const ALL: [&str; 5] = ["av01", "av1", "hev", "h265", "h.265"];
+    if av1_decoder {
+        &ALL[2..]
+    } else {
+        &ALL
+    }
+}
+
+#[link(name = "VideoToolbox", kind = "framework")]
+extern "C" {
+    fn VTIsHardwareDecodeSupported(codec: u32) -> u8;
+}
+
+/// Whether this Mac's chip decodes AV1, asked as WebKit asks it. From the M3.
+fn decodes_av1() -> bool {
+    // SAFETY: a number in, a Boolean out, on any thread.
+    unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"av01")) != 0 }
 }
 
 /// Runs what AppKit or the main queue called us for. A panic may not unwind
@@ -382,7 +429,19 @@ impl WindowPlatform for MacPlatform {
     }
 
     fn hold_tree(&self, pid: u32) -> Box<dyn ProcessTree> {
-        StubPlatform.hold_tree(pid)
+        Box::new(procs::Tree::new(pid))
+    }
+
+    fn ytdlp(&self) -> Option<PathBuf> {
+        ytdlp_folder().map(|dir| dir.join(YTDLP))
+    }
+
+    fn cannot_show(&self) -> &'static [&'static str] {
+        no_picture_for(decodes_av1())
+    }
+
+    fn keep_awake(&self, why: &str) -> Option<Box<dyn Send + Sync>> {
+        Some(Box::new(awake::Awake::new(why)))
     }
 
     fn spawn_quiet(&self, exe: &Path, args: &[&str]) -> std::io::Result<Child> {
@@ -402,7 +461,7 @@ impl WindowPlatform for MacPlatform {
     }
 
     fn open_folder(&self, path: &Path) -> Result<(), String> {
-        StubPlatform.open_folder(path)
+        drives::open_folder(path)
     }
 
     fn watch_tree(
@@ -418,7 +477,7 @@ impl WindowPlatform for MacPlatform {
     }
 
     fn disk_space(&self, path: &Path) -> Option<DiskSpace> {
-        StubPlatform.disk_space(path)
+        drives::disk_space(path)
     }
 
     fn volume_of(&self, path: &Path) -> Option<Volume> {
@@ -484,6 +543,18 @@ mod tests {
         p.set_topmost(none, true);
         p.restore_no_activate(none);
         p.show_minimized_no_activate(none);
+    }
+
+    #[test]
+    fn only_a_chip_with_a_decoder_shows_av1() {
+        assert!(no_picture_for(false).contains(&"av01"));
+        assert!(!no_picture_for(true).iter().any(|c| c.starts_with("av")));
+        for chip in [false, true] {
+            assert!(no_picture_for(chip).contains(&"hev"));
+            assert!(!no_picture_for(chip).contains(&"hvc"));
+        }
+        // The real call answers, whichever chip this is.
+        assert_eq!(MacPlatform.cannot_show(), no_picture_for(decodes_av1()));
     }
 
     #[test]

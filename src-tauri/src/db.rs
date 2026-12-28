@@ -248,6 +248,11 @@ pub fn open(path: &PathBuf) -> Result<Connection, DbError> {
     // NORMAL is the right pairing with WAL — FULL fsyncs every commit and the
     // job queue commits on every progress tick.
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // On a Mac an fsync leaves the drive to write in what order it likes, so
+    // a power cut could keep the database and lose the log it was made from
+    // (D264). This asks for the call that waits for the drive, where the log
+    // is folded in. Windows and Linux have no such call and do as before.
+    conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
 
@@ -1355,6 +1360,7 @@ mod tests {
         let conn = open(&path).unwrap();
         assert_eq!(pragma(&conn, "journal_mode"), "wal");
         assert_eq!(pragma(&conn, "synchronous"), "1", "NORMAL, WAL's pairing");
+        assert_eq!(pragma(&conn, "checkpoint_fullfsync"), "1", "a Mac's (D264)");
         // On, whoever turned them on: the bundled SQLite is built with them
         // on, so this notices `open` switching them off, and would not
         // notice its own line going while that build default stands.
