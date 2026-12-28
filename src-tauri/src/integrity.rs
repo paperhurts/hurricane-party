@@ -42,7 +42,7 @@
 
 use crate::db::{self, Db, DbError};
 use crate::drives::Presence;
-use crate::mp4;
+use crate::{localimport, mp4};
 use lofty::file::{AudioFile, FileType};
 use lofty::probe::Probe;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -181,7 +181,8 @@ fn examine_through<R: Read + Seek>(
 
     let Some(was) = sha256 else {
         // Never fingerprinted, so there are no bytes to hold it to: the tag
-        // reader is asked first, and a file it refuses is not read through.
+        // reader is asked first, and a file with something against it is not
+        // read through.
         return match complaint(path, &open, duration_s) {
             Err(e) => not_read(e),
             Ok(Some(why)) => Outcome::Unreadable(why),
@@ -197,7 +198,8 @@ fn examine_through<R: Read + Seek>(
         // passes, whatever the tag reader makes of it. A fingerprint is only
         // ever written for a file the reader opened and did not find short
         // of the length recorded for it, or one it has no reader for, which
-        // is held to its bytes and nothing more, or one a person accepted;
+        // is held to its bytes and nothing more, or a film with no sound,
+        // which is held to them too (D270), or one a person accepted;
         // and what the reader makes of a file follows from its bytes. So
         // these bytes were found good, or were never the reader's to judge,
         // or were taken as they are, and asking again could only take an
@@ -275,10 +277,12 @@ fn complaint<R: Read + Seek>(
     // `lofty` reads the length of a sound, and refuses an MP4 that has none
     // as it refuses a broken one, so the file's own list of tracks is asked
     // which it is. Such a film is then as one `lofty` has no reader for:
-    // fingerprinted, and held to its bytes.
+    // fingerprinted, and held to its bytes. A track (.m4a) with no sound has
+    // nothing to play, and stays refused.
     let silent = read.is_err()
         && file.failed.is_none()
         && kind == FileType::Mp4
+        && localimport::kind_of(path) == Some("video")
         && mp4::is_silent_film(&mut BufReader::new(&mut file)).unwrap_or(false);
     if let Some(e) = file.failed {
         return Err(e);
@@ -1522,8 +1526,9 @@ mod tests {
                 Outcome::Changed,
                 "{name}"
             );
-            // And one that is damaged is still found: cut short, and with a
-            // sound that has lost what says how long it is.
+            // And one that is damaged is still found: cut short, with a sound
+            // that has lost what says how long it is, and with one that the
+            // power took as the end of the file was written.
             std::fs::write(&f, &film[..film.len() - 1000]).unwrap();
             assert!(
                 matches!(examine(&f, None, None), Outcome::Unreadable(_)),
@@ -1537,7 +1542,19 @@ mod tests {
                 matches!(examine(&f, None, None), Outcome::Unreadable(_)),
                 "{name}: a damaged sound"
             );
+            let mut lost = mp4::tests::list_last(&[b"vide", b"soun"], "Beach");
+            let zeros = mp4::tests::at(&lost, b"stco") + 20;
+            lost[zeros..].fill(0);
+            std::fs::write(&f, lost).unwrap();
+            assert!(
+                matches!(examine(&f, None, None), Outcome::Unreadable(_)),
+                "{name}: a sound that was lost"
+            );
         }
+        // A track with no sound in it is not a film without any.
+        let f = dir.join("song.m4a");
+        std::fs::write(&f, &film).unwrap();
+        assert!(matches!(examine(&f, None, None), Outcome::Unreadable(_)));
         // A read the drive fails is no verdict, whoever was reading (D205):
         // failed at any point on the way, the film is not read, until there
         // is nothing left to fail.

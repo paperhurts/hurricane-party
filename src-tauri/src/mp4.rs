@@ -3,65 +3,73 @@
 //!
 //! `lofty` reads tags and the length of a sound, and a film with no sound has
 //! none to read, so it refuses the file, healthy and playing, in the same way
-//! as one it can make nothing of. Which of the two it is stands at the front
-//! of the file's own list of tracks, and that is all that is read here.
+//! as one it can make nothing of. Which of the two it is stands in the file's
+//! own list of tracks. That list, and the size of each part of the file, is
+//! all that is read here.
 
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
+/// The parts of a file that the film is in. Something may follow them that is
+/// no MP4 at all, a block of the camera's own.
+const FILM: [&[u8; 4]; 3] = [b"moov", b"moof", b"mdat"];
+
+/// The file itself, as the holder of its parts. No part has this name.
+const FILE: &[u8; 4] = b"    ";
+
+/// What holds the list of tracks, and what is in it: `(holder, held)`, from
+/// the file down to where each track says where its pictures are.
+const LIST: [(&[u8; 4], &[u8; 4]); 5] = [
+    (FILE, b"moov"),
+    (b"moov", b"trak"),
+    (b"trak", b"mdia"),
+    (b"mdia", b"minf"),
+    (b"minf", b"stbl"),
+];
+
+/// What a file has shown of itself.
+#[derive(Default)]
+struct Shown {
+    /// What each track says it is, and zeros until it has said.
+    tracks: Vec<[u8; 4]>,
+    /// Whether there is anything for them to play.
+    data: bool,
+}
+
 /// Whether an MP4 says that it holds a picture and no sound.
 ///
 /// Invariant (D270): only a file whose list reads whole is said to be one. A
-/// list that is broken off, a track that does not say what it is, a file that
-/// ends before its own parts do: each is an error or a no here, so the caller
-/// has nothing better to go by than the refusal it came with.
+/// list that is broken off or runs into zeros, a track that does not say what
+/// it is, a film that ends before its own parts do or has only its list: each
+/// is an error or a no here, so the caller has nothing better to go by than the refusal it came
+/// with. A sound that is there and was not seen would be damage passed over.
 pub fn is_silent_film(file: &mut (impl Read + Seek)) -> io::Result<bool> {
-    let mut parts = 0..file.seek(SeekFrom::End(0))?;
-    let Some(mut moov) = next(file, &mut parts, b"moov")? else {
-        return Ok(false);
-    };
-    let mut picture = false;
-    while let Some(mut trak) = next(file, &mut moov, b"trak")? {
-        let Some(mut mdia) = next(file, &mut trak, b"mdia")? else {
-            return Ok(false);
-        };
-        let Some(hdlr) = next(file, &mut mdia, b"hdlr")? else {
-            return Ok(false);
-        };
-        // Its version and flags, a word that is always nought, and then what
-        // the track is.
-        let mut says = [0u8; 12];
-        file.seek(SeekFrom::Start(hdlr.start))?;
-        file.read_exact(&mut says)?;
-        match &says[8..] {
-            b"soun" => return Ok(false),
-            b"vide" => picture = true,
-            // Subtitles, a timecode, what a phone writes beside a film.
-            _ => {}
-        }
-    }
-    // On to the end of the file, for the part that would run past it: a film
-    // whose list came first and whose tail was lost.
-    while next(file, &mut parts, b"moov")?.is_some() {}
-    Ok(picture)
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut shown = Shown::default();
+    walk(file, FILE, 0..end, &mut shown)?;
+    let has = |what: &[u8; 4]| shown.tracks.contains(what);
+    Ok(shown.data && has(b"vide") && !has(b"soun") && !has(&[0; 4]))
 }
 
-/// What is inside the next part called `name` in `span`, which is moved on to
-/// where that part ends. A part is its size, its name, and what it holds.
-fn next(
+/// Read every part in `span`, which is inside `holder`, and all of the list of
+/// tracks under it.
+fn walk(
     file: &mut (impl Read + Seek),
-    span: &mut Range<u64>,
-    name: &[u8; 4],
-) -> io::Result<Option<Range<u64>>> {
+    holder: &[u8; 4],
+    mut span: Range<u64>,
+    shown: &mut Shown,
+) -> io::Result<()> {
     // Fewer bytes than a part's own head are filler.
     while span.end - span.start >= 8 {
         let mut head = [0u8; 8];
         file.seek(SeekFrom::Start(span.start))?;
         file.read_exact(&mut head)?;
-        let [a, b, c, d, called @ ..] = head;
+        let [a, b, c, d, name @ ..] = head;
         let (from, to) = match u32::from_be_bytes([a, b, c, d]) {
-            // To the end of what holds it.
-            0 => (span.start + 8, Some(span.end)),
+            // To the end of the file, which only a part of the file may say.
+            // Further in, it is what a lost write leaves: zeros, that would
+            // swallow every track after them.
+            0 => (span.start + 8, (holder == FILE).then_some(span.end)),
             // Too long for the four bytes: the next eight say.
             1 => {
                 let mut long = [0u8; 8];
@@ -71,17 +79,34 @@ fn next(
             }
             size => (span.start + 8, span.start.checked_add(size.into())),
         };
-        // One that ends before it begins, or runs past what holds it. The
-        // first would also be read for ever.
-        let to = to
-            .filter(|to| (from..=span.end).contains(to))
-            .ok_or(ErrorKind::InvalidData)?;
-        span.start = to;
-        if called == *name {
-            return Ok(Some(from..to));
+        // One that ends before it begins, which would also be read for ever,
+        // or that runs past what holds it.
+        let Some(to) = to.filter(|to| (from..=span.end).contains(to)) else {
+            if holder == FILE && !FILM.contains(&&name) {
+                return Ok(());
+            }
+            return Err(ErrorKind::InvalidData.into());
+        };
+        shown.data |= holder == FILE && name == *b"mdat";
+        if holder == b"moov" && name == *b"trak" {
+            shown.tracks.push([0; 4]);
         }
+        if holder == b"mdia" && name == *b"hdlr" {
+            // Its version and flags, a word that is always nought, and then
+            // what the track is.
+            let mut says = [0u8; 12];
+            file.seek(SeekFrom::Start(from))?;
+            file.read_exact(&mut says)?;
+            if let Some(track) = shown.tracks.last_mut() {
+                track.copy_from_slice(&says[8..]);
+            }
+        }
+        if LIST.contains(&(holder, &name)) {
+            walk(file, &name, from..to, shown)?;
+        }
+        span.start = to;
     }
-    Ok(None)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -97,8 +122,12 @@ pub mod tests {
 
     fn track(what: &[u8; 4]) -> Vec<u8> {
         let hdlr = part(b"hdlr", &[&[0; 8][..], what, &[0; 13]].concat());
-        // Before the part that is looked for there is always another.
-        let mdia = part(b"mdia", &[part(b"mdhd", &[0; 24]), hdlr].concat());
+        // Where its pictures are, and before it a second `hdlr`, which old
+        // QuickTime files have here and which says nothing of the track.
+        let data = part(b"hdlr", &[&[0; 8][..], b"alis", &[0; 13]].concat());
+        let stbl = [part(b"stsz", &[5; 40]), part(b"stco", &[6; 40])].concat();
+        let minf = part(b"minf", &[data, part(b"stbl", &stbl)].concat());
+        let mdia = part(b"mdia", &[part(b"mdhd", &[0; 24]), hdlr, minf].concat());
         part(b"trak", &[part(b"tkhd", &[0; 84]), mdia].concat())
     }
 
@@ -117,11 +146,24 @@ pub mod tests {
         part(b"moov", &holds)
     }
 
+    fn ftyp() -> Vec<u8> {
+        part(b"ftyp", b"isom\0\0\x02\0isommp41")
+    }
+
     /// An MP4 of these tracks, with a title: enough of one for `lofty` to
     /// open it or refuse it as it does a real one.
     pub fn mp4(tracks: &[&[u8; 4]], title: &str) -> Vec<u8> {
-        let ftyp = part(b"ftyp", b"isom\0\0\x02\0isommp41");
-        [ftyp, list(tracks, title), part(b"mdat", &[7; 4000])].concat()
+        [ftyp(), list(tracks, title), part(b"mdat", &[7; 4000])].concat()
+    }
+
+    /// The same, written straight through, so that its list stands last.
+    pub fn list_last(tracks: &[&[u8; 4]], title: &str) -> Vec<u8> {
+        [ftyp(), part(b"mdat", &[7; 4000]), list(tracks, title)].concat()
+    }
+
+    /// Where the part called `name` begins.
+    pub fn at(film: &[u8], name: &[u8; 4]) -> usize {
+        film.windows(4).position(|w| w == name).unwrap() - 4
     }
 
     fn silent(bytes: Vec<u8>) -> Option<bool> {
@@ -140,13 +182,15 @@ pub mod tests {
         // No picture either: nothing says that this is a film.
         assert_eq!(silent(mp4(&[], "")), Some(false));
         assert_eq!(silent(mp4(&[b"text"], "")), Some(false));
+        // A track that does not say what it is may be the sound.
+        assert_eq!(silent(mp4(&[b"vide", &[0; 4]], "")), Some(false));
     }
 
     /// The list stands last in a file that was written straight through, and
     /// a part can be too long for its size to fit the usual place.
     #[test]
     fn the_list_is_found_wherever_it_stands() {
-        let ftyp = part(b"ftyp", b"isom\0\0\x02\0isommp41");
+        assert_eq!(silent(list_last(&[b"vide"], "Beach")), Some(true));
         let mdat = [
             &1u32.to_be_bytes()[..],
             b"mdat",
@@ -154,37 +198,68 @@ pub mod tests {
             &[7; 500],
         ]
         .concat();
-        let last = [ftyp.clone(), mdat, list(&[b"vide"], "Beach")].concat();
+        let last = [ftyp(), mdat, list(&[b"vide"], "Beach")].concat();
         assert_eq!(silent(last), Some(true));
         // And a last part may say only that it goes on to the end.
         let open = [&0u32.to_be_bytes()[..], b"mdat", &[7; 500]].concat();
-        let first = [ftyp, list(&[b"vide"], "Beach"), open].concat();
+        let first = [ftyp(), list(&[b"vide"], "Beach"), open].concat();
         assert_eq!(silent(first), Some(true));
     }
 
-    /// A film that has lost its tail, wherever it was cut, is not vouched for,
-    /// and neither is one whose list has been written over.
+    /// A camera may write a block of its own after the film.
     #[test]
-    fn a_damaged_one_is_not_said_to_be_a_silent_film() {
-        let whole = mp4(&[b"vide"], "Beach");
-        for len in 0..whole.len() {
-            // Between two parts nothing shows that a third was there.
-            let clean = silent(whole[..len].to_vec()) == Some(true);
-            let at_a_seam = len >= whole.len() - 4008 && len < whole.len() - 4000;
-            assert_eq!(clean, at_a_seam, "cut at {len}");
+    fn what_follows_the_film_is_not_the_films() {
+        for film in [mp4(&[b"vide"], ""), list_last(&[b"vide"], "")] {
+            for more in [&[0; 64][..], b"SEFH\x6a\0\0\0\x02\0\0\0SEFT", &[0xc3; 27]] {
+                let both = [&film[..], more].concat();
+                assert_eq!(silent(both), Some(true), "{more:?}");
+            }
         }
-        let at = |name: &[u8]| whole.windows(4).position(|w| w == name).unwrap();
-        for (name, size) in [(&b"trak"[..], 0xffff_ffff), (b"trak", 3), (b"mdia", 2)] {
-            let mut hurt = whole.clone();
-            let size: u32 = size;
-            hurt[at(name) - 4..at(name)].copy_from_slice(&size.to_be_bytes());
-            assert_ne!(silent(hurt), Some(true), "a size of {size}");
+    }
+
+    /// A film that has lost its tail is not vouched for, wherever it was cut:
+    /// not even when its list is there whole, and nothing after it.
+    #[test]
+    fn a_film_cut_short_is_not_vouched_for() {
+        for whole in [mp4(&[b"vide"], "Beach"), list_last(&[b"vide"], "Beach")] {
+            for len in 0..whole.len() {
+                assert_ne!(silent(whole[..len].to_vec()), Some(true), "cut at {len}");
+            }
+        }
+    }
+
+    /// A file can keep its length when the power goes as it is written, and
+    /// what had not reached the disk reads as zeros. A sound lost in them must
+    /// not leave a silent film behind.
+    #[test]
+    fn a_list_that_runs_into_zeros_is_not_vouched_for() {
+        for tracks in [&[b"vide", b"soun"][..], &[b"vide"]] {
+            for whole in [list_last(tracks, "Beach"), mp4(tracks, "Beach")] {
+                for zeros in at(&whole, b"moov")..=at(&whole, b"udta") {
+                    let mut hurt = whole.clone();
+                    hurt[zeros..].fill(0);
+                    assert_ne!(silent(hurt), Some(true), "{tracks:?}, from {zeros}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_list_is_not_vouched_for() {
+        let whole = mp4(&[b"vide"], "Beach");
+        for name in [b"trak", b"mdia", b"minf", b"stbl", b"stco"] {
+            for size in [u32::MAX, 7, 3, 0] {
+                let mut hurt = whole.clone();
+                let head = at(&whole, name);
+                hurt[head..head + 4].copy_from_slice(&size.to_be_bytes());
+                assert_ne!(silent(hurt), Some(true), "{name:?} of {size}");
+            }
         }
         let mut unnamed = whole.clone();
-        let hdlr = at(b"hdlr");
+        let hdlr = at(&whole, b"hdlr") + 4;
         unnamed[hdlr..hdlr + 4].copy_from_slice(b"free");
         assert_eq!(silent(unnamed), Some(false));
-        assert_eq!(silent(b"this is not an mp4".to_vec()), None);
+        assert_eq!(silent(b"this is not an mp4".to_vec()), Some(false));
         assert_eq!(silent(Vec::new()), Some(false));
     }
 }
