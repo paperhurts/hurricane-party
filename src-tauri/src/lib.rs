@@ -693,28 +693,28 @@ fn list_roots(app: AppHandle) -> Result<Vec<localimport::Root>, db::DbError> {
     localimport::list_roots(&conn, &app.state::<drives::Presence>())
 }
 
-/// The root a track is under, named, when its drive is out (D143). Main asks
-/// when a file will not open, so it says "plug it in" rather than offering to
-/// remove a track that is only away.
+/// What became of the file of a track that would not open (D259), for the
+/// window that has to say so: its drive is out (D143), it has gone, or it is
+/// there and this computer cannot play it. `None` for no such track.
 ///
 /// The file not opening is newer than the root's last answer, so a root that
-/// was there is asked again. One that was out already is not waited for.
+/// was there is asked again. One that has said it is out is not waited for.
 #[tauri::command]
-async fn track_drive_out(app: AppHandle, id: i64) -> Result<Option<String>, db::DbError> {
-    let root = {
+async fn track_file(app: AppHandle, id: i64) -> Result<Option<library::TrackFile>, db::DbError> {
+    let found = {
         let state = app.state::<Db>();
         let conn = state.0.lock().unwrap();
-        drives::root_of(&conn, id)?
+        library::file_under(&conn, id)?
     };
-    let Some(root) = root else {
+    let Some((root, relpath)) = found else {
         return Ok(None);
     };
-    if !app.state::<drives::Presence>().there(&root.path) {
-        return Ok(Some(root.label));
+    if app.state::<drives::Presence>().out(&root.path) {
+        return Ok(Some(library::TrackFile::Away { drive: root.label }));
     }
     off_the_windows(move || {
-        let there = drives::check(&app, &root.path, root.volume.as_deref());
-        (!there).then_some(root.label)
+        let there = || drives::check(&app, &root.path, root.volume.as_deref());
+        Some(library::track_file(&root, &relpath, there))
     })
     .await
 }
@@ -2418,7 +2418,7 @@ pub fn run() {
             read_skin,
             add_local_folder,
             list_roots,
-            track_drive_out,
+            track_file,
             remove_from_library,
             remove_tracks,
             prune_root,
@@ -2429,6 +2429,9 @@ pub fn run() {
             report_palette,
             transport,
             transport_state,
+            media_keys::media_key,
+            media_keys::media_shown,
+            webview::engine,
             track_level,
             viz_frame,
             viz_demand,

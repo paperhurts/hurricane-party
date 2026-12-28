@@ -33,8 +33,8 @@ export function playStep(held: boolean, stopped: boolean, failed: boolean): Play
  * (D97), and so is opening a track again. Main holds the path it was handed
  * before the open failed, and a drive that comes back under another letter
  * takes its files to another path (D143): read again from the element, the
- * old path fails again, and a file that is there is called moved or deleted,
- * with the offer to remove its row. The library holds the row as it is now.
+ * old path fails again, for a file that is there. The library holds the row
+ * as it is now.
  */
 export function playAsks(step: PlayStep): "player:start" | "player:reopen" | null {
   if (step === "start") return "player:start";
@@ -82,8 +82,8 @@ export function handedBack<T extends { id: number }>(
  *
  * An `AbortError` is no refusal: it is how the element says a newer load or a
  * pause overtook this `play()` before it began, and whatever overtook it has
- * its own say. And when the element holds an error, its own verdict ("moved
- * or deleted?") is the specific one. The words are for what is left.
+ * its own say. And when the element holds an error, its own verdict ("can't
+ * open this file") is the specific one. The words are for what is left.
  */
 export function playRefusal(e: unknown, failed: boolean): string | null {
   if (failed) return null;
@@ -318,4 +318,125 @@ export function windowTitle(held: { title: string } | null, bare: string): strin
  */
 export function stripSays(error: string | null, video: boolean): string | null {
   return video ? null : error;
+}
+
+/**
+ * Whether a file loaded anew at `at` seconds lands no further off than a
+ * seek there would. A FLAC does not in WebKit: it lands seconds early, 2 at a
+ * quarter of a minute and 9 at two thirds of one (D258). At its start any
+ * file is right.
+ */
+export function landsLikeASeek(path: string, at: number): boolean {
+  return at === 0 || !/\.flac$/i.test(path);
+}
+
+/** The longest MP3 that is loaded anew at a pause where old sound would follow, in seconds. */
+const MP3_ANEW = 600;
+
+/**
+ * Whether a pause does better to load a file of this kind anew than to leave
+ * it. A place reached by playing is right, and one loaded anew is only as
+ * right as the kind lets it be: exact in an M4A, a WAV and an AIFF, and in an
+ * MP3 off by what its index rounds away, half a second in a song and seconds
+ * in an hour's mix, and the clock is off with it from then on. Left alone, the
+ * track skips a quarter to half a second and the clock is right; or, where a
+ * seek is loaded anew too (`old`), it begins with up to a second and a half of
+ * old sound, and then a song does better loaded anew (D258).
+ */
+export function betterAnew(path: string, secs: number, old: boolean): boolean {
+  if (/\.(m4a|wav|aiff?)$/i.test(path)) return true;
+  return old && /\.mp3$/i.test(path) && secs <= MP3_ANEW;
+}
+
+/**
+ * Whether Main, having just paused its track, loads the file anew where it
+ * stands, for an engine that needs it (`Engine.anew_on_pause`, D258). Only a
+ * track that has begun and goes on from there: not one that has ended, or
+ * that is on its way to another place, and never one that failed, which
+ * would hide what is wrong.
+ */
+export function anewAtPause(el: { ended: boolean; seeking: boolean; error: unknown }, begun: boolean): boolean {
+  return begun && !el.ended && !el.seeking && !el.error;
+}
+
+/** What became of a file that would not open (Rust's `library::TrackFile`, D259). */
+export type TrackFile = { is: "away"; drive: string } | { is: "gone" } | { is: "there" } | { is: "unread" };
+
+/** The words for it, and whether they offer to remove the row. */
+export type Said = { said: string; remove: boolean };
+
+/**
+ * What a player window says of a file that would not open. The element says
+ * the same of one that has gone as of one it cannot play, so until the disk
+ * has been asked (`null`) no more is said than is known. Only one that has
+ * gone is offered for removal (#78): said of a file that is there, "Moved or
+ * deleted?" is untrue, and the remove beside it takes the row of a file
+ * that plays on another computer.
+ */
+export function fileSays(file: TrackFile | null, what: "file" | "video"): Said {
+  const words = (said: string, remove = false) => ({ said, remove });
+  const video = what === "video";
+  switch (file?.is) {
+    case "gone":
+      return words("Can't open this file. Moved or deleted?", true);
+    case "away":
+      return words(
+        video
+          ? `This video is on ${file.drive}, which isn't plugged in. Plug it in and it plays.`
+          : `On ${file.drive}, which isn't plugged in`,
+      );
+    case "there":
+      return words(
+        video ? "This computer can't play this video. Its file is still there." : "This computer can't play this file",
+      );
+    case "unread":
+      return words("This file could not be read");
+    default:
+      return words("Can't open this file");
+  }
+}
+
+/** The same in the library, where the row is, by its title. */
+export function rowSays(title: string, file: TrackFile | null): Said {
+  switch (file?.is) {
+    case "gone":
+      return { said: `Can't open “${title}”. Moved or deleted?`, remove: true };
+    case "away":
+      return { said: `“${title}” is on ${file.drive}, which isn't plugged in. Plug it in and it plays.`, remove: false };
+    case "there":
+      return { said: `“${title}” is there, but this computer can't play it.`, remove: false };
+    case "unread":
+      return { said: `“${title}” is there, but it could not be read.`, remove: false };
+    default:
+      return { said: `Can't open “${title}”.`, remove: false };
+  }
+}
+
+/** `HTMLMediaElement.HAVE_CURRENT_DATA` and `NETWORK_IDLE`. */
+const HAVE_CURRENT_DATA = 2;
+const NETWORK_IDLE = 1;
+
+/** Whether a video that has told its size and length has its first picture. */
+export function hasPicture(el: { readyState: number }): boolean {
+  return el.readyState >= HAVE_CURRENT_DATA;
+}
+
+/**
+ * Whether a video that has told its size and length will never play, looked
+ * at some seconds later: the element is waiting for nothing more from the
+ * file, and has no first picture. WebKit leaves an AV1 WebM so for good on a
+ * Mac with no decoder for it, with no error (`Engine.blind_without_error`).
+ */
+export function neverPlays(el: { readyState: number; networkState: number }): boolean {
+  return !hasPicture(el) && el.networkState === NETWORK_IDLE;
+}
+
+/**
+ * Whether a video that is playing has a picture track and no picture. WebKit
+ * plays the sound alone of an AV1 MP4 with chapters, as yt-dlp writes them,
+ * on a Mac with no decoder for it, and says nothing. A file with no picture
+ * in it has no picture track.
+ */
+export function soundAlone(el: { videoWidth: number; videoTracks?: { length: number } }): boolean {
+  return el.videoWidth === 0 && (el.videoTracks?.length ?? 0) > 0;
 }

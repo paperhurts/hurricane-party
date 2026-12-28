@@ -10,7 +10,7 @@
   import { alertsStale, issued, readout, type RadarStatus } from "./lib/radar";
   import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
-  import { handedBack } from "./lib/player";
+  import { handedBack, rowSays, type TrackFile } from "./lib/player";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
   import { doneLine, MARKS_READ_ON, offerShowing, quietLine, type Report } from "./lib/integrity";
   import { againAsk, againLine, onItsWay } from "./lib/again";
@@ -164,8 +164,8 @@
   let selected = $state<number[]>([]);
   // A track Main could not open. It says so in its own strip; this is the
   // same message where the row is, with the way out beside it.
-  // `drive` names the root when the file is on a drive that is out (D143).
-  let missing = $state<{ id: number; title: string; drive?: string | null } | null>(null);
+  // `file` is what became of its file, null until the disk has said (D259).
+  let missing = $state<{ id: number; title: string; file: TrackFile | null } | null>(null);
   // The track that verdict is being asked about. A drive that is going can
   // take half a minute to say so (D218).
   let missingAsked: number | null = null;
@@ -720,14 +720,15 @@
       // offer to remove the row (#78).
       listen<{ id: number; title: string }>("player:missing", async (e) => {
         // A file on a drive that is out is not gone, and not a row to offer
-        // to remove (D143). The roots are listed again too: the drive went
-        // since they were last looked at, or this row would not have played.
+        // to remove (D143), and nor is one this computer cannot play (D259).
+        // With a drive out the roots are listed again too: it went since they
+        // were last looked at, or this row would not have played.
         const id = (missingAsked = e.payload.id);
-        const drive = await invoke<string | null>("track_drive_out", { id }).catch(() => null);
+        const file = await invoke<TrackFile | null>("track_file", { id }).catch(() => null);
         // By now another track may have been started, or this one removed.
         if (missingAsked !== id || !tracks.some((t) => t.id === id)) return;
-        missing = { ...e.payload, drive };
-        if (drive) refreshLibrary();
+        missing = { ...e.payload, file };
+        if (file?.is === "away") refreshLibrary();
       }),
       // ...and hands a track that failed to open back here when Play is
       // pressed on it, on Main, the strip, the tray or the pipe (D209). The
@@ -1397,7 +1398,8 @@
     // A row greyed because its drive is out does not play (D143). Its button
     // is off too; this is for anything else that asks.
     if (!here(t)) {
-      missing = { id: t.id, title: t.title, drive: roots.find((r) => r.id === t.root_id)?.label ?? null };
+      const root = roots.find((r) => r.id === t.root_id);
+      missing = { id: t.id, title: t.title, file: root ? { is: "away", drive: root.label } : null };
       return;
     }
     // The cursor moves for either kind, so next and prev walk on from a video
@@ -2029,18 +2031,17 @@
 
   {#if error}<p class="error">{error}</p>{/if}
 
-  <!-- Main could not open the file (#43). The same words it shows, here where
-       the row is, with the way out (#78). The file is already gone, so there
-       is nothing to offer to delete. -->
-  {#if missing?.drive}
-    <!-- Not gone, only away: nothing to remove (D143). -->
-    <p class="notice">
-      <span>“{missing.title}” is on {missing.drive}, which isn't plugged in. Plug it in and it plays.</span>
-    </p>
-  {:else if missing}
-    <p class="error">
-      <span>Can't open “{missing.title}”. Moved or deleted?</span>
-      <button class="mini" onclick={() => removeTrack(missing!.id)}>Remove from library</button>
+  <!-- Main could not open the file (#43). What became of it, here where the
+       row is, with the way out if it has gone (#78): then there is nothing to
+       offer to delete. Away with its drive (D143), or there and not to be
+       played here (D259), there is nothing to remove. -->
+  {#if missing}
+    {@const m = rowSays(missing.title, missing.file)}
+    <p class={m.remove ? "error" : "notice"}>
+      <span>{m.said}</span>
+      {#if m.remove}
+        <button class="mini" onclick={() => removeTrack(missing!.id)}>Remove from library</button>
+      {/if}
     </p>
   {/if}
 

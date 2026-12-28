@@ -6,7 +6,13 @@
   import { invoke } from "@tauri-apps/api/core";
   import { mediaSrc } from "../lib/media";
   import {
+    anewAtPause,
     askSays,
+    betterAnew,
+    canPlay,
+    fileSays,
+    hasBegun,
+    landsLikeASeek,
     looked,
     playAsks,
     playRefusal,
@@ -18,7 +24,11 @@
     type Handed,
     type PlayState,
     type Shown,
+    type TrackFile,
   } from "../lib/player";
+  import { engineFacts, WHOLE } from "../lib/engine";
+  import { holdKeys } from "../lib/mediakeys";
+  import { byTimer, byWorker } from "../lib/ticks";
   import { emit, emitTo, listen } from "@tauri-apps/api/event";
   import Classic from "./Classic.svelte";
   import SpectrumBars from "./SpectrumBars.svelte";
@@ -47,12 +57,21 @@
     raise?: boolean;
   };
 
+  // What this system's web view leaves to this page (D258).
+  let engine = $state(WHOLE);
+  const facts = engineFacts().then((e) => (engine = e));
+
   let audio: HTMLAudioElement;
   let graph: AudioGraph | null = null;
   let analyser = $state<AnalyserNode | null>(null);
   // The viz channel's source (control-api.md). Rust says when and how fast;
   // this reads the graph's unsmoothed tap and ships bytes, not JSON.
-  const viz = new VizCapture((bins, headers) => invoke("viz_frame", bins, { headers }));
+  const viz = new VizCapture(
+    (bins, headers) => invoke("viz_frame", bins, { headers }),
+    undefined,
+    undefined,
+    (tick, ms) => (engine.slows_hidden ? byWorker() : byTimer)(tick, ms),
+  );
   // The analyser's ramp is the skin's, and the theme's until one is worn
   // (D101): `VISCOLOR.TXT` is read at import for this, and an imported skin
   // that brings a green-on-black ramp should not draw Eyewall's radar.
@@ -112,12 +131,17 @@
   // element has begun to play it (`looked`). Not `track`: between taking a
   // track and handing its file over, the element still holds the last one.
   let handed: Handed | null = null;
+  // Whether the track is meant to play: what was asked for last, and not what
+  // the engine did since. Its pause as the computer sleeps leaves it so.
+  let wanted = false;
+  // Where the element plays it from, for loading it anew (`goTo`).
+  let source: string | null = null;
   let pos = $state(0);
   let dur = $state(0);
   let vol = $state(1);
   let error = $state<string | null>(null);
-  // The error is the file not opening (#43), as opposed to the engine or the
-  // element refusing. Only then is "remove it" the right offer (#78).
+  // The disk says that the file has gone (D259), the one case where "remove
+  // it" is the right offer (#78).
   let missing = $state(false);
 
   // Main is the one transport (D81). When the video window is the thing
@@ -207,9 +231,14 @@
     // and a minimised group stays minimised whatever asked (#191, D152).
     if (t.raise) invoke("wm_raise", { label: "main" }).catch(() => {});
     ensureGraph();
-    audio.src = await mediaSrc(t.path);
+    const url = await mediaSrc(t.path);
+    audio.src = url;
     // The element holds this track's file from here, and has not begun it.
     handed = { id: t.id, begun: false };
+    source = url;
+    // A place asked of a file that had yet to open is the element's, and not
+    // that file's: it would be this one's start.
+    if (engine.anew_on_pause) audio.currentTime = 0;
     // One transport (D69): starting a track pauses a video that is playing.
     // Nothing resumes it; the video window stays on its paused frame.
     emitTo("video", "hp://pause").catch(() => {});
@@ -240,7 +269,7 @@
       emitTo("library", ask, track?.id ?? null).catch(() => {});
       // What the strip says was true when the open failed. The drive may
       // have gone since, and then it is the drive to name, with no remove.
-      if (ask === "player:reopen" && track) nameDrive(track.id);
+      if (ask === "player:reopen" && track) askFile(track.id);
       return;
     }
     stopped = false;
@@ -255,25 +284,83 @@
     handed = looked(handed, audio.readyState);
     const started = askSays(track?.id ?? null, handed);
     if (started) report(started, true);
-    try {
-      await audio.play();
-    } catch (e) {
-      // The element's own verdict (onError: "moved or deleted?") is the
-      // specific one, and it is racing this rejection for the same strip. When
-      // the element holds an error, it has said or is about to say what went
-      // wrong; this generic line is for the refusals that never reach it. And
-      // a play() that a newer load or a pause overtook is no refusal at all:
-      // said here, it landed after that load had cleared the strip and sat
-      // over the next track for as long as it played.
-      const said = playRefusal(e, !!audio.error);
-      if (said) error = said;
+    wanted = true;
+    // One that has ended begins again, which is a seek to its start.
+    if (audio.ended && engine.anew_on_seek) goTo(0);
+    await audio.play().catch(refused);
+    push();
+  }
+
+  /** What to say of a `play()` that was refused. */
+  function refused(e: unknown) {
+    // The element's own verdict (onError: "can't open this file") is the
+    // specific one, and it is racing this rejection for the same strip. When
+    // the element holds an error, it has said or is about to say what went
+    // wrong; this generic line is for the refusals that never reach it. And
+    // a play() that a newer load or a pause overtook is no refusal at all:
+    // said here, it landed after that load had cleared the strip and sat
+    // over the next track for as long as it played.
+    const said = playRefusal(e, !!audio.error);
+    if (said) error = said;
+  }
+
+  /**
+   * Put the track at `at` seconds, playing or paused as it was.
+   *
+   * On macOS 27 what follows a seek is old sound, unless the file is loaded
+   * anew at the new place (`Engine.anew_on_seek`, D258). One still opening
+   * only has its place changed, so a drag along the seek bar loads it as
+   * often as it opens and not at every step.
+   *
+   * Says whether it loaded the file anew.
+   */
+  function goTo(at: number): boolean {
+    const can = engine.anew_on_seek && landsLikeASeek(track?.path ?? "", at);
+    if (!can || !source || audio.error || audio.readyState === 0) {
+      audio.currentTime = at;
+      return false;
+    }
+    const on = !audio.paused;
+    loadAnew(source, at);
+    // In this same turn, so nobody hears of a pause: the element is asked to
+    // play before any of its events arrive.
+    if (on) audio.play().catch(refused);
+    return true;
+  }
+
+  /** `handed` stays as it is: this is the track that has begun, not a new one (D214). */
+  function loadAnew(url: string, at: number) {
+    audio.src = url;
+    audio.currentTime = at;
+  }
+
+  /**
+   * On a Mac what follows a pause skips some of the track, or on macOS 27
+   * plays old sound first. Loaded anew here, where it stands, the track goes
+   * on from here (`Engine.anew_on_pause`, D258), if its kind lets it
+   * (`betterAnew`).
+   *
+   * Only at a pause that was asked for, and so not in `onpause`: WebKit
+   * pauses the element itself as the computer goes to sleep and plays it
+   * again once it wakes, which it would not do for a file loaded since.
+   */
+  function pause() {
+    const on = !audio.paused;
+    wanted = false;
+    audio.pause();
+    const anew = engine.anew_on_pause && betterAnew(track?.path ?? "", dur, engine.anew_on_seek);
+    if (on && anew && source && anewAtPause(audio, hasBegun(track?.id ?? null, handed))) {
+      loadAnew(source, audio.currentTime);
+      // Taking a file, the element drops the `pause` it was about to send.
+      wentQuiet();
+      return;
     }
     push();
   }
 
-  function pause() {
-    audio.pause();
-    push();
+  function wentQuiet() {
+    graph?.idle();
+    heard();
   }
 
   /**
@@ -292,12 +379,16 @@
   }
 
   function stop() {
+    const on = !audio.paused;
+    wanted = false;
     audio.pause();
-    audio.currentTime = 0;
+    const loaded = goTo(0);
     pos = 0;
     stopped = true;
     show();
     push();
+    // The element's `pause` was dropped with the file it was about.
+    if (on && loaded) wentQuiet();
   }
 
   // The play order lives with the library, which knows which list is showing.
@@ -307,7 +398,7 @@
 
   function seekTo(frac: number) {
     if (dur <= 0) return;
-    audio.currentTime = frac * dur;
+    goTo(frac * dur);
     pos = audio.currentTime;
     push();
   }
@@ -421,9 +512,10 @@
     // element has nothing to fail on.
     if (!track) return;
     const code = audio.error?.code;
-    missing = code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
-    error = missing
-      ? "Can't open this file. Moved or deleted?"
+    const unopened = code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+    missing = false;
+    error = unopened
+      ? fileSays(null, "file").said
       : `Playback failed (${audio.error?.message || code || "unknown"})`;
     // An element that failed is paused here, not left to the engine. Nothing
     // in the spec pauses it: Edge does, for an element in the document, a
@@ -435,6 +527,7 @@
     // the element is paused all the same, so that `paused` is true of a
     // track that makes no sound for whatever else reads it, and its `pause`
     // event tells the graph to let go of the device (#88).
+    wanted = false;
     audio.pause();
     // Paused, with whatever the channel is: a track that failed before it
     // began took it when it was started (`askSays`, D214), so Play is the
@@ -442,33 +535,36 @@
     // back by failing late.
     heard();
     // The library is where the click came from and where the row is; it
-    // shows the same words with the way out beside them (#78).
-    if (missing) {
+    // says the same, with the way out beside it (#78).
+    if (unopened) {
       emitTo("library", "player:missing", { id: track.id, title: track.title }).catch(() => {});
-      nameDrive(track.id);
+      askFile(track.id);
     }
   }
 
   /**
-   * A file on a drive that is out is away, not gone (D143): say where, and
-   * take back the offer to remove it.
+   * What became of the file that would not open (D259): gone, away with its
+   * drive (D143), or there and not to be played here. The disk can take its
+   * time, so the answer is for the failure it was asked about: not for
+   * another track, nor for this one once it is opened again.
    */
-  function nameDrive(id: number) {
-    invoke<string | null>("track_drive_out", { id })
-      .then((drive) => {
-        if (!drive || track?.id !== id) return;
-        missing = false;
-        error = `On ${drive}, which isn't plugged in`;
+  function askFile(id: number) {
+    invoke<TrackFile | null>("track_file", { id })
+      .then((file) => {
+        if (!file || track?.id !== id || !audio.error) return;
+        ({ said: error, remove: missing } = fileSays(file, "file"));
       })
       .catch(() => {});
   }
 
   /** Let go of the track: the library removed it (#78), here or from its own window. */
   function unload() {
+    wanted = false;
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
     handed = null;
+    source = null;
     track = null;
     error = null;
     missing = false;
@@ -541,7 +637,7 @@
           else if (cmd === "next") step(1);
           else if (cmd === "prev") step(-1);
           else if (cmd === "seek") {
-            audio.currentTime = Number(arg) || 0;
+            goTo(Number(arg) || 0);
             pos = audio.currentTime;
             push();
           } else if (cmd === "volume") setVol(Number(arg));
@@ -554,6 +650,12 @@
     };
   });
 
+  // The media keys, where they come to the page, and what the system shows
+  // beside them (D260).
+  $effect(() => {
+    if (engine.keys_to_page) return holdKeys(navigator.mediaSession);
+  });
+
   // The viz channel's source loop follows Rust's demand. Its own effect,
   // reading no state, so nothing in this window can restart the timer: a
   // restart defers the next frame by a whole period, and that showed up as a
@@ -561,10 +663,12 @@
   $effect(() => {
     // Ask whether a rig is already listening: a reload of this window must
     // not silently end a stream Rust still has subscribers for.
-    invoke<Demand>("viz_demand")
+    // After the engine's facts, which say what the ticks are to come from.
+    facts
+      .then(() => invoke<Demand>("viz_demand"))
       .then((d) => viz.apply(d))
       .catch(() => {});
-    const off = listen<Demand>("viz:capture", (e) => viz.apply(e.payload));
+    const off = listen<Demand>("viz:capture", (e) => facts.then(() => viz.apply(e.payload)));
     return () => {
       viz.stop();
       off.then((f) => f());
@@ -828,6 +932,14 @@
   crossorigin="anonymous"
   hidden
   onplay={() => {
+    // Nobody asked: WebKit starts a track that was played and paused while
+    // Main was minimised or covered, once Main is seen again (its bug
+    // 325646, D261). Before anything is told of it, and before the graph has
+    // the device back.
+    if (engine.starts_when_shown && !wanted) {
+      audio.pause();
+      return;
+    }
     // One transport (D69), on the element's own event so it holds for
     // every way of starting: this window's button, the pipe, a key. The
     // library's row click already did this; this window's play did not,
@@ -849,14 +961,24 @@
   onplaying={heard}
   oncanplay={heard}
   onpause={() => {
-    // Pause, stop, ended, unload: every way of going quiet ends here, so
-    // this is where the graph is told to let go of the device (#88). Only an
-    // unload may not: emptying the element drops its `pause`, and the graph
-    // listens for that itself.
-    graph?.idle();
-    heard();
+    // WebKit pauses a track that is still being opened as Main goes out of
+    // sight, and would play it once Main is seen again (its bug 325646,
+    // D261). It is meant to play now. Not a pause for the computer's sleep,
+    // which is of a track that can play.
+    const unseen = engine.starts_when_shown && document.hidden;
+    if (unseen && wanted && !audio.ended && !audio.error && !canPlay(audio.readyState)) {
+      audio.play().catch(refused);
+      return;
+    }
+    // Pause, stop, ended: every way of going quiet ends here, so this is
+    // where the graph is told to let go of the device (#88). Not an unload,
+    // nor a pause or a stop that loads the file anew (D258): an element
+    // whose file is taken from it drops its `pause`. Those two call
+    // `wentQuiet` themselves, and the graph listens for the unload.
+    wentQuiet();
   }}
   onended={() => {
+    wanted = false;
     // Not step(1): an ending is not a press of Next, and only an ending
     // honours repeat one (#115). The library decides what follows.
     emitTo("library", "player:ended").catch(() => {});

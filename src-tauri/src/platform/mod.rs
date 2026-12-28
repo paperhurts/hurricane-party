@@ -236,9 +236,15 @@ pub trait WindowPlatform: Send + Sync {
 
     /// D185: must the player's media come over loopback HTTP rather than the
     /// asset protocol? WebKitGTK plays through GStreamer, which cannot fetch
-    /// from a custom scheme; WebView2 can.
+    /// from a custom scheme. On a Mac tauri's scheme answers with at most 1 MB
+    /// at a time, and a long video fails on it. WebView2 plays from it.
     fn media_over_loopback(&self) -> bool {
         false
+    }
+
+    /// D258: what this system's web view leaves to the pages that play.
+    fn engine(&self) -> Engine {
+        Engine::default()
     }
 
     /// D182: is there one scale for the whole desktop? X has one, so a
@@ -363,7 +369,8 @@ pub trait WindowPlatform: Send + Sync {
 
     /// D231: the system's media controls for this app, in the name of `w`,
     /// with `pressed` called for each key, on any thread. `None` where the
-    /// engine keeps them, as WebKitGTK does on Linux. On the main thread.
+    /// engine keeps them, as WebKit does on Linux and on a Mac, where the page
+    /// passes them on (`Engine::keys_to_page`). On the main thread.
     fn take_media_controls(
         &self,
         _w: NativeWindow,
@@ -459,8 +466,32 @@ pub trait WindowPlatform: Send + Sync {
     }
 }
 
+/// What a web view leaves to the pages that play, as they are told it
+/// (`webview::engine`, D258). Nothing, where the engine does it all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Engine {
+    /// The timers of a page nobody can see run about once a second. A
+    /// Worker's do not.
+    pub slows_hidden: bool,
+    /// A track that goes on after a pause has lost its place, unless its file
+    /// was loaded anew at the pause.
+    pub anew_on_pause: bool,
+    /// The same after a seek.
+    pub anew_on_seek: bool,
+    /// What was played and paused while nobody could see its page starts by
+    /// itself when the page is seen again.
+    pub starts_when_shown: bool,
+    /// The media keys and the system's own controls are the page's to hear
+    /// and to fill in.
+    pub keys_to_page: bool,
+    /// A video it has no decoder for can open without an error, and then
+    /// never show a picture.
+    pub blind_without_error: bool,
+}
+
 /// A key of the system's media controls (D231).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MediaKey {
     Play,
     Pause,
@@ -470,7 +501,7 @@ pub enum MediaKey {
 }
 
 /// What the system's media controls say is on (D231).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NowPlaying {
     pub playing: bool,
     pub title: String,

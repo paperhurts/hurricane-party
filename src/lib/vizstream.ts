@@ -8,6 +8,8 @@
 // Kept apart from Main.svelte so the loop can be tested without a webview:
 // the analyser and the transport are both injected.
 
+import { byTimer, type Every } from "./ticks";
+
 /** What Rust wants from the source. `viz_demand` answers it; `viz:capture` pushes changes. */
 export type Demand = { active: boolean; rate_hz: number };
 
@@ -106,7 +108,7 @@ export class VizCapture {
   failed = 0;
   lastError = "";
   private seq = 0;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private rateHz = 0;
   private periodMs = 0;
   private nextAt = 0;
@@ -119,6 +121,8 @@ export class VizCapture {
     private readonly send: Transport,
     private readonly clock: () => string = () => wallMicros(),
     private readonly nowMs: () => number = () => performance.now(),
+    /** What the ticks come from: a Worker where the page's own timers are slowed (D258). */
+    private readonly every: Every = byTimer,
   ) {}
 
   get running(): boolean {
@@ -140,11 +144,11 @@ export class VizCapture {
     this.rateHz = d.rate_hz;
     this.periodMs = 1000 / d.rate_hz;
     this.nextAt = this.nowMs() + this.periodMs;
-    this.timer = setInterval(() => this.pump(), TIMER_MS);
+    this.timer = this.every(() => this.pump(), TIMER_MS);
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
     this.rateHz = 0;
   }

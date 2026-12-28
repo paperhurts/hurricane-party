@@ -5,11 +5,13 @@
 //! fetches only over http(s), `file:` and `blob:`: a custom scheme like
 //! `asset://` is refused with MEDIA_ERR_SRC_NOT_SUPPORTED before a pipeline
 //! is built, while an `<img>` from the same scheme loads (measured on #187).
-//! So on Linux the player's media comes from here instead: a small HTTP/1.1
-//! server on 127.0.0.1, on a port the OS picks, answering only requests that
-//! carry the secret made at launch, and serving only files the asset
-//! protocol's own scope allows. GET and HEAD, with byte ranges, so a track
-//! seeks and a long video streams rather than loading whole.
+//! So on Linux the player's media comes from here instead, and on a Mac,
+//! where tauri's scheme answers with at most 1 MB at a time and a long video
+//! fails on it (`spike-macos.md`): a small HTTP/1.1 server on 127.0.0.1, on a
+//! port the OS picks, answering only requests that carry the secret made at
+//! launch, and serving only files the asset protocol's own scope allows. GET
+//! and HEAD, with byte ranges, so a track seeks and a long video streams
+//! rather than loading whole.
 //!
 //! It is not the network: nothing is fetched, and nothing listens beyond the
 //! loopback address. It is the one local socket beside the control pipe, and
