@@ -172,6 +172,18 @@ struct Roots {
 }
 
 impl Roots {
+    /// Let go of each watch that is not where its root is now. A root that
+    /// follows its drive is moved and there again within one round, so it is
+    /// never seen to be out: a stick renamed on a Mac, which no watch hears
+    /// (D272). Its old watch hears nothing, or whatever drive is there next.
+    fn keep(&mut self, roots: &[drives::Known]) {
+        let is_at = |id: i64, path: &Path| {
+            let at = |r: &drives::Known| r.id == id && Path::new(&r.path) == path;
+            roots.iter().any(at)
+        };
+        self.active.retain(|id, a| is_at(*id, &a.path));
+    }
+
     fn reconcile(&mut self, app: &AppHandle, tx: &Sender<Msg>) {
         let answered = ask_the_roots(app, &self.asking);
         // Listed after the asking, which may have moved a root or folded one
@@ -182,8 +194,7 @@ impl Roots {
             drives::known(&conn)
         };
         let Ok(roots) = roots else { return };
-        let listed: BTreeSet<i64> = roots.iter().map(|r| r.id).collect();
-        self.active.retain(|id, _| listed.contains(id));
+        self.keep(&roots);
 
         for r in roots {
             // One that has not answered is left as it is, watched or not:
@@ -246,8 +257,8 @@ impl Roots {
 /// Ask every root whether it is there, and see to what the answers mean: one
 /// that came back plays and is shown again, one that went is hidden
 /// (`drives::check`, D143), the drive of every one that is there is
-/// remembered, and one that is not there is moved to where its drive is now
-/// (D28, D143). Windows is asked with the database let go of, since a drive
+/// remembered, and one whose drive is somewhere else is moved there (D28,
+/// D143). Windows is asked with the database let go of, since a drive
 /// can be slow to answer and the library window reads the database while it
 /// waits.
 ///
@@ -268,14 +279,11 @@ fn ask_the_roots(
         .iter()
         .filter_map(|(k, _, volume)| volume.as_ref().map(|v| (k, v)))
         .collect();
-    let moves: Vec<(&drives::Known, String)> = answers
-        .iter()
-        .filter(|(_, there, _)| !there)
-        .filter_map(|(k, _, _)| {
-            let id = k.volume.as_deref()?;
-            drives::whereabouts(k, &p.mounts_of(id)).map(|to| (k, to))
-        })
-        .collect();
+    let moves = drives::to_move(
+        &answers,
+        |id| p.mounts_of(id),
+        |to, id| drives::here(to, Some(id)),
+    );
     let moved: Vec<drives::Moved> = if marks.is_empty() && moves.is_empty() {
         Vec::new()
     } else {
@@ -537,7 +545,7 @@ fn take_in(
         let new = files.iter().zip(&had);
         let new = new
             .filter(|(_, had)| !matches!(had, Had::Row { .. }))
-            .map(|((rel, _), _)| rel.to_string_lossy().to_lowercase())
+            .map(|((rel, _), _)| localimport::letters(&rel.to_string_lossy()))
             .collect();
         let names = localimport::names_of(&conn, root_id, &new)?;
         (had, unfinished_ids(&conn)?, names)
@@ -650,6 +658,36 @@ mod tests {
         rows.map(|r| r.unwrap()).collect()
     }
 
+    /// A stick renamed is a root that moved without its watch having ended.
+    #[test]
+    fn a_watch_goes_when_its_root_is_somewhere_else() {
+        let watch = |path: &str| Active {
+            generation: 1,
+            path: PathBuf::from(path),
+            label: String::new(),
+            told: BTreeSet::new(),
+            _watch: TreeWatch::new(Box::new(())),
+        };
+        let mut roots = Roots::default();
+        roots.active.insert(1, watch("/Volumes/HP/hp"));
+        roots.active.insert(2, watch("/Volumes/HP 1/hp"));
+        roots.active.insert(3, watch("/Users/me/Music"));
+        roots.active.insert(4, watch("/Users/me/Gone"));
+        let now = |id: i64, path: &str| drives::Known {
+            id,
+            label: String::new(),
+            path: path.to_string(),
+            volume: None,
+            volume_rel: None,
+        };
+        roots.keep(&[
+            now(1, "/Volumes/Music/hp"),
+            now(2, "/Volumes/HP/hp"),
+            now(3, "/Users/me/Music"),
+        ]);
+        assert_eq!(roots.active.keys().collect::<Vec<_>>(), [&3]);
+    }
+
     fn free(_: &Path) -> bool {
         false
     }
@@ -756,6 +794,49 @@ mod tests {
                     assert_eq!(name(), [(1, new.to_string())], "{heard:?}");
                 }
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D272: an accent is written as one letter with the one it is on, or as
+    /// a letter after it, and a Mac takes both for one name. A row by the
+    /// other one than the folder lists, as a download once wrote it on a
+    /// stick, is the same track and gets the name that is listed.
+    #[test]
+    fn a_name_with_an_accent_is_one_track_however_it_is_written() {
+        let dir = scratch("accent");
+        let db = library(&dir);
+        let (one, apart) = ("Caf\u{e9}.mp3", "Cafe\u{301}.mp3");
+        std::fs::write(dir.join(one), b"x").unwrap();
+        let names = || -> Vec<(i64, String)> {
+            let conn = db.0.lock().unwrap();
+            let mut st = conn.prepare("SELECT id, relpath FROM media").unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        if dir.join(apart).exists() {
+            let mut files = std::fs::read_dir(&dir).unwrap();
+            let listed = files.next().unwrap().unwrap().file_name();
+            let other = if listed == *one { apart } else { one };
+            {
+                let conn = db.0.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO media (id, root_id, relpath, kind, title, filesize, added_at)
+                     VALUES (1, 1, ?1, 'audio', 'x', 1, 0)",
+                    [other],
+                )
+                .unwrap();
+            }
+            for heard in ["", listed.to_str().unwrap()] {
+                let seen = look(&db, 1, &dir, &paths(&[heard]), &free).unwrap();
+                assert_eq!(seen.added, 0, "{heard:?}");
+                assert_eq!(names(), [(1, listed.to_str().unwrap().to_string())]);
+            }
+        } else {
+            // Two names, and so two files.
+            std::fs::write(dir.join(apart), b"x").unwrap();
+            look(&db, 1, &dir, &paths(&[one, apart]), &free).unwrap();
+            assert_eq!(names().len(), 2);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

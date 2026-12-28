@@ -147,7 +147,14 @@ And with them:
 
 ### Files, downloads and the system
 
-- **Not written for a Mac yet:** watching the library folders, a file still being copied, and drives that come and go. Ending a download's whole process tree and free space are (D264), and so is opening a folder.
+- **The library folders are watched, and a stick is followed (measured)**, with disk images of the four formats (D272). Ending a download's whole process tree, free space and opening a folder came before (D264).
+- **FSEvents says nothing when a drive is ejected or pulled out**, unless the folder it watches is the top of it, and goes on hearing whatever is mounted at that place next. A descriptor on the folder itself hears it (D272).
+- **A stick renamed ends no watch (measured)**: the descriptor hears nothing, and FSEvents tells only of the top of the stick itself. A watch made for its old name then hears nothing more, or whatever is mounted there next. A folder above the watched one, renamed by its capitals alone, leaves it deaf too, and FSEvents says so only when asked to (D272).
+- **Asking what every program has open can wait for a server that has gone (measured)**, whoever has a file there open: macOS asks the file's own drive. So the asking has a second and no more (D272).
+- **An app has room for 256 open files (measured)**, unless it asks for more, and one that hears of renamed folders keeps about nine for each library folder. It asks for more now (D272).
+- **A slow copy is silent between its first moment and its last (measured)**, where Linux and Windows hear it grow. So the two seconds of quiet let it through, and what holds it back is asking who has it open (D272).
+- **A stick lists an accented name in other letters than it was written in (measured)**, exFAT and FAT alike, and FSEvents gives the one it was written in (D272).
+- **No permission was asked for a disk image under `/Volumes` (measured).** For a real stick macOS should ask once. A folder picked in the Add folder box should need no asking. To be seen with a real one.
 - **Killing a parent before its children can end the player (measured).** A Mac counts such a child's end against the player's process group, and with anything in the group stopped at that moment tells all of it to hang up. So children go first (D264). It shows only in what launchd starts, an app opened from Finder or a step on GitHub's Macs, and never from a terminal: `kern_proc.c` in Apple's xnu source, `fixjobc` and `orphanpg`, and [the same fault in .NET](https://github.com/dotnet/runtime/pull/135624).
 - **The pipe's socket** belongs at `~/Library/Caches/hurricane-party.sock`, where `docs/control-api.md` already says it is.
 - **SQLite needs `checkpoint_fullfsync`** for the job queue to survive a power cut as it does elsewhere. It is on (D264).

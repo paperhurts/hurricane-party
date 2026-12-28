@@ -1,11 +1,128 @@
 //! The drive a folder is on, and Finder.
+//!
+//! A drive's id is its volume UUID, which Disk Utility shows and which
+//! travels with a stick from one place under `/Volumes` to the next (D143,
+//! D272). A stick with no UUID of its own is given one by macOS from its
+//! serial number, the same each time.
 
-use super::super::DiskSpace;
+use super::super::{DiskSpace, Volume};
+use super::tree::apart;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Not a drive a root lives on: a disc, as on Windows.
+const DISCS: [&[u8]; 3] = [b"cd9660", b"udf", b"cddafs"];
+
+/// What macOS says of the filesystem a path is on.
+fn filesystem(path: &Path) -> Option<libc::statfs> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a zeroed struct for the call to fill, and a NUL-terminated path
+    // that outlives it.
+    unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        (libc::statfs(c.as_ptr(), &mut s) == 0).then_some(s)
+    }
+}
+
+fn text(s: &[libc::c_char]) -> &[u8] {
+    // SAFETY: the same bytes, by their other name.
+    let s = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), s.len()) };
+    &s[..s.iter().position(|b| *b == 0).unwrap_or(s.len())]
+}
+
+/// Where a drive is mounted, if it is one a root can be followed on: not a
+/// network share, which is not asked, since asking one whose server has gone
+/// can take a long time; not a disc; and not a drive as it was once, which
+/// has the id of the one it is of.
+fn mounted_at(s: &libc::statfs) -> Option<PathBuf> {
+    let flags = s.f_flags as libc::c_int;
+    let drive = flags & libc::MNT_LOCAL != 0
+        && flags & libc::MNT_SNAPSHOT == 0
+        && !DISCS.contains(&text(&s.f_fstypename));
+    drive.then(|| PathBuf::from(std::ffi::OsStr::from_bytes(text(&s.f_mntonname))))
+}
+
+/// The UUID of the volume mounted there, as Disk Utility writes it.
+fn uuid_of(mount: &Path) -> Option<String> {
+    /// What `getattrlist` fills: how much it wrote, then what was asked for.
+    #[repr(C)]
+    struct Answer {
+        length: u32,
+        uuid: [u8; 16],
+    }
+    let c = CString::new(mount.as_os_str().as_bytes()).ok()?;
+    // SAFETY: structs of plain numbers, a NUL-terminated path that outlives
+    // the call, and the kernel is told how much room there is.
+    let answer = unsafe {
+        let mut ask: libc::attrlist = std::mem::zeroed();
+        ask.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        ask.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
+        let mut answer: Answer = std::mem::zeroed();
+        let room = std::mem::size_of::<Answer>();
+        let (what, to) = ((&raw mut ask).cast(), (&raw mut answer).cast());
+        let failed = libc::getattrlist(c.as_ptr(), what, to, room, 0) != 0;
+        (!failed && answer.length as usize == room).then_some(answer)?
+    };
+    let u = answer.uuid;
+    if u == [0; 16] {
+        return None;
+    }
+    let hex: String = u.iter().map(|b| format!("{b:02X}")).collect();
+    let part = |r: std::ops::Range<usize>| &hex[r];
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        part(0..8),
+        part(8..12),
+        part(12..16),
+        part(16..20),
+        part(20..32)
+    ))
+}
+
+/// The drive a folder is on and where that is mounted. None on the Mac's own
+/// disk: macOS mounts what is written there (`/System/Volumes/Data`) where no
+/// path leads through, and it is not a drive that comes and goes.
+///
+/// The mount is given in the letters `path` has for it, which can be others
+/// than macOS uses for the same name (`apart`).
+pub fn volume_of(path: &Path) -> Option<Volume> {
+    if !path.is_dir() {
+        return None;
+    }
+    let mount = mounted_at(&filesystem(path)?)?;
+    let same: PathBuf = path.iter().take(mount.iter().count()).collect();
+    let plain = |p: &Path| apart(&p.to_string_lossy());
+    if plain(&same) != plain(&mount) {
+        return None;
+    }
+    Some(Volume {
+        id: uuid_of(&mount)?,
+        mount: same,
+    })
+}
+
+/// Where a drive with this UUID is mounted now.
+pub fn mounts_of(id: &str) -> Vec<PathBuf> {
+    let drives = mounts().iter().filter_map(mounted_at).collect::<Vec<_>>();
+    let is = |at: &PathBuf| uuid_of(at).is_some_and(|has| has == id);
+    drives.into_iter().filter(is).collect()
+}
+
+fn mounts() -> Vec<libc::statfs> {
+    // SAFETY: asked for a number first, then given room for that many and
+    // some more, of plain numbers, and told how much room there is.
+    unsafe {
+        let there = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT).max(0) as usize;
+        let mut all: Vec<libc::statfs> = (0..there + 8).map(|_| std::mem::zeroed()).collect();
+        let room = std::mem::size_of_val(all.as_slice()) as libc::c_int;
+        let got = libc::getfsstat(all.as_mut_ptr(), room, libc::MNT_NOWAIT);
+        all.truncate(got.max(0) as usize);
+        all
+    }
+}
 
 /// The space on the drive a folder is on: what may be written there now.
 /// Finder's "available" counts in what macOS would clear away for it, which
@@ -15,13 +132,7 @@ pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     if !path.is_dir() {
         return None;
     }
-    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: a zeroed struct for the call to fill, and a NUL-terminated path
-    // that outlives it.
-    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
-        return None;
-    }
+    let s = filesystem(path)?;
     let unit = u64::from(s.f_bsize);
     let total = s.f_blocks * unit;
     (total > 0).then_some(DiskSpace {
@@ -48,6 +159,7 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stick::Stick;
     use super::*;
 
     #[test]
@@ -57,5 +169,56 @@ mod tests {
         assert!(room.total > 0 && room.free <= room.total);
         assert!(disk_space(Path::new("/no/such/folder/hp")).is_none());
         assert!(disk_space(&here.join("Cargo.toml")).is_none(), "a file");
+    }
+
+    /// The Mac's own disk is no drive to follow: a root there is there when
+    /// its folder is.
+    #[test]
+    fn a_folder_on_the_macs_own_disk_is_on_no_drive() {
+        let home = std::env::home_dir().unwrap();
+        for at in [home.as_path(), Path::new("/"), Path::new("/Volumes")] {
+            assert_eq!(volume_of(at), None, "{}", at.display());
+        }
+        assert_eq!(volume_of(Path::new("/no/such/folder/hp")), None);
+        assert!(mounts_of("").is_empty());
+    }
+
+    /// D143, on every format a stick comes in: one id wherever it is
+    /// mounted, and none of another's. The place's name has an accent, which
+    /// macOS may hand back in other letters than it was given.
+    #[test]
+    fn a_stick_is_known_wherever_it_is_mounted() {
+        use super::super::super::WindowPlatform;
+        let p = &super::super::MacPlatform;
+        let formats = ["ExFAT", "MS-DOS FAT32", "HFS+", "APFS"];
+        std::thread::scope(|s| {
+            for (i, format) in formats.into_iter().enumerate() {
+                s.spawn(move || {
+                    let stick = Stick::new(&format!("known-{i}"), format);
+                    let first = stick.plug("Cl\u{e9}");
+                    let music = first.join("Music");
+                    std::fs::create_dir(&music).unwrap();
+                    let there = volume_of(&music).unwrap();
+                    assert_eq!(there.mount, first, "{format}");
+                    assert_eq!(volume_of(&first), Some(there.clone()), "{format}");
+                    assert_eq!(stick.mounts(&there.id).len(), 1, "{format}");
+                    assert!(p.root_here(&music, Some(&there.id)), "{format}");
+                    assert!(p.root_here(&music, None), "{format}");
+                    assert!(!p.root_here(&music, Some("another")), "{format}");
+
+                    assert!(stick.eject(&first), "{format}");
+                    assert!(stick.mounts(&there.id).is_empty(), "{format}");
+                    assert!(
+                        !p.root_here(&first, Some(&there.id)),
+                        "{format}: left behind"
+                    );
+
+                    let second = stick.plug("elsewhere");
+                    let again = volume_of(&second.join("Music")).unwrap();
+                    assert_eq!(again.id, there.id, "{format}");
+                    assert_eq!(stick.mounts(&there.id), [second], "{format}");
+                });
+            }
+        });
     }
 }

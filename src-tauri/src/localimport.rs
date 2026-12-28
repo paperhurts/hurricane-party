@@ -433,16 +433,23 @@ impl Found {
 /// one that it has under other capitals.
 pub type Names = HashMap<String, Vec<String>>;
 
+/// A path by its letters alone: in small ones, and an accent as a letter of
+/// its own after the one it is on. A Mac takes both ways of writing one for
+/// the same name, and a stick there lists the other than it was given (D272).
+pub fn letters(rel: &str) -> String {
+    let apart = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
+    apart.normalize(rel).to_lowercase()
+}
+
 fn by_letters(relpaths: impl Iterator<Item = String>) -> Names {
     let mut names = Names::new();
     for rel in relpaths {
-        names.entry(rel.to_lowercase()).or_default().push(rel);
+        names.entry(letters(&rel)).or_default().push(rel);
     }
     names
 }
 
-/// What the library calls the files under a root whose letters are `these`,
-/// which are in small ones.
+/// What the library calls the files under a root whose `letters` are `these`.
 pub fn names_of(
     conn: &Connection,
     root_id: i64,
@@ -454,7 +461,7 @@ pub fn names_of(
     let mut st = conn.prepare("SELECT relpath FROM media WHERE root_id = ?1")?;
     let rows = st.query_map([root_id], |r| r.get::<_, String>(0))?;
     let mut names = by_letters(rows.filter_map(|r| r.ok()));
-    names.retain(|letters, _| these.contains(letters));
+    names.retain(|by, _| these.contains(by));
     Ok(names)
 }
 
@@ -468,7 +475,7 @@ pub fn names_of(
 /// differ in capitals, where a system has such, are two still: the disk is
 /// asked, so not with the database held (D218).
 pub fn other_names(root: &Path, rel: &str, names: &Names) -> Vec<String> {
-    let Some(all) = names.get(&rel.to_lowercase()) else {
+    let Some(all) = names.get(&letters(rel)) else {
         return Vec::new();
     };
     let here = root.join(rel);

@@ -498,7 +498,11 @@ struct Alike {
 /// Every track whose file is called what this one is, whatever its capitals
 /// and wherever it lies: the ones that can be this file by another path.
 fn named_alike(conn: &Connection, file: &Path) -> Result<Vec<Alike>, DbError> {
-    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let name = |p: &Path| {
+        Some(crate::localimport::letters(
+            &p.file_name()?.to_string_lossy(),
+        ))
+    };
     let wanted = name(file);
     let mut st = conn.prepare(
         "SELECT m.title, r.path, m.relpath FROM media m
@@ -628,7 +632,7 @@ pub fn holds_file(conn: &Connection, file: &Path, video_id: &str) -> bool {
         })?
         .collect()
     };
-    let plain = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let plain = |p: &Path| crate::localimport::letters(&p.to_string_lossy().replace('\\', "/"));
     let file = plain(file);
     rows().map_or(true, |rows| rows.iter().any(|p| plain(p) == file))
 }

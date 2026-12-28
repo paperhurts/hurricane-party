@@ -2269,6 +2269,7 @@ pub fn run() {
             // not per-monitor-v2 — deliberately, and permanently.
             eprintln!("DPI awareness: {}", platform::platform().assert_dpi_aware());
             platform::platform().never_hang_up();
+            platform::platform().room_for_files();
             // D185: where the webview cannot play from the asset protocol.
             if platform::platform().media_over_loopback() {
                 media_server::start(app.handle());

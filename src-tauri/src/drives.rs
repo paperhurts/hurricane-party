@@ -9,7 +9,8 @@
 //! must not orphan the library, and until now it did.
 //!
 //! So a root that is there remembers the drive it is on, by the volume's
-//! serial number, and where on the drive it is. A root that is not there is
+//! serial number, or its UUID on Linux and a Mac, and where on the drive it
+//! is. A root that is not there is
 //! looked for on every drive that is: one drive carrying that serial, with
 //! the folder at the same place on it, is where the root has gone, and the
 //! root's path is moved there. Its rows are `(root, relpath)` (D28), so they
@@ -453,24 +454,75 @@ pub fn known(conn: &Connection) -> Result<Vec<Known>, DbError> {
 /// Write down the drive a root that is there is on. Only a change is written,
 /// so a root asked about every ten seconds costs a comparison.
 ///
-/// A root whose path is not under the mount Windows gave is left unmarked
+/// A root whose path is not under the mount the system gave is left unmarked
 /// rather than marked wrongly: it cannot be found again, but it is no worse
 /// off than before this existed.
+///
+/// A root that is marked keeps its mark where the drive at its place is
+/// another root's, by the same folder on it (`to_move`). Windows says of any
+/// folder at the path that the root is there (D203), so this is asked of a
+/// root whose drive is out and whose letter another drive has. Marked with
+/// that one, the two would be one root to `follow` a moment later (D272).
 pub fn mark(conn: &Connection, root: &Known, volume: &Volume) -> Result<bool, DbError> {
-    let Ok(rel) = Path::new(&root.path).strip_prefix(&volume.mount) else {
+    let Some(rel) = place_on(volume, &root.path) else {
         return Ok(false);
     };
-    let rel = rel.to_string_lossy().to_string();
     if root.volume.as_deref() == Some(volume.id.as_str())
         && root.volume_rel.as_deref() == Some(rel.as_str())
     {
         return Ok(false);
     }
-    conn.execute(
-        "UPDATE library_roots SET volume = ?1, volume_rel = ?2 WHERE id = ?3",
+    let marked = conn.execute(
+        "UPDATE library_roots SET volume = ?1, volume_rel = ?2
+         WHERE id = ?3 AND (coalesce(volume, '') = '' OR NOT EXISTS (
+             SELECT 1 FROM library_roots o
+             WHERE o.id != ?3 AND o.volume = ?1 AND o.volume_rel = ?2))",
         rusqlite::params![volume.id, rel, root.id],
     )?;
-    Ok(true)
+    Ok(marked > 0)
+}
+
+/// Where a folder is on its drive.
+fn place_on(volume: &Volume, path: &str) -> Option<String> {
+    let rel = Path::new(path).strip_prefix(&volume.mount).ok()?;
+    Some(rel.to_string_lossy().to_string())
+}
+
+/// What a round of the watcher heard: each root, whether it is there, and the
+/// drive it is on.
+pub type Heard = (Known, bool, Option<Volume>);
+
+/// The roots to move and where to, of those a round has heard from: each that
+/// is not there, and each that has another root's drive at its place, by the
+/// same folder on it. The second is for Windows, where a root is there when
+/// its folder is (D203): of two sticks that traded letters, both roots are,
+/// each on the other's stick.
+///
+/// Only to a folder that is `here` on the root's own drive. On Linux another
+/// drive can be mounted over it, and a root moved under that one would be out
+/// again at the next round and moved back, for as long as it stays.
+pub fn to_move(
+    answers: &[Heard],
+    mounts_of: impl Fn(&str) -> Vec<PathBuf>,
+    here: impl Fn(&str, &str) -> bool,
+) -> Vec<(&Known, String)> {
+    let anothers = |k: &Known, drive: &Volume| {
+        let place = place_on(drive, &k.path);
+        k.volume.as_ref() != Some(&drive.id)
+            && place.is_some()
+            && answers.iter().any(|(o, _, _)| {
+                o.id != k.id && o.volume.as_ref() == Some(&drive.id) && o.volume_rel == place
+            })
+    };
+    answers
+        .iter()
+        .filter(|(k, there, drive)| !there || drive.as_ref().is_some_and(|d| anothers(k, d)))
+        .filter_map(|(k, _, _)| {
+            let id = k.volume.as_deref()?;
+            let to = whereabouts(k, &mounts_of(id))?;
+            here(&to, id).then_some((k, to))
+        })
+        .collect()
 }
 
 /// The folder at `path`, as the root it is when it is one.
@@ -547,22 +599,53 @@ pub fn whereabouts(root: &Known, mounts: &[PathBuf]) -> Option<String> {
 /// by hand while this one was lost, so it is folded into this one: the older
 /// root keeps its rows, which carry what downloads and checks wrote on them,
 /// and gains whatever the newer one found that it did not have.
+///
+/// Invariant (D272): **a root that follows its drive is never folded into
+/// another drive's.** One at `to` that is marked with another drive is that
+/// drive's, which was at `to` before this one was: two sticks of one name
+/// trade places by the order they are plugged in, as two drives trade
+/// letters. It keeps its rows and its mark, and takes the place this one
+/// leaves, since no two roots may have one path. It is found by its mark when
+/// its drive is next in, wherever that is.
 pub fn follow(conn: &mut Connection, root: &Known, to: &str) -> Result<Moved, DbError> {
     let tx = conn.transaction()?;
-    let twin: Option<i64> = tx
+    // Its place now, which is another's by the time several have moved.
+    let left: String = tx.query_row(
+        "SELECT path FROM library_roots WHERE id = ?1",
+        [root.id],
+        |r| r.get(0),
+    )?;
+    let twin: Option<(i64, Option<String>)> = tx
         .query_row(
-            "SELECT id FROM library_roots WHERE path = ?1 AND id != ?2",
+            "SELECT id, volume FROM library_roots WHERE path = ?1 AND id != ?2",
             rusqlite::params![to, root.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some(twin) = twin {
-        db::fold_root(&tx, twin, root.id)?;
+    let mut set_aside = None;
+    if let Some((twin, drive)) = twin {
+        let drive = drive.filter(|d| !d.is_empty());
+        if drive.is_some() && drive != root.volume {
+            // A path no folder has, for as long as both are on their way.
+            tx.execute(
+                "UPDATE library_roots SET path = 'moving:' || id WHERE id = ?1",
+                [twin],
+            )?;
+            set_aside = Some(twin);
+        } else {
+            db::fold_root(&tx, twin, root.id)?;
+        }
     }
     tx.execute(
         "UPDATE library_roots SET path = ?1, last_seen_at = ?2 WHERE id = ?3",
         rusqlite::params![to, db::now(), root.id],
     )?;
+    if let Some(twin) = set_aside {
+        tx.execute(
+            "UPDATE library_roots SET path = ?1 WHERE id = ?2",
+            rusqlite::params![left, twin],
+        )?;
+    }
     tx.commit()?;
     eprintln!("library: {} moved from {} to {to}", root.label, root.path);
     Ok(Moved {
@@ -813,6 +896,227 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Sticks of one name take each other's place by the order they are
+    /// plugged in (D272). Each root goes with its own stick, and none is
+    /// folded into another: the same file name on two is two tracks.
+    #[test]
+    fn drives_that_trade_places_keep_their_own_tracks() {
+        let base = scratch("trade");
+        let at = |place: &str| base.join(place).join("hp").to_string_lossy().to_string();
+        for place in ["HP", "HP 1", "HP 2"] {
+            std::fs::create_dir_all(at(place)).unwrap();
+        }
+        let library = || {
+            let conn = library();
+            for (id, place) in [(1, "HP"), (2, "HP 1"), (3, "HP 2")] {
+                root(&conn, id, &at(place));
+                conn.execute(
+                    "UPDATE library_roots SET volume = 'stick ' || id, volume_rel = 'hp'
+                     WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+                track(&conn, id, "Beach.mp3");
+            }
+            conn
+        };
+        for (what, moves, want) in [
+            (
+                "two trade",
+                vec![(1, "HP 1"), (2, "HP")],
+                ["HP 1", "HP", "HP 2"],
+            ),
+            (
+                "three go round",
+                vec![(1, "HP 1"), (2, "HP 2"), (3, "HP")],
+                ["HP 1", "HP 2", "HP"],
+            ),
+            (
+                "the second is in alone, where the first was",
+                vec![(2, "HP")],
+                ["HP 1", "HP", "HP 2"],
+            ),
+        ] {
+            let mut conn = library();
+            // As a round has them: asked once, then moved one by one.
+            let roots = known(&conn).unwrap();
+            for (id, to) in moves {
+                let k = roots.iter().find(|k| k.id == id).unwrap();
+                let to_path = whereabouts(k, &[base.join(to)]).unwrap();
+                follow(&mut conn, k, &to_path).unwrap();
+            }
+            let now = known(&conn).unwrap();
+            let paths: Vec<_> = now.iter().map(|k| k.path.clone()).collect();
+            assert_eq!(paths, want.map(at), "{what}");
+            for k in &now {
+                assert_eq!(k.volume, Some(format!("stick {}", k.id)), "{what}");
+                let tracks: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM media WHERE root_id = ?1",
+                        [k.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(tracks, 1, "{what}, root {}", k.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The same as a whole round of the watcher's does it, on a system that
+    /// takes any folder at the path for the root, which is Windows (D203). By
+    /// its rule a root is there on another's stick, and is asked for its mark
+    /// just before the other is moved to its place.
+    #[test]
+    fn drives_that_trade_letters_keep_their_own_tracks() {
+        let base = scratch("trade-letters");
+        for (what, plugged) in [
+            ("both in, traded", vec![(1, "F"), (2, "E")]),
+            ("the first in alone, by the second's letter", vec![(1, "F")]),
+            ("the second in alone, by the first's letter", vec![(2, "E")]),
+        ] {
+            let _ = std::fs::remove_dir_all(&base);
+            let mut conn = library();
+            for (id, letter) in [(1, "E"), (2, "F")] {
+                let path = base.join(letter).join("hp");
+                root(&conn, id, &path.to_string_lossy());
+                let stick = Volume {
+                    id: format!("stick {id}"),
+                    mount: base.join(letter),
+                };
+                assert!(mark(&conn, &one(&conn, id), &stick).unwrap());
+                track(&conn, id, "Beach.mp3");
+            }
+            for (_, letter) in &plugged {
+                std::fs::create_dir_all(base.join(letter).join("hp")).unwrap();
+            }
+            // Twice, since what one round does is what the next one meets.
+            for _ in 0..2 {
+                let on = |path: &str| {
+                    let at = |(_, l): &&(i64, &str)| Path::new(path).starts_with(base.join(l));
+                    plugged.iter().find(at).map(|(id, letter)| Volume {
+                        id: format!("stick {id}"),
+                        mount: base.join(letter),
+                    })
+                };
+                let answers: Vec<Heard> = known(&conn)
+                    .unwrap()
+                    .into_iter()
+                    .map(|k| {
+                        let (there, drive) = (Path::new(&k.path).is_dir(), on(&k.path));
+                        (k, there, drive)
+                    })
+                    .collect();
+                let mounts = |id: &str| {
+                    let is = |(s, _): &&(i64, &str)| format!("stick {s}") == id;
+                    let at = plugged.iter().filter(is);
+                    at.map(|(_, letter)| base.join(letter)).collect()
+                };
+                let moves = to_move(&answers, mounts, |to, _| Path::new(to).is_dir());
+                for (k, _, drive) in &answers {
+                    if let Some(drive) = drive {
+                        mark(&conn, k, drive).unwrap();
+                    }
+                }
+                for (k, to) in moves {
+                    follow(&mut conn, k, &to).unwrap();
+                }
+                for (id, at) in [(1, "F"), (2, "E")] {
+                    let k = one(&conn, id);
+                    let at = base.join(at).join("hp");
+                    assert_eq!(k.path, at.to_string_lossy(), "{what}, root {id}");
+                    assert_eq!(k.volume, Some(format!("stick {id}")), "{what}");
+                }
+            }
+            let tracks: Vec<i64> = conn
+                .prepare("SELECT root_id FROM media ORDER BY root_id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(tracks, [1, 2], "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A stick mounted over a folder that is itself a root, on the system's
+    /// own disk, which on Linux is a drive like any other (D194). The stick's
+    /// root goes there, and the folder's is out until the stick is. Neither
+    /// is moved again while nothing changes: each took the other's place at
+    /// every round.
+    #[test]
+    fn a_stick_over_a_folder_that_is_a_root_comes_to_rest() {
+        let disk = scratch("mounted-over");
+        let usb = disk.join("home/usb");
+        std::fs::create_dir_all(&usb).unwrap();
+        let mut conn = library();
+        for (id, at, drive, rel) in [
+            (1, disk.join("media/HP"), "stick", ""),
+            (2, usb.clone(), "disk", "home/usb"),
+        ] {
+            root(&conn, id, &at.to_string_lossy());
+            conn.execute(
+                "UPDATE library_roots SET volume = ?1, volume_rel = ?2 WHERE id = ?3",
+                rusqlite::params![drive, rel, id],
+            )
+            .unwrap();
+        }
+        let mut round = |stick_in: bool| {
+            // Whose folder it is that one sees at a path.
+            let drive = |path: &str| match stick_in && Path::new(path) == usb {
+                true => "stick",
+                false => "disk",
+            };
+            let here = |path: &str, id: &str| Path::new(path).is_dir() && drive(path) == id;
+            let mounts = |id: &str| match id {
+                "stick" if stick_in => vec![usb.clone()],
+                "stick" => Vec::new(),
+                _ => vec![disk.clone()],
+            };
+            let answers: Vec<Heard> = known(&conn)
+                .unwrap()
+                .into_iter()
+                .map(|k| {
+                    let there = here(&k.path, k.volume.as_deref().unwrap());
+                    (k, there, None)
+                })
+                .collect();
+            let moves = to_move(&answers, mounts, here);
+            for (k, to) in &moves {
+                follow(&mut conn, k, to).unwrap();
+            }
+            moves.iter().map(|(k, _)| k.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            [(); 4].map(|_| round(true)),
+            [vec![1], vec![], vec![], vec![]]
+        );
+        assert_eq!([(); 3].map(|_| round(false)), [vec![2], vec![], vec![]]);
+        assert_eq!(one(&conn, 2).path, usb.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&disk);
+    }
+
+    /// A stick formatted afresh, or a disk replaced under the same letter, is
+    /// nobody else's: the root there is marked with it, as it always was.
+    #[test]
+    fn a_new_drive_at_the_same_letter_is_marked() {
+        let conn = library();
+        root(&conn, 1, "/D/hp");
+        root(&conn, 2, "/E/hp");
+        let drive = |id: &str, mount: &str| Volume {
+            id: id.into(),
+            mount: PathBuf::from(mount),
+        };
+        assert!(mark(&conn, &one(&conn, 1), &drive("old", "/D")).unwrap());
+        assert!(mark(&conn, &one(&conn, 2), &drive("other", "/E")).unwrap());
+        assert!(mark(&conn, &one(&conn, 1), &drive("new", "/D")).unwrap());
+        assert_eq!(one(&conn, 1).volume.as_deref(), Some("new"));
+        // The other root's, by the same folder on it.
+        assert!(!mark(&conn, &one(&conn, 1), &drive("other", "/D")).unwrap());
+        assert_eq!(one(&conn, 1).volume.as_deref(), Some("new"));
     }
 
     /// The person plugged the stick in as F and added `F:\hp` by hand before
