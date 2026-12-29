@@ -112,6 +112,8 @@ Every window can be on a different monitor at a different scale factor. Snap mat
 
 On a Mac the one unit is the **point** (D247): macOS has one space over every display and places windows in it, so a display is read into points as it comes in and nothing after that has a scale.
 
+Windows has a **text size** beside each display's scale (Settings, Accessibility), one for the whole desktop. WebView2 multiplies it into the scale it draws a page at, and a window's own scale does not have it, so at any size but 100 % the classic pages are told their window's scale, and told again when it changes (D275). A change to how windows cross between displays needs trying at both.
+
 ### 5. Non-rectangular windows (`REGION.TXT`)
 
 Some skins define non-rectangular shapes. Defer this entirely to v0.5+ and treat it as best-effort. Options are transparent windows with per-pixel hit-testing, or `SetWindowRgn` on Windows. Most skins' main windows are rectangular; ship without it. *Still unbuilt*: the `.wsz` importer does not read `REGION.TXT`, and a classic skin wears as rectangles (D110).

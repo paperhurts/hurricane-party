@@ -2333,6 +2333,7 @@ pub fn run() {
             // constructed and asks for its bonds before setup has finished.
             wm::seed_state(&handle)?;
             wm::build_classic_windows(&handle)?;
+            wm::follow_text_size(&handle);
             wm::register(&handle)?;
             // Where the system tells of the pointer, that drives a drag (D250).
             wm::follow_pointer(&handle);

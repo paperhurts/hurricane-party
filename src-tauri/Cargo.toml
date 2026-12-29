@@ -69,6 +69,9 @@ sha2 = "0.10"
 # them behind the `platform` trait. Ownership (D41), the forcing SetWindowPos
 # (D42), the startup DPI assertion (D37), and display-change rescue (D57).
 [target.'cfg(windows)'.dependencies]
+# Already in the tree, at this version, under wry and tauri: the interface that
+# says what scale a page is drawn at (D275).
+webview2-com = "0.38"
 windows = { version = "0.61", features = [
   # Windows' media controls: the media keys, and what is playing (D231).
   "Foundation",
@@ -99,6 +102,8 @@ windows = { version = "0.61", features = [
   # Whose pipe it is, to give that process the foreground (D217).
   "Win32_System_Pipes",
   "Win32_System_Threading",
+  # The person's text size, which WebView2 adds to a display's scale (D275).
+  "UI_ViewManagement",
   "Win32_UI_HiDpi",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

@@ -2,8 +2,8 @@
 //!
 //! Every `unsafe` block in the window engine is in this file. The folder
 //! watch (#111) is in `tree`, beside it, what ends a download (D221) is in
-//! `job`, the media keys (D231) are in `media`, and the name of the app's
-//! sound (D232) is in `sound`.
+//! `job`, the media keys (D231) are in `media`, the name of the app's sound
+//! (D232) is in `sound`, and the person's text size (D275) is in `text`.
 
 use super::{
     DiskSpace, MediaControls, MediaKey, NativeWindow, ProcessTree, TreeEvent, TreeWatch, Volume,
@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 mod job;
 mod media;
 mod sound;
+mod text;
 mod tree;
 
 pub struct Win32Platform;
@@ -180,6 +181,27 @@ impl WindowPlatform for Win32Platform {
         // a handle that is not a window.
         let dpi = unsafe { GetDpiForWindow(hwnd(w)) };
         (dpi > 0).then(|| dpi as f64 / 96.0)
+    }
+
+    fn leave_text_size_out(&self, w: &tauri::WebviewWindow) {
+        let h = super::handle_of(w);
+        let asked = w.with_webview(move |view| {
+            let Some(scale) = Win32Platform.window_scale(h) else {
+                return;
+            };
+            if let Err(e) = text::leave_out(&view.controller(), scale) {
+                eprintln!("text size: a page may be larger than its window: {e}");
+            }
+        });
+        if let Err(e) = asked {
+            eprintln!("text size: a page could not be asked: {e}");
+        }
+    }
+
+    fn on_text_size(&self, changed: Box<dyn Fn() + Send + Sync>) {
+        if let Err(e) = text::watch(changed) {
+            eprintln!("text size: Windows will not say when it changes: {e}");
+        }
     }
 
     fn place(&self, w: NativeWindow, x: i32, y: i32, cx: i32, cy: i32) -> bool {
