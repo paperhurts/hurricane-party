@@ -2185,17 +2185,44 @@ pub fn scale_changed(app: &AppHandle) {
     }
 }
 
+/// D275: the classic pages drawn at their windows' own scale, whatever text
+/// size the person has set. Their sizes are made for that scale alone, and a
+/// page drawn larger is cut off at the right and the foot, the close and 2x
+/// buttons with it.
+fn leave_text_size_out(app: &AppHandle) {
+    for id in CLASSIC {
+        if let Some(win) = app.get_webview_window(label_of(id)) {
+            platform::platform().leave_text_size_out(&win);
+        }
+    }
+}
+
+/// D275: from now on, and at every text size the person sets. After the
+/// classic windows are built and before they are shown.
+pub fn follow_text_size(app: &AppHandle) {
+    let handle = app.clone();
+    platform::platform().on_text_size(Box::new(move || {
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || leave_text_size_out(&app));
+    }));
+    leave_text_size_out(app);
+}
+
 /// D190: lay the windows out again for the scales the window system draws
 /// them at, where those are not the ones their sizes were derived at, and
 /// (D191) put every window whose rect is not the layout's where the layout
 /// has it, whatever moved it: tao's resize for a new scale, or a placement
-/// made before the scale settled. During a gesture it does nothing; each
-/// ends with one. A minimised window is left until it is restored, which
-/// brings another. Runs on the UI thread only (`queue_reconcile`).
+/// made before the scale settled. During a gesture it only tells the pages
+/// their scale (D275) and places nothing; each ends with one. A minimised
+/// window is left until it is restored, which brings another. Runs on the UI
+/// thread only (`queue_reconcile`).
 fn reconcile(app: &AppHandle) {
     if platform::platform().one_scale() {
         return;
     }
+    // D275: first, and in the middle of a gesture too. A page that is told its
+    // scale stays at the old one until it is told the new.
+    leave_text_size_out(app);
     let now = os_scales(app, &CLASSIC);
     let handles: Vec<(WindowId, NativeWindow)> = {
         let state = app.state::<Wm>();
