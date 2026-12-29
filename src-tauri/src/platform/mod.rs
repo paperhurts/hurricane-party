@@ -219,6 +219,19 @@ pub trait WindowPlatform: Send + Sync {
         None
     }
 
+    /// D275: have the web view draw this window's page at the window's own
+    /// scale (`window_scale`) and no larger. Windows has a text size for the
+    /// whole desktop, 100 to 225 %, beside each display's scale, and WebView2
+    /// draws a page at the two multiplied, its pictures and its measurements
+    /// too, so a page made for its window's size does not fit in it. To be
+    /// called again after the window's scale or the text size has changed.
+    /// Nothing where the web view adds nothing to a window's scale.
+    fn leave_text_size_out(&self, _w: &tauri::WebviewWindow) {}
+
+    /// D275: call `changed` when the person sets another text size, for as
+    /// long as the app runs and on a thread of the system's own.
+    fn on_text_size(&self, _changed: Box<dyn Fn() + Send + Sync>) {}
+
     /// D188: put a window at `(x, y)` and make it `w x h`, in one call that
     /// returns when the window is there. A change of scale the move causes
     /// may land after it returns (D191), so `window_scale` straight after is
