@@ -202,11 +202,10 @@ jobs:
             ~/.cargo/git
             src-tauri/target
             crates/hp-control/target
-          key: cargo-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock', 'crates/hp-control/Cargo.lock') }}
+            crates/hp-companion/target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock', 'crates/hp-control/Cargo.lock', 'crates/hp-companion/Cargo.lock') }}
           restore-keys: cargo-${{ matrix.os }}-
 
-      # Not hp-companion yet: he has no window on a Mac, so clippy finds the
-      # pointer he is told of never used. He is ported on his own (#187).
       - name: rustfmt (app)
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - name: clippy (app)
@@ -214,9 +213,17 @@ jobs:
       - name: clippy (hp-control)
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path crates/hp-control/Cargo.toml --all-targets
+      - name: clippy (hp-companion)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path crates/hp-companion/Cargo.toml --all-targets
       - name: cargo test (app)
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: cargo test (hp-control)
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/hp-control/Cargo.toml
+      # With his window on the runner's own screen, asked what a click on it
+      # reaches (tests/mac_window.rs, D273).
+      - name: cargo test (hp-companion)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/hp-companion/Cargo.toml

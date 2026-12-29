@@ -64,8 +64,8 @@ pub const HOP: f32 = 420.0;
 pub const LANDING: f32 = 0.3;
 /// A pet lasts this long, whatever the pack's frame count.
 pub const PET_FOR: f32 = 1.5;
-/// A press that moves further than this (physical pixels, either axis) is a
-/// drag; less is a click. Windows' own drag threshold is the same size.
+/// A press that moves further than this (the layout's pixels, either axis) is
+/// a drag; less is a click. Windows' own drag threshold is the same size.
 pub const DRAG_PX: i32 = 4;
 /// Carried, the hand holds him this far (1x pixels) below the top of his
 /// sprite: the scruff, where the carry frames stretch his jacket up to.
@@ -77,7 +77,7 @@ pub const COVERED_FOR: f32 = 0.4;
 /// is not coming back: it was closed while it was down. The layout is a moment
 /// behind the OS, and the player a moment behind Main.
 pub const BACK_WITHIN: f32 = 1.0;
-/// How far into his window's top (physical pixels) the OS is asked what is
+/// How far into his window's top (the layout's pixels) the OS is asked what is
 /// there: under his feet, and clear of his own sprite, which ends at them.
 pub const UNDERFOOT: i32 = 2;
 
@@ -141,12 +141,18 @@ pub struct Spot<'a> {
     pub id: &'a str,
     pub rect: (i32, i32, i32, i32),
     pub at: (i32, i32),
+    /// The window as the player has it now, where `rect` is from when he was
+    /// last on it: minimised, say, or somewhere else since. For a system that
+    /// does not tell one program what became of another's window: a Mac.
+    /// Where the OS can be asked it is, since it knows some 50 ms sooner.
+    pub told: Option<&'a WindowRect>,
 }
 
-/// What the OS says about that window, which the layout cannot: it has no
-/// z-order, and a minimised window is `visible: false` there just as a hidden
-/// one is (D148). Both false when there is no such window, or it cannot be
-/// found, and then he behaves as he did before D166.
+/// What the OS says about that window. The layout has no z-order, and what it
+/// says of a minimised window is a moment old. Both false when there is no such
+/// window, or it cannot be found, and then he behaves as he did before D166.
+/// Except on a Mac: an edge he stands on whose window is not found for half a
+/// second has nothing under it, and is `covered` (D273).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Seen {
     /// Another window is in front of it at the spot under his feet.
@@ -189,6 +195,9 @@ pub struct Brain {
     grab: Option<Grab>,
     /// When the OS first said something was in front of his window.
     covered_since: Option<Moment>,
+    /// One of the player's windows is in full screen where he is, on a desktop
+    /// of its own.
+    over_him: bool,
     /// Minimised with his window: when the OS first said that it is not any
     /// more, with the window not back yet.
     waiting_since: Option<Moment>,
@@ -221,6 +230,7 @@ impl Brain {
             placed: false,
             grab: None,
             covered_since: None,
+            over_him: false,
             waiting_since: None,
             rng: seed | 1,
         }
@@ -306,13 +316,14 @@ impl Brain {
 
     /// The player's window to ask the OS about: the one he stands on, or is
     /// minimised with. `None` on a floor, in the air and in the hand.
-    pub fn perch(&self) -> Option<Spot<'_>> {
+    pub fn perch<'a>(&'a self, layout: &'a LayoutInfo) -> Option<Spot<'a>> {
         let u = self.under.as_ref().filter(|_| self.placed)?;
         let (x, y) = self.feet();
         Some(Spot {
             id: &u.id,
             rect: u.rect,
             at: (x, y + UNDERFOOT),
+            told: layout.windows.iter().find(|w| w.id == u.id),
         })
     }
 
@@ -390,7 +401,18 @@ impl Brain {
         }
 
         let grounded = !matches!(self.mode, Mode::Air { .. } | Mode::Carry);
-        if grounded && self.ground_gone(w) {
+        // The visuals going to full screen take the ground from under him where
+        // that covers his window. On a Mac it does not, and he hops down to
+        // watch all the same (D169). Put back on his window, he stays.
+        let (x, y) = self.feet();
+        let over_him = perch::shown(w.layout).any(|o| {
+            o.own_desktop && (o.x..o.x + o.w).contains(&x) && (o.y..o.y + o.h).contains(&y)
+        });
+        let to_watch = over_him && !self.over_him && self.under.is_some();
+        self.over_him = over_him;
+        if grounded && to_watch {
+            self.startle(w, true);
+        } else if grounded && self.ground_gone(w) {
             self.startle(w, false);
         } else if grounded && self.under.is_some() && w.seen.covered {
             // Another window in front of his: he is standing on nothing.
@@ -729,6 +751,8 @@ mod tests {
         playing: bool,
         /// What the OS says about his window, as the platform would.
         seen: Seen,
+        /// The OS says nothing and the layout is taken at its word, as on a Mac.
+        by_layout: bool,
     }
 
     impl Sim {
@@ -739,6 +763,7 @@ mod tests {
                 work: vec![SCREEN],
                 playing: false,
                 seen: Seen::default(),
+                by_layout: false,
             }
         }
 
@@ -755,6 +780,10 @@ mod tests {
                     }
                     hit
                 });
+                if self.by_layout {
+                    let spot = self.brain.perch(&self.layout);
+                    self.seen.minimised = spot.and_then(|s| s.told).is_some_and(|w| w.minimised);
+                }
                 let w = World {
                     layout: &self.layout,
                     ledges: &ls,
@@ -984,7 +1013,7 @@ mod tests {
     #[test]
     fn a_hidden_window_drops_him_onto_the_next_ledge_down() {
         // The EQ switched off, the library to the tray: hidden, not
-        // minimised, which only the OS can tell apart (D166).
+        // minimised (D166).
         let lower = win("library", 400, 700, 600, 300);
         let mut s = Sim::new(layout(vec![win("main", 500, 400, 275, 116), lower.clone()]));
         s.run(0.1, None);
@@ -1008,7 +1037,7 @@ mod tests {
     fn the_os_is_asked_about_the_spot_just_under_his_feet() {
         let mut s = Sim::new(one_window());
         s.run(0.1, None);
-        let spot = s.brain.perch().expect("on Main");
+        let spot = s.brain.perch(&s.layout).expect("on Main");
         assert_eq!(spot.id, "main");
         assert_eq!(spot.rect, (500, 400, 275, 116));
         assert_eq!(spot.at, (583, 400 + UNDERFOOT));
@@ -1024,7 +1053,10 @@ mod tests {
         assert_eq!(s.brain.feet(), (583, 400));
         s.run(0.2, None);
         assert_eq!(s.brain.state(), "startle", "standing on nothing");
-        assert!(s.brain.perch().is_none(), "nothing to ask about in the air");
+        assert!(
+            s.brain.perch(&s.layout).is_none(),
+            "nothing to ask about in the air"
+        );
         s.seen.covered = false;
         s.run(2.0, None);
         assert_eq!(
@@ -1051,12 +1083,40 @@ mod tests {
     }
 
     #[test]
+    fn full_screen_on_a_desktop_of_its_own_he_hops_down_to_watch_and_can_be_put_back() {
+        let main = win("main", 500, 400, 275, 116);
+        let mut visuals = win("visuals", 0, 0, 1920, 1080);
+        visuals.own_desktop = true;
+        let mut s = Sim::new(layout(vec![main.clone()]));
+        s.run(0.1, None);
+        s.layout = layout(vec![main.clone(), visuals.clone()]);
+        s.run(2.0, None);
+        assert_eq!(s.brain.feet().1, 1032, "in front of it");
+        // Let go above Main, which nothing covers on its own desktop.
+        s.brain.feet = (600.0, 380.0);
+        s.brain.set(Mode::Air {
+            vy: 0.0,
+            floor: false,
+        });
+        s.run(2.0, None);
+        assert_eq!(s.brain.feet().1, 400, "and he stays there");
+        s.layout = layout(vec![main]);
+        s.run(1.0, None);
+        assert_eq!(s.brain.feet().1, 400, "and when it is over");
+        // On another display it is nothing to him.
+        visuals.x = 1920;
+        s.layout.windows.push(visuals);
+        s.run(1.0, None);
+        assert_eq!(s.brain.feet().1, 400);
+    }
+
+    #[test]
     fn covered_on_the_floor_in_the_air_or_in_the_hand_is_nothing() {
         // No room on Main at the top of the screen: he is on the floor.
         let mut s = Sim::new(layout(vec![win("main", 0, 0, 275, 116)]));
         s.run(0.1, None);
         assert_eq!(s.brain.feet(), (137, 1032));
-        assert!(s.brain.perch().is_none(), "the floor is no window");
+        assert!(s.brain.perch(&s.layout).is_none(), "the floor is no window");
         s.seen.covered = true;
         s.run(1.0, None);
         assert_ne!(s.brain.state(), "startle");
@@ -1084,7 +1144,8 @@ mod tests {
         s.run(2.0, None);
         assert_eq!(s.brain.state(), "minimised", "not dropped to the library");
         assert!(s.brain.is_placed() && !s.brain.is_shown());
-        assert_eq!(s.brain.perch().map(|p| p.id), Some("main"), "still his");
+        let his = s.brain.perch(&s.layout).map(|p| p.id.to_string());
+        assert_eq!(his.as_deref(), Some("main"), "still his");
 
         // Restored: the OS says so first, the layout up to 50 ms later.
         s.seen.minimised = false;
@@ -1095,6 +1156,90 @@ mod tests {
         assert!(s.brain.is_shown());
         assert_eq!(s.brain.state(), "idle");
         assert_eq!(s.brain.feet(), (700, 400), "where he stood");
+    }
+
+    /// `main` over the library with the EQ beside it, each as the player says
+    /// it is: `up`, `down` with Main or on its own, or `off`.
+    fn as_told(main: &str, eq: &str, library: &str) -> LayoutInfo {
+        let of = |mut w: WindowRect, is: &str| {
+            w.visible = is == "up";
+            w.minimised = is == "down";
+            w
+        };
+        layout(vec![
+            of(win("main", 200, 400, 275, 116), main),
+            of(win("eq", 600, 400, 275, 116), eq),
+            of(win("library", 100, 700, 900, 300), library),
+        ])
+    }
+
+    /// Him on the EQ, at (700, 400), going by what the player says.
+    fn on_the_eq() -> Sim {
+        let mut s = Sim::new(as_told("up", "up", "up"));
+        s.by_layout = true;
+        s.run(0.1, None);
+        s.brain.feet = (700.0, 400.0);
+        s.brain.under = Some(Under::of(&s.layout.windows[1]));
+        s
+    }
+
+    #[test]
+    fn by_the_players_word_he_goes_down_with_the_eq_and_is_back_with_it() {
+        let mut s = on_the_eq();
+        s.layout = as_told("down", "down", "up");
+        s.run(5.0, None);
+        assert_eq!(s.brain.state(), "minimised", "not dropped to the library");
+        // Main is up first, and the EQ is shown a moment later.
+        s.layout = as_told("up", "down", "up");
+        s.run(0.2, None);
+        assert_eq!(s.brain.state(), "minimised");
+        // Struck off before it was shown: for this long it is as if closed.
+        s.layout = as_told("up", "off", "up");
+        s.run(0.2, None);
+        assert_eq!(s.brain.state(), "minimised");
+        s.layout = as_told("up", "up", "up");
+        s.run(0.1, None);
+        assert_eq!((s.brain.state(), s.brain.feet()), ("idle", (700, 400)));
+    }
+
+    #[test]
+    fn by_the_players_word_the_eq_switched_off_drops_him() {
+        let mut s = on_the_eq();
+        s.layout = as_told("up", "off", "up");
+        s.run(0.1, None);
+        assert_eq!(s.brain.state(), "startle");
+        s.run(3.0, None);
+        assert_eq!(s.brain.feet(), (700, 700), "onto the library");
+    }
+
+    #[test]
+    fn by_the_players_word_the_whole_player_hidden_brings_him_back_where_he_stood() {
+        let mut s = on_the_eq();
+        s.layout = as_told("down", "down", "down");
+        s.run(5.0, None);
+        assert_eq!(s.brain.state(), "minimised", "not sent off");
+        s.layout = as_told("up", "up", "up");
+        s.run(0.1, None);
+        assert_eq!((s.brain.state(), s.brain.feet()), ("idle", (700, 400)));
+        // On the floor he is his own, whatever the player does.
+        s.brain.feet.1 = 1032.0;
+        s.brain.under = None;
+        s.layout = as_told("down", "down", "down");
+        s.run(1.0, None);
+        assert!(s.brain.is_shown());
+        assert_eq!(s.brain.feet().1, 1032);
+    }
+
+    #[test]
+    fn by_the_players_word_a_window_closed_while_down_is_not_waited_for() {
+        let mut s = on_the_eq();
+        s.layout = as_told("down", "down", "up");
+        s.run(5.0, None);
+        s.layout = as_told("up", "off", "up");
+        s.run(BACK_WITHIN / 2.0, None);
+        assert!(!s.brain.is_shown());
+        s.run(BACK_WITHIN, None);
+        assert_eq!(s.brain.feet(), (283, 400), "afresh, 30% along Main");
     }
 
     #[test]

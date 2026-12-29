@@ -157,11 +157,13 @@ And with them:
 - **A stick lists an accented name in other letters than it was written in (measured)**, exFAT and FAT alike, and FSEvents gives the one it was written in (D272).
 - **No permission was asked for a disk image under `/Volumes` (measured).** For a real stick macOS should ask once. A folder picked in the Add folder box should need no asking. To be seen with a real one.
 - **Killing a parent before its children can end the player (measured).** A Mac counts such a child's end against the player's process group, and with anything in the group stopped at that moment tells all of it to hang up. So children go first (D264). It shows only in what launchd starts, an app opened from Finder or a step on GitHub's Macs, and never from a terminal: `kern_proc.c` in Apple's xnu source, `fixjobc` and `orphanpg`, and [the same fault in .NET](https://github.com/dotnet/runtime/pull/135624).
-- **The pipe's socket** belongs at `~/Library/Caches/hurricane-party.sock`, where `docs/control-api.md` already says it is.
+- **The pipe's socket** is at `~/Library/Caches/hurricane-party.sock`, where `docs/control-api.md` always said (D274). In the temp folder, whose own path is 49 bytes of the 103 a socket's may have, the companion's would not have fitted (measured).
 - **SQLite needs `checkpoint_fullfsync`** for the job queue to survive a power cut as it does elsewhere. It is on (D264).
 - **The browser list for cookies was empty**: its folders are elsewhere. Firefox needs no password and is in it; Chrome and its kin ask for the Keychain's, and are not (D266).
 - **A stick gets a second file beside each one (measured)**, `._` and the name of the first, which a scan and the lookup of a download took for the real one (D265).
-- **The companion** does not pass clippy (his mouse code is unused where he has no window) and needs a window of his own, an `NSPanel`.
+- **The companion** has a window of his own, an `NSPanel` (D273). **A click passes through where he is not drawn (measured on 26)**, down to the one pixel, but only with the layer AppKit makes for a view and only while nothing has ever called `setIgnoresMouseEvents`, not even with false. None of it is documented, so the checks ask every Mac they run on.
+- **To another program a window that is minimised, hidden or closed is the same (measured)**, so the player says which on the pipe (D273). **One on another desktop is still answered for by its number (measured)**, without the mark `kCGWindowIsOnscreen`.
+- **AppKit says nothing of a minimise or of Cmd+H that tao passes on, and stops the main thread for half a second while a window goes into the Dock (measured)**: the layout on the pipe went stale, or came late. The player listens for them itself (D273).
 
 ### The download
 
@@ -169,6 +171,7 @@ And with them:
 - **yt-dlp as its folder build (measured)**, cut to one architecture. The single file unpacks itself on every run, and some people report 5 to 45 seconds each time (D262).
 - **deno** keeps its maker's own signature. **ffmpeg** has no Mac build from where ours comes from (D133), so it is Jellyfin's (D262).
 - **A `.dmg`, signed, notarised and stapled**, by a script of this repo's own: tauri signs every sidecar with the app's own rights and does not notarise the `.dmg`. Stapled, it opens on a Mac with no internet, which is what this app is for.
+- **The companion's program goes in `Contents/Helpers`**, not beside the player in `Contents/MacOS`. There macOS takes him for the player, and opening the app starts nothing while he runs (measured on 26). His packs go in `Contents/Resources/companions`. The player's `exe_path` and `shipped_dir`, and his own `pack_dir`, look in neither yet.
 - **The signing certificate stays out of the jobs that build**, as the publishing token does now.
 
 ---

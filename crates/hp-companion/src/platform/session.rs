@@ -1,7 +1,7 @@
-//! What he shares with the player outside X: its sockets, that there is only
-//! ever one of him (D157), and its asking him to leave (D161). All of it is in
-//! the folder the session makes for this person alone (D195), so nobody
-//! else's program can answer for the player or send him off.
+//! What he shares with the player on Linux and a Mac: its sockets, that there
+//! is only ever one of him (D157), and its asking him to leave (D161). All of
+//! it is in a folder that is this person's alone (D195), so nobody else's
+//! program can answer for the player or send him off.
 
 use hp_control::viz::is_pipe_name;
 use hp_control::{socket_path, COMPANION_LEAVE_EVENT};
@@ -21,8 +21,19 @@ fn me() -> u32 {
 }
 
 /// Where the player keeps its sockets, by the player's own rule
+/// (`src-tauri/src/platform/pipe.rs`): on a Mac `~/Library/Caches`, whatever
+/// the program was started from.
+#[cfg(target_os = "macos")]
+fn dir() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_default()
+        .join("Library/Caches")
+}
+
+/// Where the player keeps its sockets, by the player's own rule
 /// (`src-tauri/src/platform/pipe.rs`, D195): `$XDG_RUNTIME_DIR`, or without
 /// one a folder of this person's own in the temp folder.
+#[cfg(not(target_os = "macos"))]
 fn dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -83,7 +94,7 @@ pub fn open_pipe(name: &str, _write: bool) -> io::Result<File> {
     let stream = UnixStream::connect(endpoint(name))?;
     let file = File::from(OwnedFd::from(stream));
     match peer(&file) {
-        Some(c) if c.uid == me() => Ok(file),
+        Some((_, uid)) if uid == me() => Ok(file),
         _ => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "another person's program answered",
@@ -93,29 +104,44 @@ pub fn open_pipe(name: &str, _write: bool) -> io::Result<File> {
 
 /// The player's process id, from its end of the socket.
 pub fn pipe_server(pipe: &File) -> Option<u32> {
-    u32::try_from(peer(pipe)?.pid).ok().filter(|pid| *pid != 0)
+    let (pid, _) = peer(pipe)?;
+    u32::try_from(pid).ok().filter(|pid| *pid != 0)
 }
 
-/// Who is at the other end, as the kernel wrote it down.
-fn peer(socket: &File) -> Option<libc::ucred> {
-    let mut who = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: a query on a socket the caller holds open, answered into a
-    // `ucred` of the length given, both alive for the call.
-    let got = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut who).cast(),
-            &mut len,
-        )
-    };
-    (got == 0).then_some(who)
+/// Who is at the other end, as the kernel wrote it down: process and person.
+#[cfg(target_os = "linux")]
+fn peer(socket: &File) -> Option<(libc::pid_t, libc::uid_t)> {
+    // SAFETY: three numbers, for which nothing is a value.
+    let who: libc::ucred = unsafe { said_of(socket, libc::SOL_SOCKET, libc::SO_PEERCRED)? };
+    Some((who.pid, who.uid))
+}
+
+/// Who is at the other end, as the kernel wrote it down: process and person.
+/// The process is nobody's once it has gone.
+#[cfg(target_os = "macos")]
+fn peer(socket: &File) -> Option<(libc::pid_t, libc::uid_t)> {
+    // SAFETY: numbers, for which nothing is a value.
+    let who: libc::xucred = unsafe { said_of(socket, libc::SOL_LOCAL, libc::LOCAL_PEERCRED)? };
+    let pid: Option<libc::pid_t> = unsafe { said_of(socket, libc::SOL_LOCAL, libc::LOCAL_PEERPID) };
+    (who.cr_version == libc::XUCRED_VERSION).then_some((pid.unwrap_or(0), who.cr_uid))
+}
+
+/// What the kernel says of a socket.
+///
+/// # Safety
+/// All zeros has to be a value of `T`, and `T` what `what` is answered with.
+unsafe fn said_of<T>(socket: &File, level: libc::c_int, what: libc::c_int) -> Option<T> {
+    let mut said: T = std::mem::zeroed();
+    let mut len = size_of::<T>() as libc::socklen_t;
+    // The caller holds the socket open, and the answer is of the length given.
+    let got = libc::getsockopt(
+        socket.as_raw_fd(),
+        level,
+        what,
+        (&raw mut said).cast(),
+        &mut len,
+    );
+    (got == 0).then_some(said)
 }
 
 /// Whether this is the only Cap'n: a file locked for the life of the process.

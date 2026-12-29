@@ -2,32 +2,38 @@
 //! (the same rule as the player's `src-tauri/src/platform/`).
 //!
 //! `Surface` is his window: transparent, always on top, never activated, and
-//! clickable only where he is (#192, D156). It also asks the OS what the
-//! layout cannot about the player's window he is on: whether it is minimised,
-//! and whether another window is in front of it under his feet (D166).
+//! clickable only where he is (#192, D156). It also says of the player's
+//! window he is on whether it is minimised (on a Mac by the player's word,
+//! `Spot::told`), and whether another window is in front of it under his feet
+//! (D166).
 //! `open_pipe` opens the player's pipes, `is_stream` says whether a name it
 //! answered with is one, and `pipe_server` is its process, from its end of the
 //! control pipe. `only_one` and `Leave` are what the player's box and a second
 //! Cap'n go by (D157, D161). `run` is the message loop, calling back on a
-//! timer. `work_areas` is each monitor minus its taskbar, in physical pixels.
+//! timer. `work_areas` is each monitor minus its taskbar.
 //!
-//! Windows and Linux (X11, D241) are done; for macOS there is a stub that
-//! draws nothing until #187 gets there.
+//! All of it in the units of the player's layout: physical pixels, and on a
+//! Mac points (D247), where `Surface::density` says how many pixels he is to
+//! be drawn with in each.
 
 #[cfg(windows)]
 mod windows_impl;
 #[cfg(windows)]
 use windows_impl as imp;
 
+/// The sockets, the lock and the asking to leave, alike on both.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod session;
+
 #[cfg(target_os = "linux")]
 mod x11_impl;
 #[cfg(target_os = "linux")]
 use x11_impl as imp;
 
-#[cfg(not(any(windows, target_os = "linux")))]
-mod stub;
-#[cfg(not(any(windows, target_os = "linux")))]
-use stub as imp;
+#[cfg(target_os = "macos")]
+mod mac_impl;
+#[cfg(target_os = "macos")]
+use mac_impl as imp;
 
 /// What opens one of the player's pipes here, for the tests that answer with
 /// one as the player would.

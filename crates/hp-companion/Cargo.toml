@@ -40,9 +40,84 @@ windows = { version = "0.61", features = [
 x11rb = { version = "0.13", features = ["shape", "randr", "cursor"] }
 libc = "0.2"
 
+# A Mac (#187, D273): AppKit for his window, Core Graphics for his picture and
+# for the window server's list of what is in front of what. The same crates as
+# the player's. libc as on Linux.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "libc",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+  "objc2-quartz-core",
+  "NSApplication",
+  "NSColor",
+  "NSEvent",
+  "NSGraphics",
+  "NSPanel",
+  "NSResponder",
+  "NSRunningApplication",
+  "NSScreen",
+  "NSView",
+  "NSWindow",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "CFArray",
+  "CFCGTypes",
+  "CFData",
+  "CFDictionary",
+  "CFNumber",
+  "CFString",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+  "std",
+  "libc",
+  "objc2",
+  "CGColorSpace",
+  "CGDataProvider",
+  "CGDirectDisplay",
+  "CGEvent",
+  "CGEventTypes",
+  "CGGeometry",
+  "CGImage",
+  "CGWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "objc2-core-foundation",
+  "NSArray",
+  "NSDate",
+  "NSEnumerator",
+  "NSGeometry",
+  "NSObjCRuntime",
+  "NSObject",
+  "NSProcessInfo",
+  "NSRunLoop",
+  "NSString",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+  "std",
+  "objc2-core-foundation",
+  "CALayer",
+  "CATransaction",
+] }
+
 # To read his window back in a test.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = { version = "0.13", features = ["composite"] }
+
+# And to give a Mac's window a press in one.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSGraphicsContext"] }
+
+# His window on a Mac, which only a program's main thread may have, and the
+# threads of cargo's own tests are none. Elsewhere there is nothing in it.
+[[test]]
+name = "mac_window"
+harness = false
 
 # Warnings are errors, as in the app and hp-control. Not a workspace member, so
 # it gets its own fmt, clippy and test in /land and CI.

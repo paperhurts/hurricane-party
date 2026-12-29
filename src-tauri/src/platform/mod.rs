@@ -44,6 +44,17 @@ pub enum Pointer {
     Up(i32, i32),
 }
 
+/// What has become of a window, for the control pipe (D148).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OnScreen {
+    Up,
+    /// Off the screen and back with a restore.
+    Minimised,
+    /// Switched off (D109), or in the tray (D87). Nor is a window that cannot
+    /// be asked on the screen.
+    Off,
+}
+
 /// The whole non-portable surface of the window engine.
 ///
 /// **D54 — never call any of these while holding the window-state lock.** A
@@ -156,12 +167,29 @@ pub trait WindowPlatform: Send + Sync {
     /// one to look for.
     fn goes_down(&self, _w: NativeWindow) {}
 
-    /// D257: is a window minimised that the toolkit calls open? Part of
-    /// `is_minimized`, for a caller that has asked the toolkit already. Takes
-    /// the toolkit's window, since on X11 finding its handle is work.
-    fn is_put_aside(&self, _w: &tauri::WebviewWindow) -> bool {
+    /// D148: what has become of a window. By the toolkit, for which a window
+    /// that is minimised still counts as visible, and one closed while it was
+    /// down does not. Takes the toolkit's window, since on X11 finding its
+    /// handle is work. Not on the main thread, which it waits for.
+    fn on_screen(&self, w: &tauri::WebviewWindow) -> OnScreen {
+        match (w.is_visible(), w.is_minimized()) {
+            (Ok(true), Ok(true)) => OnScreen::Minimised,
+            (Ok(true), _) => OnScreen::Up,
+            _ => OnScreen::Off,
+        }
+    }
+
+    /// D273: in full screen on a desktop of its own, as a Mac does it, and so
+    /// over none of the player's others. Not on the main thread either.
+    fn own_desktop(&self, _w: &tauri::WebviewWindow) -> bool {
         false
     }
+
+    /// Hear of what the toolkit passes over: a window on its way down, by its
+    /// handle, and none for anything else that a window has left the screen
+    /// by, or come back to it. A Mac's is told of neither the Dock nor Cmd+H.
+    /// Called on the main thread, for as long as the app runs.
+    fn follow_windows(&self, _heard: Box<dyn Fn(Option<NativeWindow>)>) {}
 
     /// #191: show a window that has never been shown, minimised and without
     /// focus: into the taskbar and nowhere else. A video that comes up in the
@@ -382,7 +410,7 @@ pub trait WindowPlatform: Send + Sync {
 
     /// Ask any running desktop companion to leave (#192, D161), whoever
     /// started it: set the named event it watches
-    /// (`hp_control::COMPANION_LEAVE_EVENT`), or on Linux write to the socket
+    /// (`hp_control::COMPANION_LEAVE_EVENT`), or on Linux and a Mac write to the socket
     /// it listens on under that name (D241). When none is running there is
     /// nothing to set, and nothing to do.
     fn ask_companion_to_leave(&self);
@@ -794,6 +822,8 @@ mod windows_impl;
 mod stub;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod companion;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod family;
 
 #[cfg(target_os = "linux")]
@@ -855,6 +885,7 @@ mod tests {
         assert!(!p.displays_asleep());
         assert!(!p.show_no_activate(super::NativeWindow::NONE));
         assert!(!p.pages_can_hang());
+        p.follow_windows(Box::new(|_| unreachable!()));
         assert_eq!(p.ytdlp(), None);
         assert!(p.cannot_show().is_empty());
         assert!(p.keep_awake("a test").is_none());

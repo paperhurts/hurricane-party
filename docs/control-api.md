@@ -19,11 +19,11 @@ The fastest way in is the example: [`examples/viz_bars.py`](../examples/viz_bars
 |---|---|
 | Windows | `\\.\pipe\hurricane-party` |
 | Linux | `$XDG_RUNTIME_DIR/hurricane-party.sock`, a Unix domain socket (#187). Without `$XDG_RUNTIME_DIR`, in a folder of the user's own in the temp folder, `hurricane-party-<uid>`. Only the user's own programs are let in |
-| macOS | `~/Library/Caches/hurricane-party.sock` (likewise, when the player runs there, #187) |
+| macOS | `~/Library/Caches/hurricane-party.sock`, likewise a Unix domain socket |
 
 **Local only, by design** (D9, D11, D29). The pipe is not a network port, and the player opens no connection for any of this. A rig on another machine (a Raspberry Pi behind an LED strip, say) is fed by a program the person runs on the player's machine, which reads the viz stream and forwards it however it likes. That relay is theirs; the player stays offline.
 
-**Who may connect: any program run by the person the player runs as, and nobody else** (D217). Not another account signed in to the same machine, and not another machine. On Windows the pipe's own rights say so; on Linux the socket's folder does. Among the person's own programs there is no authentication: one that can open the pipe already runs as them. A client can limit *itself* to part of the protocol at the handshake (`want`, below), which is what a bars-only client should do.
+**Who may connect: any program run by the person the player runs as, and nobody else** (D217). Not another account signed in to the same machine, and not another machine. On Windows the pipe's own rights say so; on Linux and macOS the socket's folder does. Among the person's own programs there is no authentication: one that can open the pipe already runs as them. A client can limit *itself* to part of the protocol at the handshake (`want`, below), which is what a bars-only client should do.
 
 **One player at a time.** There is one player to a data folder, so to a person: started again, it brings the running one forward and leaves (`show`, below). On Windows the pipe's name is the machine's, not the person's: with two people signed in and a player each, the first to start has the pipe, and the other's cannot be reached until it closes. A player that finds the name held, by another person's player or by any other program, says so in its log and tries again every five seconds; it never shares the name.
 
@@ -121,7 +121,7 @@ An **event** is a line with an `event` field and no `id`, sent when something ch
 
 Every field is optional. A value out of range is refused by name, never clamped: a frame shaped differently from what a rig asked for is worse than an error it can read.
 
-`stream` is a pipe of this subscriber's own, `\\.\pipe\hurricane-party-viz-` and four to eight hex digits in lower case; on Linux a socket beside the control one, `$XDG_RUNTIME_DIR/hurricane-party-viz-7f3a.sock`. Open the name `stream` gives, and never one that is neither of these. It exists before the reply is sent, and the client has ten seconds to open it. **The subscription belongs to that pipe, not to the control connection:** close the control connection and the frames keep coming; close the viz pipe and the subscription ends. Several subscribers at different sizes and rates are fine. What the frames hold is under [Viz channel](#viz-channel).
+`stream` is a pipe of this subscriber's own, `\\.\pipe\hurricane-party-viz-` and four to eight hex digits in lower case; on Linux and macOS a socket beside the control one, `hurricane-party-viz-7f3a.sock`. Open the name `stream` gives, and never one that is neither of these. It exists before the reply is sent, and the client has ten seconds to open it. **The subscription belongs to that pipe, not to the control connection:** close the control connection and the frames keep coming; close the viz pipe and the subscription ends. Several subscribers at different sizes and rates are fine. What the frames hold is under [Viz channel](#viz-channel).
 
 ### Layout
 
@@ -131,9 +131,9 @@ Where the windows are, for anything that wants to put something on them.
 → {"id":7, "cmd":"layout"}
 ← {"id":7, "ok":true, "result":{
      "windows":[
-       {"id":"main",     "x":420,  "y":300, "w":550, "h":232, "group":true,  "shaded":false, "visible":true},
-       {"id":"playlist", "x":420,  "y":532, "w":550, "h":232, "group":true,  "shaded":false, "visible":true},
-       {"id":"library",  "x":-1200,"y":80,  "w":916, "h":659, "group":false, "shaded":false, "visible":false}
+       {"id":"main",     "x":420,  "y":300, "w":550, "h":232, "group":true,  "shaded":false, "visible":true,  "minimised":false, "own_desktop":false},
+       {"id":"playlist", "x":420,  "y":532, "w":550, "h":232, "group":true,  "shaded":false, "visible":true,  "minimised":false, "own_desktop":false},
+       {"id":"library",  "x":-1200,"y":80,  "w":916, "h":659, "group":false, "shaded":false, "visible":false, "minimised":true,  "own_desktop":false}
      ],
      "bonds":[{"a":"main", "b":"playlist", "edge":"bottom", "span":[420, 970]}]
    }}
@@ -143,6 +143,8 @@ Where the windows are, for anything that wants to put something on them.
 - `main`, `eq` and `playlist` are the classic windows, `group: true`. `library`, `video`, `prep`, `visuals` (#167) and `settings` (#233) are the decorated windows, listed while they exist, always `group: false`, and never in `bonds`.
 - `shaded`: collapsed to the windowshade strip; `h` is the strip's.
 - `visible`: shown and not minimised, as the operating system reports it. On a Mac with Stage Manager on, macOS calls a minimised window open, so there the player tells for the classic group itself, and a decorated window minimised with its own button still reads visible (D257). A window that is not visible keeps its last rectangle, which is where it will come back.
+- `minimised`: off the screen for now, and back when the player is: minimised, or hidden with Main's own minimise (D86, D182), or on a Mac with the whole app hidden (Cmd+H). False for a window that is visible, and for one that was switched off or put in the tray. It is told as a minimise begins, so on a Mac about half a second before macOS has the window in the Dock. A player from before it does not send it, and that is false.
+- `own_desktop`: in full screen on a Mac, where that is a desktop of the window's own. It is visible, and over none of the other windows, whatever its rectangle says. Never true on Windows or Linux, where a window in full screen is over the others. Not sent by a player from before it, and that is false.
 - A bond's `edge` is the side of `a` that `b` sits against, always `right` or `bottom`; `span` is the shared stretch along it.
 
 ### Library
@@ -325,5 +327,6 @@ Any program the person runs can connect, and no other account's (D217). The alte
 | v0.4b | The viz channel, with the analyser; latency measured |
 | v1.0 | `layout` and `layout_changed` (#181, D148); the library commands (#182, D149); `palette` and `palette_changed`, placed at v0.5 and missed there (#183, D150); `want`, hello first, `"stable": true`, this reference and the Python example (#184, D151) |
 | v1.5.2 | `show`; the pipes this person's alone, and their names never shared (D217) |
+| the Mac's port | `minimised` and `own_desktop` on a window of the layout (#187, D273) |
 
 This is the protocol's own history; the canonical milestone table is in `decisions.md` (D27).

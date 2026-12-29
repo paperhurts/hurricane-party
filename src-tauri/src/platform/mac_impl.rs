@@ -13,8 +13,6 @@
 //! Everything is counted in points from the top left of the first display
 //! (D247). wry turns off objc2's own check of a message's types, so the calls
 //! here are the crates' typed ones wherever there is one.
-//!
-//! The companion is the stub's until it is ported (#187).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -24,7 +22,9 @@ use dispatch2::{run_on_main, DispatchQueue};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel, MainThreadMarker};
-use objc2_app_kit::{NSApplication, NSNormalWindowLevel, NSWindow, NSWindowCollectionBehavior};
+use objc2_app_kit::{
+    NSApplication, NSNormalWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayIsAsleep, CGError, CGGetActiveDisplayList,
     CGMainDisplayID,
@@ -33,7 +33,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use super::stub::StubPlatform;
 use super::{
-    DiskSpace, Engine, NativeWindow, Pointer, ProcessTree, TreeEvent, TreeWatch, Volume,
+    DiskSpace, Engine, NativeWindow, OnScreen, Pointer, ProcessTree, TreeEvent, TreeWatch, Volume,
     WindowPlatform,
 };
 
@@ -42,6 +42,7 @@ mod awake;
 mod drives;
 mod pointer;
 mod procs;
+mod shown;
 #[cfg(test)]
 mod stick;
 mod strip;
@@ -288,13 +289,34 @@ impl WindowPlatform for MacPlatform {
         ask(w, |has| strip::holds(w, has) || has.isMiniaturized()).unwrap_or(false)
     }
 
-    fn is_put_aside(&self, w: &tauri::WebviewWindow) -> bool {
-        let w = super::handle_of(w);
-        ask(w, |has| strip::holds(w, has)).unwrap_or(false)
+    /// In one visit: a window goes into the Dock between two.
+    fn on_screen(&self, w: &tauri::WebviewWindow) -> OnScreen {
+        ns_window(w, |has| {
+            let w = NativeWindow(std::ptr::from_ref(has) as isize);
+            if strip::holds(w, has) || has.isMiniaturized() || shown::hidden_with_the_app(w) {
+                OnScreen::Minimised
+            } else if has.isVisible() {
+                OnScreen::Up
+            } else {
+                OnScreen::Off
+            }
+        })
+        .unwrap_or(OnScreen::Off)
+    }
+
+    fn own_desktop(&self, w: &tauri::WebviewWindow) -> bool {
+        ns_window(w, |has| {
+            has.styleMask().contains(NSWindowStyleMask::FullScreen)
+        })
+        .unwrap_or(false)
+    }
+
+    fn follow_windows(&self, heard: Box<dyn Fn(Option<NativeWindow>)>) {
+        shown::follow(heard);
     }
 
     fn goes_down(&self, w: NativeWindow) {
-        strip::asked(w);
+        shown::going(w);
     }
 
     /// Out of the Dock, or out of Stage Manager's strip (D257), which a window
@@ -486,11 +508,11 @@ impl WindowPlatform for MacPlatform {
     }
 
     fn ask_companion_to_leave(&self) {
-        StubPlatform.ask_companion_to_leave()
+        super::companion::ask_to_leave()
     }
 
     fn companion_is_running(&self) -> bool {
-        StubPlatform.companion_is_running()
+        super::companion::is_running()
     }
 
     fn run_quiet(&self, exe: &Path, args: &[&OsStr]) -> std::io::Result<Output> {

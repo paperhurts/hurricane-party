@@ -1,6 +1,7 @@
 //! Where he can stand. Pure: the windows from the pipe's layout (#181, D148),
 //! the monitors' work areas and his drawn size go in; ledges come out.
-//! Physical pixels throughout, as the pipe reports them.
+//! In the pipe's own units throughout: physical pixels, and on a Mac points
+//! (D247).
 //!
 //! A ledge is a stretch of window top edge where his feet can be: his whole
 //! sprite on a monitor's work area and clear of the player's other windows, so
@@ -75,7 +76,9 @@ pub fn shown(layout: &LayoutInfo) -> impl Iterator<Item = &WindowRect> {
 
 /// Every ledge, window tops first by height, then the floors.
 pub fn ledges(layout: &LayoutInfo, work: &[Rect], b: Body) -> Vec<Ledge> {
-    let windows: Vec<&WindowRect> = shown(layout).collect();
+    // One in full screen on a desktop of its own is over none of the others,
+    // and has no top to stand on that shows (D273).
+    let windows: Vec<&WindowRect> = shown(layout).filter(|w| !w.own_desktop).collect();
     let mut pieces: Vec<Ledge> = Vec::new();
     for w in &windows {
         let y = w.y;
@@ -196,6 +199,8 @@ pub(crate) mod tests {
             group: false,
             shaded: false,
             visible: true,
+            minimised: false,
+            own_desktop: false,
         }
     }
 
@@ -289,6 +294,16 @@ pub(crate) mod tests {
         ]);
         let ls = ledges(&l, &[SCREEN], B);
         assert!(tops(&ls).iter().all(|l| !l.on.contains(&"eq".to_string())));
+    }
+
+    #[test]
+    fn a_window_on_a_desktop_of_its_own_is_over_none_and_is_no_ledge() {
+        let main = win("main", 500, 400, 275, 116);
+        let mut library = win("library", 0, 30, 1920, 1050);
+        library.own_desktop = true;
+        let alone = ledges(&layout(vec![main.clone()]), &[SCREEN], B);
+        assert_eq!(ledges(&layout(vec![main, library]), &[SCREEN], B), alone);
+        assert_eq!(tops(&alone).len(), 1);
     }
 
     #[test]

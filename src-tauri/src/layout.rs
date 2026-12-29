@@ -14,14 +14,20 @@
 //! module's own does the looking, at most every 50 ms, and always once more
 //! after the last ping, so a drag streams at about 20 events a second and
 //! still ends on the true final layout.
+//!
+//! **Why a window is not visible** the OS cannot always say. Where Main's
+//! minimise hides the EQ and the playlist (D182) they are hidden as one that
+//! was switched off is (D109), and only the window manager's book tells the
+//! two apart.
 
 use crate::bond::{Layout, WindowGraph, WindowId};
 use crate::control::Broadcaster;
-use crate::platform;
+use crate::platform::{self, OnScreen};
 use crate::wm::{self, Wm};
 use hp_control::{BondRect, Event, LayoutInfo, WindowRect};
 use std::collections::BTreeSet;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
@@ -40,17 +46,18 @@ pub struct Decorated {
     pub y: i32,
     pub w: i32,
     pub h: i32,
-    pub visible: bool,
+    pub shown: OnScreen,
+    pub own_desktop: bool,
 }
 
 /// Put a layout into the pipe's words. Pure: the window manager's rectangles
-/// and bonds, which classic windows are shaded, what the OS says is visible,
-/// and the decorated windows the OS reported.
+/// and bonds, which classic windows are shaded, what has become of each, and
+/// the decorated windows the OS reported.
 pub fn describe(
     layout: &Layout,
     graph: &WindowGraph,
     shaded: &BTreeSet<WindowId>,
-    visible: &dyn Fn(WindowId) -> bool,
+    shown: &dyn Fn(WindowId) -> OnScreen,
     decorated: &[Decorated],
 ) -> LayoutInfo {
     let mut windows: Vec<WindowRect> = wm::CLASSIC
@@ -65,7 +72,9 @@ pub fn describe(
                 h: r.h,
                 group: true,
                 shaded: shaded.contains(id),
-                visible: visible(*id),
+                visible: shown(*id) == OnScreen::Up,
+                minimised: shown(*id) == OnScreen::Minimised,
+                own_desktop: false,
             })
         })
         .collect();
@@ -77,7 +86,9 @@ pub fn describe(
         h: d.h,
         group: false,
         shaded: false,
-        visible: d.visible,
+        visible: d.shown == OnScreen::Up,
+        minimised: d.shown == OnScreen::Minimised,
+        own_desktop: d.own_desktop,
     }));
     let bonds = graph
         .bonds
@@ -92,24 +103,33 @@ pub fn describe(
     LayoutInfo { windows, bonds }
 }
 
-/// Shown and not minimised, by the OS's account, and by the player's own for
-/// a classic window that Stage Manager has (D257). A window that cannot be
-/// asked is not on screen.
-fn on_screen(app: &AppHandle, label: &str) -> bool {
-    app.get_webview_window(label).is_some_and(|w| {
-        w.is_visible().unwrap_or(false)
-            && !w.is_minimized().unwrap_or(false)
-            && !platform::platform().is_put_aside(&w)
-    })
+/// By the OS's account. A window there is not is not on the screen.
+fn on_screen(app: &AppHandle, label: &str) -> OnScreen {
+    app.get_webview_window(label)
+        .map_or(OnScreen::Off, |w| platform::platform().on_screen(&w))
+}
+
+/// Hidden with Main's minimise is minimised with it (D182).
+fn or_put_away(shown: OnScreen, put_away: bool) -> OnScreen {
+    match shown {
+        OnScreen::Off if put_away => OnScreen::Minimised,
+        shown => shown,
+    }
 }
 
 /// The layout now. **Never call this on the UI thread**: the getters wait for
 /// it (see the module doc).
 pub fn current(app: &AppHandle) -> LayoutInfo {
-    let (layout, graph, shaded) = {
+    let (layout, graph, shaded, mut put_away) = {
         let state = app.state::<Wm>();
         let s = state.0.lock().unwrap();
-        (s.layout.clone(), s.graph.clone(), s.shaded.clone())
+        let put_away = s.put_away.clone();
+        (
+            s.layout.clone(),
+            s.graph.clone(),
+            s.shaded.clone(),
+            put_away,
+        )
     }; // The lock is let go before any window is asked anything (D54).
     let decorated: Vec<Decorated> = DECORATED
         .iter()
@@ -122,21 +142,52 @@ pub fn current(app: &AppHandle) -> LayoutInfo {
                 y: pos.y,
                 w: size.width as i32,
                 h: size.height as i32,
-                visible: on_screen(app, label),
+                shown: on_screen(app, label),
+                own_desktop: platform::platform().own_desktop(&w),
             })
         })
         .collect();
-    describe(
-        &layout,
-        &graph,
-        &shaded,
-        &|id| on_screen(app, wm::label_of(id)),
-        &decorated,
-    )
+    let classic = wm::CLASSIC.map(|id| (id, on_screen(app, wm::label_of(id))));
+    // Read again: a satellite is written down before it is hidden, and struck
+    // off before it is shown. So one found hidden by a minimise, or a restore,
+    // that came in the middle of this is in one of the two, and is never taken
+    // for one that was switched off.
+    put_away.extend(&app.state::<Wm>().0.lock().unwrap().put_away);
+    let shown = |id| {
+        let found = classic.iter().find(|(has, _)| *has == id);
+        or_put_away(found.map_or(OnScreen::Off, |f| f.1), put_away.contains(&id))
+    };
+    describe(&layout, &graph, &shaded, &shown, &decorated)
 }
 
 /// The way in: something may have moved, shown, hidden, shaded or bonded.
-pub struct Pinger(Sender<()>);
+/// With it, the windows that are on their way down.
+pub struct Pinger(Sender<()>, Mutex<BTreeSet<String>>);
+
+/// The windows the system says are going down (`follow_windows`), taken.
+fn going(app: &AppHandle) -> BTreeSet<String> {
+    let p = app.state::<Pinger>();
+    let mut going = std::mem::take(&mut *p.1.lock().unwrap());
+    if !going.is_empty() {
+        let state = app.state::<Wm>();
+        let s = state.0.lock().unwrap();
+        going.extend(s.put_away.iter().map(|id| wm::label_of(*id).into()));
+    }
+    going
+}
+
+/// The last layout with these windows minimised, or none where that says
+/// nothing new.
+fn gone_down(told: &LayoutInfo, going: &BTreeSet<String>) -> Option<LayoutInfo> {
+    let mut now = told.clone();
+    for w in now.windows.iter_mut() {
+        if w.visible && going.contains(&w.id) {
+            w.visible = false;
+            w.minimised = true;
+        }
+    }
+    (now != *told).then_some(now)
+}
 
 /// Say the layout may have changed. Cheap and never blocks, so it is safe
 /// from the UI thread and from inside a window event handler.
@@ -150,7 +201,19 @@ pub fn ping(app: &AppHandle) {
 /// broadcaster and the window manager are managed.
 pub fn spawn(app: &AppHandle) {
     let (tx, rx) = channel();
-    app.manage(Pinger(tx));
+    app.manage(Pinger(tx, Mutex::default()));
+    let told = app.clone();
+    platform::platform().follow_windows(Box::new(move |down| {
+        let of = |down| {
+            let all = told.webview_windows().into_iter();
+            let mut its = all.filter(|(_, w)| platform::handle_of(w) == down);
+            its.next().map(|(label, _)| label)
+        };
+        if let Some(label) = down.and_then(of) {
+            told.state::<Pinger>().1.lock().unwrap().insert(label);
+        }
+        ping(&told);
+    }));
     let app = app.clone();
     let spawned = std::thread::Builder::new()
         .name("hp-layout".into())
@@ -163,9 +226,20 @@ pub fn spawn(app: &AppHandle) {
 fn run(app: AppHandle, rx: Receiver<()>) {
     let mut told: Option<LayoutInfo> = None;
     let mut sent_at: Option<Instant> = None;
+    // A window on its way into a Mac's Dock keeps the UI thread for half a
+    // second, and with it any look. So that much is told without one.
+    let tell_going = |told: &mut Option<LayoutInfo>| {
+        let going = going(&app);
+        if let Some(now) = told.as_ref().and_then(|t| gone_down(t, &going)) {
+            app.state::<Broadcaster>()
+                .send(&Event::LayoutChanged(now.clone()));
+            *told = Some(now);
+        }
+    };
     // Wait for a ping; then hold until 50 ms have passed since the last send,
     // taking every ping that arrives meanwhile; then look once and tell.
     while rx.recv().is_ok() {
+        tell_going(&mut told);
         if let Some(due) = sent_at.map(|t| t + EVERY) {
             loop {
                 let left = due.saturating_duration_since(Instant::now());
@@ -173,7 +247,8 @@ fn run(app: AppHandle, rx: Receiver<()>) {
                     break;
                 }
                 match rx.recv_timeout(left) {
-                    Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                    Ok(()) => tell_going(&mut told),
+                    Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
@@ -223,22 +298,40 @@ mod tests {
             y: 80,
             w: 916,
             h: 659,
-            visible: false,
+            shown: OnScreen::Minimised,
+            own_desktop: false,
+        };
+        let visuals = Decorated {
+            id: "visuals".into(),
+            x: 0,
+            y: 0,
+            w: 1680,
+            h: 1050,
+            shown: OnScreen::Up,
+            own_desktop: true,
         };
 
-        let info = describe(&layout, &graph, &shaded, &|id| id != EQ, &[library]);
-        let ids: Vec<(&str, bool, bool, bool)> = info
+        let shown = |id| match id {
+            EQ => OnScreen::Off,
+            _ => OnScreen::Up,
+        };
+        let info = describe(&layout, &graph, &shaded, &shown, &[library, visuals]);
+        let ids: Vec<(&str, [bool; 5])> = info
             .windows
             .iter()
-            .map(|w| (w.id.as_str(), w.group, w.shaded, w.visible))
+            .map(|w| {
+                let is = [w.group, w.shaded, w.visible, w.minimised, w.own_desktop];
+                (w.id.as_str(), is)
+            })
             .collect();
         assert_eq!(
             ids,
             [
-                ("main", true, false, true),
-                ("eq", true, false, false),
-                ("playlist", true, true, true),
-                ("library", false, false, false),
+                ("main", [true, false, true, false, false]),
+                ("eq", [true, false, false, false, false]),
+                ("playlist", [true, true, true, false, false]),
+                ("library", [false, false, false, true, false]),
+                ("visuals", [false, false, true, false, true]),
             ]
         );
         assert_eq!(info.windows[3].x, -1200, "physical, even off to the left");
@@ -264,10 +357,47 @@ mod tests {
             &layout,
             &WindowGraph::default(),
             &BTreeSet::new(),
-            &|_| true,
+            &|_| OnScreen::Up,
             &[],
         );
         assert_eq!(info.windows.len(), 1);
         assert!(info.bonds.is_empty());
+    }
+
+    /// The EQ hidden by Main's minimise and the EQ switched off are the same
+    /// to the system (D109, D182), and not to somebody standing on it (D166).
+    #[test]
+    fn hidden_with_main_is_minimised_and_switched_off_is_not() {
+        assert_eq!(or_put_away(OnScreen::Off, true), OnScreen::Minimised);
+        assert_eq!(or_put_away(OnScreen::Off, false), OnScreen::Off);
+        // Back already, and not struck off yet.
+        assert_eq!(or_put_away(OnScreen::Up, true), OnScreen::Up);
+        let minimised = OnScreen::Minimised;
+        assert_eq!(or_put_away(minimised, false), minimised);
+    }
+
+    #[test]
+    fn a_window_going_down_is_told_of_once_and_no_other_is_touched() {
+        let mut layout = Layout::new();
+        layout.insert(MAIN, Rect::new(0, 0, 275, 116));
+        layout.insert(EQ, Rect::new(0, 116, 275, 116));
+        layout.insert(PLAYLIST, Rect::new(400, 0, 275, 116));
+        let (graph, shaded) = (WindowGraph::default(), BTreeSet::new());
+        let shown = |id| match id {
+            EQ => OnScreen::Off,
+            _ => OnScreen::Up,
+        };
+        let told = describe(&layout, &graph, &shaded, &shown, &[]);
+        let going = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect();
+        assert_eq!(gone_down(&told, &going(&[])), None);
+        let now = gone_down(&told, &going(&["main", "eq"])).unwrap();
+        let after: Vec<[bool; 2]> = now
+            .windows
+            .iter()
+            .map(|w| [w.visible, w.minimised])
+            .collect();
+        // The EQ was switched off before, and is not coming back with Main.
+        assert_eq!(after, [[false, true], [false, false], [true, false]]);
+        assert_eq!(gone_down(&now, &going(&["main"])), None, "said already");
     }
 }
