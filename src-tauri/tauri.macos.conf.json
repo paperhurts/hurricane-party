@@ -6,6 +6,7 @@
       "binaries/deno"
     ],
     "macOS": {
+      "minimumSystemVersion": "15.0",
       "files": {
         "Resources/yt-dlp_macos": "binaries/yt-dlp_macos"
       }

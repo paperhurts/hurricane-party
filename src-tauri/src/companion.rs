@@ -17,19 +17,20 @@ use tauri::{AppHandle, Manager};
 #[derive(Default)]
 pub struct Companion(Mutex<Option<Child>>);
 
-/// His program's file name, beside the player's own exe in the release zip.
+/// His program's file name.
 pub fn exe_name() -> String {
     format!("hp-companion{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// Where his program is: beside the player (the zip), or in a debug build the
-/// companion crate's own debug build, so `cargo build` there is enough to try him.
+/// Where his program is: where it ships, or in a debug build the companion
+/// crate's own debug build, so `cargo build` there is enough to try him.
 fn exe_path() -> Option<PathBuf> {
     let mut places = Vec::new();
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(PathBuf::from))
     {
+        let dir = platform::platform().companion_folder(&dir);
         places.push(dir.join(exe_name()));
     }
     #[cfg(debug_assertions)]
@@ -41,15 +42,15 @@ fn exe_path() -> Option<PathBuf> {
     places.into_iter().find(|p| p.is_file())
 }
 
-/// Where the companions that ship are (D164): the `companions` folder beside
-/// the player in the release zip, or in a debug build the repo's own.
+/// Where the companions that ship are (D164): the `companions` folder that
+/// comes with the player, or in a debug build the repo's own.
 pub fn shipped_dir() -> Option<PathBuf> {
     let mut places = Vec::new();
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(PathBuf::from))
     {
-        places.push(dir.join("companions"));
+        places.push(platform::platform().packs_folder(&dir).join("companions"));
     }
     #[cfg(debug_assertions)]
     places.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skins/companions"));
@@ -58,8 +59,7 @@ pub fn shipped_dir() -> Option<PathBuf> {
         .find(|d| d.join(packs::CAPTAIN).join(packs::MANIFEST).is_file())
 }
 
-/// A companion's pack folder by its id: a shipped one's beside the player,
-/// or an imported one's.
+/// A companion's pack folder by its id: a shipped one's or an imported one's.
 pub fn folder_for(app: &AppHandle, id: &str) -> Option<PathBuf> {
     if packs::SHIPPED.contains(&id) {
         shipped_dir()
@@ -73,7 +73,7 @@ pub fn folder_for(app: &AppHandle, id: &str) -> Option<PathBuf> {
 fn exe() -> Result<PathBuf, String> {
     exe_path().ok_or_else(|| {
         format!(
-            "Cap'n Capy's program ({}) is not beside the player",
+            "Cap'n Capy's program ({}) is missing from the player's files",
             exe_name()
         )
     })
@@ -82,8 +82,8 @@ fn exe() -> Result<PathBuf, String> {
 /// Start the picked companion, unless the one we started is still running. A
 /// second copy started some other way leaves at once on its own (only one
 /// runs). Cap'n Capy finds his own pack; any other is named by its folder,
-/// beside the player for one that ships (D164) or in the companions folder
-/// (D162).
+/// with the player's files for one that ships (D164) or in the companions
+/// folder (D162).
 pub fn start(app: &AppHandle) -> Result<(), String> {
     let pick = {
         let state = app.state::<Db>();

@@ -1,0 +1,99 @@
+# The Mac download, packed for trying and then used (D286). On demand, on a v*
+# tag, and on a pull request that changes how it is packed or tested: it
+# fetches the pinned sidecars (~130 MB) and builds for release, so it is no
+# part of the gate every pull request passes.
+#
+# What comes out is not what people get, and nothing here publishes: it is
+# sealed in nobody's name, and macOS stops a copy that came through a browser
+# at its first start. The one people get is the same script's work on the
+# owner's Mac, where the certificate is (D285). This says that the same commit
+# packs, and that what is packed works on the oldest macOS it is for and on a
+# newer one.
+name: mac-dmg
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/mac-dmg.yml
+      - src-tauri/tauri.conf.json
+      - src-tauri/tauri.macos.conf.json
+      - tools/build-dmg.sh
+      - tools/fetch-sidecars.sh
+      - tools/test-deb.py
+      - tools/test-dmg.py
+
+permissions:
+  contents: read
+
+# Pinned by commit, as in release-exe.yml.
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain (pinned by rust-toolchain.toml)
+        run: |
+          rustup show
+          cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+            crates/hp-companion/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock', 'crates/hp-companion/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: pnpm
+        run: npm install -g pnpm@9.15.9
+
+      - name: Build and pack
+        run: tools/build-dmg.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hurricane-party-mac
+          path: src-tauri/target/release/dmg/hurricane-party-mac.dmg
+          retention-days: 14
+          if-no-files-found: error
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hurricane-party-mac
+
+      - name: Use it
+        run: python3 tools/test-dmg.py hurricane-party-mac.dmg --shots shots
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: shots-${{ matrix.os }}
+          path: shots/
+          retention-days: 14
+          if-no-files-found: ignore

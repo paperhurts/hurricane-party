@@ -17,8 +17,8 @@
 //!
 //!     hp-companion [--with-player] [--pack <folder>]
 //!
-//! Without `--pack` he looks for `companions/captain` beside the exe, and in a
-//! debug build for the repo's own `skins/companions/captain`.
+//! Without `--pack` he looks for the `companions/captain` he ships with, and in
+//! a debug build for the repo's own `skins/companions/captain`.
 //!
 //! The player's switch starts him with `--with-player` (D157): he leaves when
 //! the player's pipe closes, however the player went. Started by hand, he
@@ -136,14 +136,15 @@ impl Args {
     }
 }
 
-/// The pack beside the exe (the release zip), or in a debug build the repo's.
+/// The pack he ships with, or in a debug build the repo's.
 fn pack_dir() -> Result<PathBuf, String> {
     let mut places = Vec::new();
     if let Some(exe_dir) = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(PathBuf::from))
     {
-        places.push(exe_dir.join("companions").join("captain"));
+        let packs = platform::packs_folder(&exe_dir).join("companions");
+        places.push(packs.join("captain"));
     }
     #[cfg(debug_assertions)]
     places.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skins/companions/captain"));

@@ -1994,9 +1994,9 @@ fn list_companions(app: AppHandle) -> Vec<packs::PackInfo> {
 }
 
 /// Open the folder the imported companions are kept in. It is not the
-/// `companions` folder beside the exe, which holds the ones that ship: a
-/// person who looked for theirs in there took them for lost. Before the first
-/// import there is no folder yet, so it is made, as an import would.
+/// `companions` folder that comes with the player, which holds the ones that
+/// ship: a person who looked for theirs in there took them for lost. Before the
+/// first import there is no folder yet, so it is made, as an import would.
 #[tauri::command]
 async fn open_companions_folder(app: AppHandle) -> Result<(), String> {
     let dir = companions_dir(&app);

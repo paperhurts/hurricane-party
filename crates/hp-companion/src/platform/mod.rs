@@ -40,3 +40,14 @@ use mac_impl as imp;
 #[cfg(test)]
 pub use imp::endpoint;
 pub use imp::{init, is_stream, only_one, open_pipe, pipe_server, run, work_areas, Leave, Surface};
+
+/// The folder the packs he ships with are in, when his program is in `beside`:
+/// the same one. A Mac's app keeps what is not a program in a folder of its
+/// own, next to the programs' (D286).
+pub fn packs_folder(beside: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        beside.with_file_name("Resources")
+    } else {
+        beside.into()
+    }
+}

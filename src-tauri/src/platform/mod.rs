@@ -408,6 +408,19 @@ pub trait WindowPlatform: Send + Sync {
         None
     }
 
+    /// The folder of the companion's program in a shipped player, whose own
+    /// program is in `beside`: the same one. In a Mac's app it has a place of
+    /// its own, or macOS takes the one for the other (D286).
+    fn companion_folder(&self, beside: &std::path::Path) -> std::path::PathBuf {
+        beside.into()
+    }
+
+    /// The folder the shipped companions' packs are in, by the same measure.
+    /// A Mac's app keeps what is not a program apart from what is.
+    fn packs_folder(&self, beside: &std::path::Path) -> std::path::PathBuf {
+        beside.into()
+    }
+
     /// The video codecs this computer has no picture for, by the beginnings
     /// of the names yt-dlp's formats give them, so that another is asked for
     /// where a site has one (D263). None on Windows and Linux, whose engines

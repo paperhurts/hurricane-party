@@ -95,7 +95,10 @@ which are in `~/.local/share/dev.paperhurts.hurricane-party`.
 branch) builds the same zip and `.deb` and uploads them as artifacts, which need a GitHub
 login and expire after 14 days. It also installs the `.deb` on two versions of Ubuntu,
 plays downloads with it and removes it again. Pushing a `v*` tag runs it too and publishes
-the result as a Release with the stable asset names the download page links to (#66).
+the result as a Release with the stable asset names the download page links to (#66). The
+`mac-dmg` workflow packs the Mac's `.dmg` and uses it on two versions of macOS (D286). That
+one is for trying, and macOS stops it at its first start; the one people get is signed on
+the owner's Mac (D285), and there is none yet.
 
 ## Commands
 
@@ -115,6 +118,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-odd-imports.ps1  
 pnpm tauri build --no-bundle                                # release binary, no installer
 tools/build-deb.sh                                          # Linux: pack a release build into the .deb (its first lines have the steps)
 python3 tools/test-deb.py                                   # Linux: use the installed .deb on a hidden screen, as release-exe does
+tools/build-dmg.sh                                          # Mac: build and pack the .dmg for trying, or with --sign the one people get (its first lines have the steps)
+python3 tools/test-dmg.py                                   # Mac: use that .dmg with a home folder of its own, as mac-dmg does; its windows do show
 
 cargo test --manifest-path src-tauri/Cargo.toml --lib               # app tests
 cargo test --manifest-path crates/hp-control/Cargo.toml             # protocol tests
