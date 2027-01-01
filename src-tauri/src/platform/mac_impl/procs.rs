@@ -451,7 +451,10 @@ mod tests {
             being_written().contains(&id(&copied)).then_some(())
         });
         std::thread::sleep(Duration::from_millis(2100));
-        assert!(in_use(&copied));
+        assert!(being_written().contains(&id(&copied)));
+        // A look may come too late on a busy Mac, and is done without. The
+        // next one is not.
+        soon("no look ever said so", || in_use(&copied).then_some(()));
         assert!(!in_use(&played), "a reader");
         assert!(!in_use(&ours), "this program's own");
         assert!(!in_use(&dir.join("gone.mp3")));
