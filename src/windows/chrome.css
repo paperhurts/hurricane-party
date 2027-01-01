@@ -285,6 +285,10 @@ body {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+}
+/* Only a line that was measured and is too long to squeeze. WebKit would cut
+ * one that fits exactly as well (D278). */
+.sp-text .t.cut {
   text-overflow: ellipsis;
 }
 /* A line squeezed across to fit its box (Sprite.svelte, #147): as wide as its
@@ -292,7 +296,6 @@ body {
 .sp-text .t.fit {
   flex: none;
   overflow: visible;
-  text-overflow: clip;
   transform: scaleX(var(--squeeze, 1));
   transform-origin: left center;
 }

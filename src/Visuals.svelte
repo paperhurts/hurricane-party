@@ -6,6 +6,7 @@
   import { onMount } from "svelte";
   import { Channel, invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { applyTheme, isWearable, rampWorn, type ThemeName } from "./lib/theme";
   import type { Skin } from "./lib/skin";
   import { currentSkin } from "./lib/skins";
@@ -39,6 +40,8 @@
   let canvas: HTMLCanvasElement;
   let style = $state<StyleId>(savedStyle());
   let full = $state(false);
+  /** F11 is a Mac's own key, for showing the desktop. */
+  let fullKey = $state("F11");
   let bar = $state(true);
   /** Why a style could not start, by style: shown while it is picked. */
   let broken = $state<Partial<Record<StyleId, string>>>({});
@@ -69,6 +72,12 @@
     } catch (e) {
       console.error(e);
     }
+  }
+
+  // A Mac has ways of its own in and out of full screen: the green button and
+  // the View menu (D276). The button's words and Esc go by what the window is.
+  async function readFull() {
+    full = await getCurrentWindow().isFullscreen();
   }
 
   // The bar shows while the mouse moves and fades after a moment's rest,
@@ -162,7 +171,10 @@
     };
     raf = requestAnimationFrame(loop);
 
+    invoke<string>("os_name").then((os) => os === "macos" && (fullKey = "Ctrl+Cmd+F"), () => {});
+
     const subs = [
+      getCurrentWindow().onResized(() => readFull().catch(() => {})),
       listen("skin:changed", () => loadColours(), target),
       listen("theme:changed", () => loadColours(), target),
       listen<boolean>("vis:calm", (e) => {
@@ -199,7 +211,7 @@
       <button class:on={style === s.id} aria-pressed={style === s.id} onclick={() => pick(s.id)}>{s.name}</button>
     {/each}
     <span class="gap"></span>
-    <button onclick={() => toggleFull()} title="Full screen: double-click or F11; Esc leaves it">
+    <button onclick={() => toggleFull()} title="Full screen: double-click or {fullKey}; Esc leaves it">
       {full ? "Leave full screen" : "Full screen"}
     </button>
   </nav>

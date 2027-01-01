@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { findKey } from "./keys";
   import type { firstPresses } from "./press";
 
   // Asks for a name, in place of the web view's own prompt box, which a Mac's
@@ -66,8 +67,7 @@
     if (!box.open && !spent) return;
     e.stopPropagation();
     const escape = e.key === "Escape";
-    const find = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f";
-    if (spent || escape || find) e.preventDefault();
+    if (spent || escape || findKey(e)) e.preventDefault();
     // An Escape that drops the letters an input method is at closes nothing:
     // WebKit on a Mac says so by the 229 alone, since the composing has ended
     // by the time the key is heard.

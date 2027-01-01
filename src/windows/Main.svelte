@@ -726,12 +726,18 @@
         shuffle = e.payload.shuffle;
         repeat = e.payload.repeat;
       }),
+      // By these buttons, or from a Mac's menu bar (D276).
+      listen<{ label: string; on: boolean }>(
+        "window:switched",
+        ({ payload: { label, on } }) => (label === "eq" ? (eqOpen = on) : (plOpen = on)),
+        { target: { kind: "WebviewWindow", label: "main" } },
+      ),
     ];
     // The library's first broadcast may have gone out before this window had a
     // listener (D67), and a push it missed is a push it never gets.
     emit("play:hello").catch(() => {});
-    // Nothing pushes visibility, so ask once. A satellite that was hidden
-    // before a reload of this window must come back drawn as hidden.
+    // A switch before this window was listening is one it never heard of. A
+    // satellite that was hidden before a reload must come back drawn as hidden.
     invoke<boolean>("wm_visible", { label: "eq" }).then((v) => (eqOpen = v)).catch(() => {});
     invoke<boolean>("wm_visible", { label: "playlist" }).then((v) => (plOpen = v)).catch(() => {});
     return () => {
@@ -781,9 +787,7 @@
     // next launch, and these are buttons a person presses to clear the screen.
     else if (name === "eq" || name === "playlist") {
       const label = name === "eq" ? "eq" : "playlist";
-      invoke<boolean>("wm_toggle_visible", { label })
-        .then((on) => (name === "eq" ? (eqOpen = on) : (plOpen = on)))
-        .catch(() => {});
+      invoke("wm_toggle_visible", { label }).catch(() => {});
     }
     // The classic's eject opened files. This app's files come from the
     // library, which is what the playlist's own LOAD LIST button says too.

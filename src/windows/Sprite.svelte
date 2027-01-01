@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import { fitLine } from "../lib/fitline";
   import type { Element } from "../lib/skin";
   import { actionTitle, placeRect } from "../lib/skin";
   import { type LoadedSkin, nineSliceRefs, ninePieceStyle, type Slice } from "../lib/skinsheet";
@@ -246,25 +247,30 @@
   $effect(() => () => cancelAnimationFrame(pending));
 
   // A line wider than its box, in a face wider than the one the box was
-  // measured for — Purricane's Comic Sans in boxes sized for Iosevka (#147) —
-  // is squeezed across to fit rather than cut to an ellipsis: PLAY PAUSE STOP
+  // measured for — Purricane's Comic Sans in boxes sized for Iosevka (#147),
+  // or whatever stands in for Iosevka where it is not installed (D278) — is
+  // squeezed across to fit rather than cut to an ellipsis: PLAY PAUSE STOP
   // read as PL… PA… ST…. Down to 60%, below which the ellipsis says more than
-  // squashed letters. Measured without resetting first, since `scrollWidth`
-  // is the words' own width however the span is drawn, so a clock that ticks
-  // does not flicker. A new skin or theme reloads the skin, which re-measures.
+  // squashed letters. Measured without resetting first, so a clock that ticks
+  // does not flicker: the words are measured as they are drawn, and the
+  // squeeze they are drawn at is taken out again. A new skin or theme reloads
+  // the skin, which re-measures, and so does a box that stretches with its
+  // window.
   let squeeze = $state(1);
+  let cut = $state(false);
   $effect(() => {
     void shown;
     void skin;
+    void box;
     const host = textBox;
     if (el.type !== "text" || el.overflow === "scroll" || !host || glyphs) return;
     const id = requestAnimationFrame(() => {
-      const span = host.querySelector<HTMLElement>(".t");
+      const span = host.querySelector(".t");
       if (!span) return;
-      const room = host.clientWidth;
-      const words = span.scrollWidth;
-      const k = words > room + 1 ? room / words : 1;
-      squeeze = k >= 0.6 ? k : 1;
+      const range = document.createRange();
+      range.selectNodeContents(span);
+      const words = range.getBoundingClientRect().width / squeeze;
+      ({ squeeze, cut } = fitLine(words, host.getBoundingClientRect().width));
     });
     return () => cancelAnimationFrame(id);
   });
@@ -520,13 +526,13 @@
         {@render run()}
       {/if}
     {:else if roll}
-      <!-- Not `.t`: that class clips and ellipsizes, which is right for a
+      <!-- Not `.t`: that class clips to the box, which is right for a
            title that fits and wrong for one that moves. -->
       <span class="rolling" style="animation-duration:{Math.max(6, shown.length * 0.35)}s">
         {shown}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;{shown}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;
       </span>
     {:else}
-      <span class="t" class:fit={squeeze < 1} style={squeeze < 1 ? `--squeeze:${squeeze}` : undefined}>{shown}</span>
+      <span class="t" class:fit={squeeze < 1} class:cut style={squeeze < 1 ? `--squeeze:${squeeze}` : undefined}>{shown}</span>
     {/if}
   </div>
 {:else if el.type === "slider"}

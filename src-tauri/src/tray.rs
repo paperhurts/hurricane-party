@@ -6,10 +6,13 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{
-    menu::{MenuBuilder, MenuEvent},
+    menu::MenuBuilder,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager,
 };
+
+use crate::menus;
+use crate::platform::platform;
 
 /// The one tray icon's id, so it can be found again and removed.
 const ID: &str = "library";
@@ -24,8 +27,15 @@ pub fn hide_library(app: &AppHandle) {
         eprintln!("tray: no icon ({e}); the library stays visible");
         return;
     }
-    let _ = win.hide();
-    crate::layout::ping(app);
+    let (handle, library) = (app.clone(), win.clone());
+    let hide = move || {
+        // Brought back while it was leaving full screen, it stays.
+        if handle.tray_by_id(ID).is_some() {
+            let _ = library.hide();
+            crate::layout::ping(&handle);
+        }
+    };
+    platform().out_of_full_screen(&win, Box::new(hide));
 }
 
 /// When the library last lost focus (D123). LIB needs to know whether the
@@ -67,7 +77,10 @@ pub fn toggle_library(app: &AppHandle) {
         .ok()
         .and_then(|left| *left)
         .map(|t| t.elapsed());
-    if toggle_hides(visible, minimized, left_ago) {
+    // With its icon up it is away already, or on its way out of full screen
+    // to be (D280), and this is the press that brings it back.
+    let away = app.tray_by_id(ID).is_some();
+    if !away && toggle_hides(visible, minimized, left_ago) {
         hide_library(app);
     } else {
         reveal_library(app);
@@ -100,40 +113,20 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
         return Ok(());
     }
     // The smallest useful menu (#87): the way back, the one transport gesture
-    // worth having without a window, and the exit.
+    // worth having without a window, and the exit. `menus.rs` answers them: a
+    // handler given to this icon would outlive it.
     let menu = MenuBuilder::new(app)
-        .text("show", "Show library")
-        .text("prep", "Hurricane Party Planning")
-        .text("toggle", "Play / Pause")
+        .text(menus::LIBRARY, "Show library")
+        .text(menus::PLANNING, "Hurricane Party Planning")
+        .text(menus::TOGGLE, "Play / Pause")
         .separator()
-        .text("quit", "Quit")
+        .text(menus::QUIT, "Quit")
         .build()?;
     let mut tray = TrayIconBuilder::with_id(ID)
         .tooltip("hurricane-party")
         .menu(&menu)
         // Left click is the way back; the menu is the right button's.
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, e: MenuEvent| match e.id().as_ref() {
-            "show" => reveal_library(app),
-            // Opened from the tray too, the owner's call on #163.
-            "prep" => {
-                if let Err(e) = crate::show_prep(app) {
-                    eprintln!("tray: planning: {e}");
-                }
-            }
-            "toggle" => {
-                // The windows are hidden in the tray; a toggle from it stays out of sight (#191).
-                if let Err(e) = crate::control::route(app, "toggle", None, false) {
-                    eprintln!("tray: play/pause: {e}");
-                }
-            }
-            "quit" => {
-                // D63's exit, saved layout and all.
-                crate::wm::save_now(app);
-                app.exit(0);
-            }
-            _ => {}
-        })
         .on_tray_icon_event(|tray, e| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,

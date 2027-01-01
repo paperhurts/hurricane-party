@@ -3576,6 +3576,13 @@ pub fn player_down(app: &AppHandle) -> bool {
     flag || (!main.is_none() && platform::platform().is_minimized(main))
 }
 
+/// Whether a window is one of those that go down and come back with Main (D86).
+pub fn goes_with_main(app: &AppHandle, id: WindowId) -> bool {
+    let state = app.state::<Wm>();
+    let s = state.0.lock().unwrap();
+    s.graph.component(MAIN).contains(&id)
+}
+
 // ---- minimise (#86) ---------------------------------------------------------
 
 /// Main's minimise button (D86). Main speaks for the group, so the whole

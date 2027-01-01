@@ -14,6 +14,7 @@ mod library;
 mod localimport;
 mod media_keys;
 mod media_server;
+mod menus;
 mod mp4;
 mod one_player;
 mod packs;
@@ -266,15 +267,19 @@ pub(crate) fn show_prep(app: &AppHandle) -> Result<(), String> {
 /// header, in a decorated window of their own like prep mode (O5).
 #[tauri::command]
 async fn open_settings(app: AppHandle) -> Result<(), String> {
+    show_settings(&app)
+}
+
+pub(crate) fn show_settings(app: &AppHandle) -> Result<(), String> {
     const LABEL: &str = "settings";
     if let Some(w) = app.get_webview_window(LABEL) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
-        layout::ping(&app);
+        layout::ping(app);
         return Ok(());
     }
-    webview::window(&app, LABEL, "settings.html")
+    webview::window(app, LABEL, "settings.html")
         .title("hurricane-party — settings")
         .inner_size(780.0, 540.0)
         .min_inner_size(380.0, 360.0)
@@ -293,14 +298,18 @@ const VISUALS: &str = "visuals";
 /// is open. Decorated and outside the bond group, like the video window (D13).
 #[tauri::command]
 async fn open_visuals(app: AppHandle) -> Result<(), String> {
+    show_visuals(&app)
+}
+
+pub(crate) fn show_visuals(app: &AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(VISUALS) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
-        layout::ping(&app);
+        layout::ping(app);
         return Ok(());
     }
-    let w = webview::window(&app, VISUALS, "visuals.html")
+    let w = webview::window(app, VISUALS, "visuals.html")
         .title("hurricane-party — visuals")
         .inner_size(960.0, 540.0)
         .min_inner_size(320.0, 180.0)
@@ -1142,22 +1151,16 @@ fn wm_close(app: AppHandle, label: String) {
 /// The EQ and PL buttons a classic skin puts on Main (D109). They hide and show
 /// their window rather than closing it: `wm_close` destroys, and a destroyed
 /// satellite cannot come back until the next launch, which is the wrong price
-/// for a button a person taps to get the clutter off the screen. Returns
-/// whether the window is on screen afterwards, so the button lights without a
-/// second call.
+/// for a button a person taps to get the clutter off the screen. Main is told,
+/// and lights the button by that.
 #[tauri::command]
-fn wm_toggle_visible(app: AppHandle, label: String) -> bool {
-    let Some(win) = app.get_webview_window(&label) else {
-        return false;
-    };
-    let shown = win.is_visible().unwrap_or(false);
-    let _ = if shown { win.hide() } else { win.show() };
-    // A hide moves nothing, so no window event says so (#181).
-    layout::ping(&app);
-    !shown
+fn wm_toggle_visible(app: AppHandle, label: String) {
+    if let Some(win) = app.get_webview_window(&label) {
+        menus::switch(&app, &label, !win.is_visible().unwrap_or(false));
+    }
 }
 
-/// What those buttons show at mount, since nothing pushes visibility.
+/// What those buttons show at mount, before any switch is told of.
 #[tauri::command]
 fn wm_visible(app: AppHandle, label: String) -> bool {
     app.get_webview_window(&label)
@@ -1225,7 +1228,7 @@ struct OwnFfmpeg {
     file: String,
 }
 
-/// Which system this is, for help written for it: `windows`, `linux`.
+/// Which system this is, for words written for it: `windows`, `linux`, `macos`.
 #[tauri::command]
 fn os_name() -> &'static str {
     std::env::consts::OS
@@ -2221,7 +2224,7 @@ fn wire_library_close(app: &AppHandle) {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    menus::wire(tauri::Builder::default())
         // First: whether there is a library for the rest to work on, and
         // whether it is ours to open (D217).
         .plugin(one_player::init())
@@ -2511,11 +2514,14 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        // On the way out, one thing: what is still downloading is ended
-        // (D221) and the kills are waited for (D210). The exits themselves
-        // (D63, D87) are untouched.
+        // On the way out, two things. Where the windows are is saved: Main's
+        // close and the tray's Quit have done it, and a Mac's own Quit, in
+        // the menu, the Dock or a log-out, comes here and nowhere else
+        // (D276). Then what is still downloading is ended (D221) and the
+        // kills are waited for (D210).
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                wm::save_now(app);
                 jobs::before_exit(app);
             }
             // The other way to start the player a second time (D253).
