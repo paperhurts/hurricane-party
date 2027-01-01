@@ -15,7 +15,7 @@ const CRUMBS = 0.05;
 const CLEAR = 6;
 
 /**
- * Whether the rolled-up title has to scroll (D283). Once it does it goes on
+ * Whether the rolled-up title has to scroll (D284). Once it does it goes on
  * until there is clear room for it: the clock beside it has digits that are
  * not all one width in every face, and it would stop and start with them.
  */

@@ -24,7 +24,7 @@ const status = (over: Partial<StorageStatus> = {}): StorageStatus => ({
   ...over,
 });
 
-describe("sizes read the way the file manager shows them (#162, D282)", () => {
+describe("sizes read the way the file manager shows them (#162, D283)", () => {
   it("counts in 1024s, and on a Mac in 1000s, as its Finder does", () => {
     expect(COUNTED).toBe(GB); // these tests run where Explorer's count is
     const film = 8_178_892;

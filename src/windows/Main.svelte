@@ -187,7 +187,7 @@
   let wrong = $derived(stripSays(error, !!remote));
   // Scroll only when there is something to scroll and something happening.
   // The shade's line is narrower: three buttons and the clock share it. So it
-  // is measured (D283), as the other lines are (D278), and again when the room
+  // is measured (D284), as the other lines are (D278), and again when the room
   // changes: the clock grows a digit, the radar's age comes and goes.
   let shadeLine = $state<HTMLElement>();
   let shadeName = $state<HTMLElement>();

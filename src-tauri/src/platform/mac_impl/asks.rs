@@ -1,4 +1,4 @@
-//! Escape in a question of the dialog plugin's (D281). AppKit gives that key
+//! Escape in a question of the dialog plugin's (D282). AppKit gives that key
 //! to a button called Cancel and to no other, and the app's safe answers are
 //! named for what they do: Keep (D83), Keep going.
 

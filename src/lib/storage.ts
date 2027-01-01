@@ -26,7 +26,7 @@ const UNITS = ["bytes", "KB", "MB", "GB", "TB"];
 
 /**
  * How many bytes a KB is, as the system's own file manager counts: 1024 in
- * Explorer, 1000 in the Finder (D282). By the web view's own word, which is
+ * Explorer, 1000 in the Finder (D283). By the web view's own word, which is
  * there before anything is drawn.
  */
 const KB = /\bMac/.test(globalThis.navigator?.userAgent ?? "") ? 1000 : 1024;
