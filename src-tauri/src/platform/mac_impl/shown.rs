@@ -21,14 +21,14 @@ use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationDidHideNotification, NSApplicationDidUnhideNotification,
-    NSApplicationWillHideNotification, NSWindow, NSWindowDidDeminiaturizeNotification,
-    NSWindowDidExitFullScreenNotification, NSWindowDidMiniaturizeNotification,
-    NSWindowWillMiniaturizeNotification,
+    NSApplicationWillHideNotification, NSWindow, NSWindowDidBecomeKeyNotification,
+    NSWindowDidDeminiaturizeNotification, NSWindowDidExitFullScreenNotification,
+    NSWindowDidMiniaturizeNotification, NSWindowWillMiniaturizeNotification,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
 
 use super::super::NativeWindow;
-use super::{contained, strip};
+use super::{asks, contained, strip};
 
 type Heard = Box<dyn Fn(Option<NativeWindow>)>;
 
@@ -117,6 +117,11 @@ pub fn follow(heard: Heard) {
             if let Some(then) = window_of(n).and_then(is_out) {
                 // After what tao queues as it hears of this.
                 DispatchQueue::main().exec_async(|| contained("leaving full screen", then));
+            }
+        });
+        when(NSWindowDidBecomeKeyNotification, |n| {
+            if let Some(w) = n.object().and_then(|w| w.downcast::<NSWindow>().ok()) {
+                asks::second_is_escape(&w);
             }
         });
         when(NSWindowDidMiniaturizeNotification, |_| tell(None));

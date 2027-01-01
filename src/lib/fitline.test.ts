@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { fitLine } from "./fitline";
+import { fitLine, scrolls } from "./fitline";
+
+describe("scrolls", () => {
+  it("is for a title wider than its line", () => {
+    expect(scrolls(133.5000019, 133.5, false)).toBe(false);
+    expect(scrolls(133.7, 133.5, false)).toBe(true);
+  });
+
+  // Comic Sans: 2:09, 2:10, 2:11 beside a title of 136.8.
+  it("does not stop and start with the clock's digits", () => {
+    let on = false;
+    for (const room of [135.6, 136.9, 138.2]) expect((on = scrolls(136.8, room, on))).toBe(true);
+    expect(scrolls(136.8, 152, on)).toBe(false); // the radar's age has gone
+  });
+});
 
 describe("fitLine", () => {
   it("leaves a line that fits as it is", () => {

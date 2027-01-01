@@ -24,17 +24,30 @@ export const DRIVE_WARN = 0.85;
 
 const UNITS = ["bytes", "KB", "MB", "GB", "TB"];
 
-/** Bytes as Explorer shows them: 812 MB, 3.4 GB, 1.2 TB, in powers of 1024. */
-export function size(bytes: number): string {
+/**
+ * How many bytes a KB is, as the system's own file manager counts: 1024 in
+ * Explorer, 1000 in the Finder (D283). By the web view's own word, which is
+ * there before anything is drawn.
+ */
+const KB = /\bMac/.test(globalThis.navigator?.userAgent ?? "") ? 1000 : 1024;
+
+/** A GB, for the ceiling a person types in them. */
+export const GB = KB ** 3;
+
+/** Bytes as the file manager shows them: 812 MB, 3.4 GB, 1.2 TB. */
+export function size(bytes: number, kb = KB): string {
   let n = Math.max(0, bytes);
   let u = 0;
-  while (n >= 1024 && u < UNITS.length - 1) {
-    n /= 1024;
+  while (n >= kb && u < UNITS.length - 1) {
+    n /= kb;
     u++;
   }
   if (u === 0) return `${Math.round(n)} bytes`;
   return `${n >= 100 ? Math.round(n) : n.toFixed(1)} ${UNITS[u]}`;
 }
+
+/** The same in MB whatever the size, for a column of them. */
+export const megabytes = (bytes: number | null, kb = KB) => (bytes == null ? "—" : `${(bytes / kb ** 2).toFixed(1)} MB`);
 
 /** A fraction as a whole percentage, rounded down, so "85% full" is never shown below the line. */
 const pct = (f: number) => `${Math.floor(f * 100)}%`;
