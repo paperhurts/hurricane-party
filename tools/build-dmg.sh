@@ -19,6 +19,15 @@
 # build for trying leaves alone what is waiting for Apple. Then
 # tools/test-dmg.py, with the path of the file.
 #
+# A release's is built from its tag, which need not be pushed yet, so a fault is
+# found before anyone has that version. Only the upload waits for release-exe.
+# If Apple takes days, the tag goes out without it (D285).
+#
+#   git switch --detach TAG, then --sign as above
+#   python3 tools/test-dmg.py src-tauri/target/release/dmg-signed/hurricane-party-mac.dmg
+#   gh release upload TAG src-tauri/target/release/dmg-signed/hurricane-party-mac.dmg
+#   gh workflow run pages.yml     the download page then links to it (D287)
+#
 # Not Tauri's own .dmg, and not its signing. That signs deno over, without the
 # right to make code as it runs, and deno then dies at its start; it leaves
 # yt-dlp's hundred libraries as they are, which Apple refuses; and it does not

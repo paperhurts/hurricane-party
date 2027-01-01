@@ -76,6 +76,14 @@ the three that ship; the ones you import are in
 Windows 11 already has the WebView2 runtime. The first run trips SmartScreen because the
 exe is not signed: *More info*, then *Run anyway*.
 
+**On a Mac:** `hurricane-party-mac.dmg`, for Apple silicon (M1 or newer) and macOS 15 or
+newer. Take it from the download page: it comes out a while after the other two, so the
+latest release may not have it yet (D285, D287). Open it, drag the player onto
+Applications, and start it from there. macOS says it came from the internet: click *Open*.
+To update, quit the player and do the same with the new file, choosing *Replace*. Your
+library, skins and companions are in
+`~/Library/Application Support/dev.paperhurts.hurricane-party` and stay as they are.
+
 **On Linux:** the
 [latest release](https://github.com/paperhurts/hurricane-party/releases/latest) also has
 `hurricane-party-linux.deb`, for Ubuntu 24.04 or newer on an Intel or AMD PC (D239). Close
@@ -131,7 +139,8 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --check              # format che
 ## Driving it from outside
 
 The app listens on a named pipe, `\\.\pipe\hurricane-party`, while it runs; on Linux it is
-a Unix socket, `$XDG_RUNTIME_DIR/hurricane-party.sock` (D195). Anything that
+a Unix socket, `$XDG_RUNTIME_DIR/hurricane-party.sock` (D195), and on a Mac
+`~/Library/Caches/hurricane-party.sock` (D274). Anything that
 can open a pipe can drive the transport and read what is playing, and a second pipe
 streams the spectrum analyser as binary frames for things like an LED wall. There is no
 plugin loader and never will be (D8): this is the whole external surface, and it runs in
@@ -179,7 +188,12 @@ Data lives in `%APPDATA%\dev.paperhurts.hurricane-party\` — `hurricane-party.d
 the `.lock` beside it that keeps a second player off it (D217), `library/`,
 `skins/` (every skin imported or made), and `cookies.txt` once you have
 exported one from a browser (D113). On Linux it is
-`~/.local/share/dev.paperhurts.hurricane-party/`. Deleting that directory is a clean reset.
+`~/.local/share/dev.paperhurts.hurricane-party/`, and on a Mac
+`~/Library/Application Support/dev.paperhurts.hurricane-party/`. For a clean reset
+delete that directory, and the one where the web view keeps the EQ and a few view
+settings: `%LOCALAPPDATA%\dev.paperhurts.hurricane-party\` on Windows,
+`~/Library/WebKit/dev.paperhurts.hurricane-party/` on a Mac. On Linux it is the same
+directory.
 
 ## Where the project is
 

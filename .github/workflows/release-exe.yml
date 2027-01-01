@@ -328,7 +328,8 @@ jobs:
       # The download page prints the version and the sizes of the latest
       # release, and pages.yml only runs on its own paths, so a new release
       # used to need a hand-run of it afterwards. Ask for one here instead:
-      # workflow_dispatch is one of the two events GITHUB_TOKEN may raise.
+      # workflow_dispatch is one of the two events GITHUB_TOKEN may raise. The
+      # Mac's file is uploaded later, by hand, and pages is run again then (D287).
       - name: Rebuild the download page
         env:
           GH_TOKEN: ${{ github.token }}

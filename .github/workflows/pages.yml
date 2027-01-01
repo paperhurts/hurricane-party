@@ -1,7 +1,9 @@
 # The download page (#66): site/index.html built by tools/build-site.ps1 and
 # published to GitHub Pages. Runs when the page, the art, the tokens or the
-# script change on main, and on demand. The two sizes on the page come from
-# the latest release, and release-exe asks for a run once its files are up.
+# script change on main, and on demand. Two of the sizes on the page come from
+# the latest release, and release-exe asks for a run once its files are up. The
+# Mac's file comes later (D285), so its link, version and size are those of the
+# newest release that has one (D287). Once that is up, run this by hand.
 name: pages
 
 on:
@@ -32,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: The two sizes, from the latest release
+      - name: The sizes, and where the Mac's file is
         id: rel
         shell: bash
         env:
@@ -49,9 +51,22 @@ jobs:
           echo "deb=$deb" >> "$GITHUB_OUTPUT"
           echo "latest release: zip ${mb} MB, deb ${deb} MB"
 
+          # A page with no Mac file to link to is not built, and the one that
+          # is up stays. Its megabytes are the Finder's, 1000s (D283).
+          mac=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --jq '
+            [ .[] | select((.draft or .prerelease) | not)
+              | { at: .published_at, tag: .tag_name, file: .assets[] }
+              | select(.file.name == "hurricane-party-mac.dmg" and .file.state == "uploaded") ]
+            | sort_by(.at) | last | values | "\(.tag) \(.file.size)"')
+          read -r mactag bytes <<< "$mac"
+          [[ "$mactag" =~ ^v[0-9.]+$ ]] || { echo "::error::no release has hurricane-party-mac.dmg"; exit 1; }
+          echo "mactag=$mactag" >> "$GITHUB_OUTPUT"
+          echo "macmb=$(( bytes / 1000000 ))" >> "$GITHUB_OUTPUT"
+          echo "the Mac's: $mactag, $(( bytes / 1000000 )) MB"
+
       - name: Build the page
         shell: powershell
-        run: ./tools/build-site.ps1 -SizeMb ${{ steps.rel.outputs.mb }} -DebMb ${{ steps.rel.outputs.deb }}
+        run: ./tools/build-site.ps1 -SizeMb ${{ steps.rel.outputs.mb }} -DebMb ${{ steps.rel.outputs.deb }} -MacMb ${{ steps.rel.outputs.macmb }} -MacTag ${{ steps.rel.outputs.mactag }}
 
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
