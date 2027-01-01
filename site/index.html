@@ -12,13 +12,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hurricane-party — an offline media player for Windows and Linux</title>
-<meta name="description" content="Save YouTube videos and MP3s to disk. Play them when the internet is down. A small Winamp-style player for Windows and Linux.">
+<title>hurricane-party — an offline media player for Windows, Mac and Linux</title>
+<meta name="description" content="Save YouTube videos and MP3s to disk. Play them when the internet is down. A small Winamp-style player for Windows, Mac and Linux.">
 <link rel="icon" href="img/favicon.png">
 <!-- What a pasted link shows in a chat: the Florida truck with the whole crew (#62). Absolute URL, as the card readers require. -->
 <meta property="og:type" content="website">
 <meta property="og:title" content="hurricane-party">
-<meta property="og:description" content="Save YouTube videos and MP3s to disk. Play them when the internet is down. A small Winamp-style player for Windows and Linux.">
+<meta property="og:description" content="Save YouTube videos and MP3s to disk. Play them when the internet is down. A small Winamp-style player for Windows, Mac and Linux.">
 <meta property="og:url" content="https://hurricane-party.paperhurts.dev/">
 <meta property="og:image" content="https://hurricane-party.paperhurts.dev/social.png">
 <meta property="og:image:width" content="1280">
@@ -191,16 +191,17 @@
 <header class="hero wrap">
   <div class="hero-text">
     <div style="display:flex;flex-direction:column;gap:14px">
-      <div class="eyebrow strike">OFFLINE MEDIA PLAYER · WINDOWS AND LINUX</div>
+      <div class="eyebrow strike">OFFLINE MEDIA PLAYER · WINDOWS, MAC AND LINUX</div>
       <h1>hurricane-<br>party</h1>
       <p class="tagline">Save YouTube videos and MP3s to disk. Play them when the internet is down.</p>
     </div>
     <div class="cta">
+      <a class="button" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-windows.zip"><span style="font-size:20px">↓</span><span>Download for Windows</span></a>
       <div class="gets">
-        <a class="button" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-windows.zip"><span style="font-size:20px">↓</span><span>Download for Windows</span></a>
+        <a class="button ghost" href="{{macurl}}"><span>↓</span><span>Download for Mac</span></a>
         <a class="button ghost" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-linux.deb"><span>↓</span><span>Download for Linux</span></a>
       </div>
-      <div class="meta"><b>hurricane-party-windows.zip</b> · {{version}} · {{size}}<br>No installer: unzip anywhere, run the exe. Windows 11.<br><b>hurricane-party-linux.deb</b> · {{version}} · {{debsize}}<br>Ubuntu 24.04 or newer, on an Intel or AMD PC: <a href="#linux">how to install it</a>.</div>
+      <div class="meta"><b>hurricane-party-windows.zip</b> · {{version}} · {{size}}<br>No installer: unzip anywhere, run the exe. Windows 11.<br><b>hurricane-party-mac.dmg</b> · {{macversion}} · {{macsize}}<br>macOS 15 or newer, on Apple silicon (M1 or newer): <a href="#mac">how to install it</a>.<br><b>hurricane-party-linux.deb</b> · {{version}} · {{debsize}}<br>Ubuntu 24.04 or newer, on an Intel or AMD PC: <a href="#linux">how to install it</a>.</div>
     </div>
   </div>
   <img src="img/capybara-boombox.png" alt="A capybara in a yellow rain jacket holding a boombox over his head">
@@ -234,6 +235,7 @@
     <p class="lead">A blue panel titled <em>Windows protected your PC</em> appears. That is SmartScreen, and it says the same thing about every program it has not seen before.</p>
     <p class="lead">Click <strong>More info</strong>, then <strong>Run anyway</strong>. It asks once.</p>
     <p class="lead" style="color:var(--dim);font-size:15px">Why: hurricane-party is a one-person project and the exe is not code-signed. A signing certificate costs a few hundred dollars a year and would only make this panel go away. The source is public if you want to check what you are running.</p>
+    <p class="lead"><strong>On a Mac there is no such panel.</strong> Apple has checked that download for malware, so macOS only asks whether you meant to open something from the internet. Click <strong>Open</strong>.</p>
   </div>
   <div class="card ember">
     <div class="label ember">WHAT YOU WILL SEE</div>
@@ -450,7 +452,7 @@
       <figcaption>FRACTAL</figcaption>
     </figure>
     <div class="blurbs">
-      <div class="blurb"><div class="label">PRESS VIS</div><p>Main's VIS button opens a window of its own for the music, any size you like. Double-click it or press F11 and it fills the screen; Esc brings it back. A laptop on the table in the dark, lighting the room.</p></div>
+      <div class="blurb"><div class="label">PRESS VIS</div><p>Main's VIS button opens a window of its own for the music, any size you like. Double-click it, or press F11 (Ctrl+Cmd+F on a Mac), and it fills the screen; Esc brings it back. A laptop on the table in the dark, lighting the room.</p></div>
       <div class="blurb"><div class="label">TWO STYLES</div><p>Flow draws the song's waveform as a ring and lets it stream outward in trails, the way Geiss and MilkDrop did in Winamp. Fractal is a Julia set that turns and changes shape, breathing with the bass. Pick one; it stays picked.</p></div>
       <div class="blurb"><div class="label">IN YOUR COLOURS</div><p>Both wear your skin's colours and kick on the beat, never more than three times a second. Calm them for a slow drift. Drawn on your own machine, from the music you are playing.</p></div>
     </div>
@@ -462,7 +464,7 @@
   <div class="stack">
     <div class="eyebrow">FOR TINKERERS</div>
     <h2>A control pipe and a viz stream.</h2>
-    <p class="lead">The player listens on a named pipe (on Linux, a socket), and since v1.0 the protocol holds still: it only grows, so a program written against it keeps working. Anything on the machine can ask what is playing, skip or seek, search the library and play from it, see where the windows are, follow the analyser's colours, or read the analyser as a stream of frames, which is enough to drive an LED rig from the bass. <a href="https://github.com/paperhurts/hurricane-party/blob/main/docs/control-api.md">docs/control-api.md</a> is the reference, and <a href="https://github.com/paperhurts/hurricane-party/blob/main/examples/viz_bars.py">examples/viz_bars.py</a> is a small Python client to start from.</p>
+    <p class="lead">The player listens on a named pipe (on a Mac and on Linux, a socket), and since v1.0 the protocol holds still: it only grows, so a program written against it keeps working. Anything on the machine can ask what is playing, skip or seek, search the library and play from it, see where the windows are, follow the analyser's colours, or read the analyser as a stream of frames, which is enough to drive an LED rig from the bass. <a href="https://github.com/paperhurts/hurricane-party/blob/main/docs/control-api.md">docs/control-api.md</a> is the reference, and <a href="https://github.com/paperhurts/hurricane-party/blob/main/examples/viz_bars.py">examples/viz_bars.py</a> is a small Python client to start from.</p>
   </div>
 </section>
 
@@ -473,13 +475,14 @@
     <img src="img/hurricane-party-flag.png" alt="The capybara with his boombox in front of a red hurricane warning flag">
   </div>
   <dl class="qa">
-    <div><dt>Where did my files go?</dt><dd>Into the library folder, whose path is shown at the bottom of the library window. They are plain MP3 and MP4 files; any other player can open them.</dd></div>
+    <div><dt>Where did my files go?</dt><dd>Into the library folder, whose path is shown at the bottom of the library window. They are plain MP3 and MP4 files that other players can open. On a Mac, QuickTime Player can't show some of the videos; VLC can.</dd></div>
     <div><dt>Does it need the internet?</dt><dd>Only to download. Playback never touches the network, by design and by enforcement. Unplug and it keeps going.</dd></div>
     <div><dt>Doesn't the radar need the internet?</dt><dd>The radar does. It fetches every ten minutes while the Cone theme is on, and while Hurricane Party Planning is saving your links, and it always tells you how old the picture is. Everything else stays off the network, playback included.</dd></div>
     <div><dt>Does my ZIP code go anywhere?</dt><dd>Only as a point on the map, when the app asks the Weather Service for the radar and the warnings there. The table that turns a ZIP code into that point is inside the app, so nobody is asked where you live.</dd></div>
     <div><dt>Can I keep music on a flash drive?</dt><dd>Yes: add the drive's folder as a library folder. While the drive is out, its tracks are hidden from the library and from what plays, with one line offering to show them. Plug it back in and they come back, even under a different drive letter.</dd></div>
     <div><dt>How would I know a file had gone bad?</dt><dd>It tells you. Every download is fingerprinted when it lands, and the library is checked over quietly after launch. Anything that changed, went short, or stopped opening is marked on its row, with the choice to accept it as it is or download it again.</dd></div>
-    <div id="linux"><dt>Does it run on Linux?</dt><dd>On Ubuntu 24.04 or newer, on an Intel or AMD PC. Download <a href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-linux.deb"><code>hurricane-party-linux.deb</code></a>, open a terminal in the folder you saved it to and run <code>sudo apt install ./hurricane-party-linux.deb</code>. It is in your app grid after that. To update, close the player, delete the old file, download the new one and run the same line. There is no Mac version yet.</dd></div>
+    <div id="mac"><dt>Does it run on a Mac?</dt><dd>On macOS 15 or newer, on a Mac with Apple silicon: an M1 or anything after it. An Intel Mac can't run it. Download <a href="{{macurl}}"><code>hurricane-party-mac.dmg</code></a>, open it, and drag hurricane-party onto Applications. The first time you start it, macOS says it came from the internet: click <strong>Open</strong>. To update, quit the player and do the same with the new file, choosing <strong>Replace</strong>. Apple checks every version for malware first, so the Mac's can be a little behind the other two.</dd></div>
+    <div id="linux"><dt>Does it run on Linux?</dt><dd>On Ubuntu 24.04 or newer, on an Intel or AMD PC. Download <a href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-linux.deb"><code>hurricane-party-linux.deb</code></a>, open a terminal in the folder you saved it to and run <code>sudo apt install ./hurricane-party-linux.deb</code>. It is in your app grid after that. To update, close the player, delete the old file, download the new one and run the same line.</dd></div>
     <div><dt>Can I use my old Winamp skins?</dt><dd>Yes. Import skin… in Settings reads a classic .wsz. Most skins work, and one that uses something this player doesn't have tells you what it left out.</dd></div>
     <div><dt>Is there a light mode?</dt><dd>No, and there won't be. There is a bright theme, Purricane, pastel pink with a kaleidoscope, and Eyewall, the dark one it ships in.</dd></div>
     <div><dt>Is my library shared anywhere?</dt><dd>No. There is no account and no server. The list of what you have lives in a database file on your disk.</dd></div>
@@ -491,6 +494,7 @@
   <div class="col">
     <div class="gets">
       <a class="button ghost" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-windows.zip"><span>↓</span><span>Download for Windows</span></a>
+      <a class="button ghost" href="{{macurl}}"><span>↓</span><span>Download for Mac</span></a>
       <a class="button ghost" href="https://github.com/paperhurts/hurricane-party/releases/latest/download/hurricane-party-linux.deb"><span>↓</span><span>Download for Linux</span></a>
     </div>
     <div class="links">
