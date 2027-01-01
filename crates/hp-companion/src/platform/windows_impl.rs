@@ -212,6 +212,14 @@ impl Surface {
         }
     }
 
+    /// The layout is in his pixels here: one to one.
+    pub fn density(&self) -> u32 {
+        1
+    }
+
+    /// Nothing to tell: the one window does for both.
+    pub fn stands(&mut self, _on_a_window: bool) {}
+
     /// Draw `img` with its top-left at (`x`, `y`), and show the window the
     /// first time without activating it.
     pub fn present(&mut self, img: &Bgra, x: i32, y: i32) -> Result<(), String> {
@@ -645,6 +653,7 @@ mod tests {
             id: "library",
             rect,
             at: (x + 10, y + UNDERFOOT),
+            told: None,
         };
         assert!(!surface.look(&spot).minimised, "up");
         unsafe {

@@ -169,9 +169,12 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
+  "block2",
   "NSArray",
   "NSEnumerator",
   "NSGeometry",
+  "NSNotification",
+  "NSOperation",
   "NSProcessInfo",
   "NSString",
   "NSURL",

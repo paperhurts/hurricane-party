@@ -222,6 +222,7 @@ fn the_players_window_is_found_by_its_rectangle_and_seen_minimised() {
         id: "library",
         rect,
         at: (x + 10, y + UNDERFOOT),
+        told: None,
     };
     assert_eq!(him.look(&spot), EMPTY, "up, with nothing in front");
     state(&d, win, 3);
@@ -249,6 +250,7 @@ fn a_window_in_front_of_his_covers_it_unless_it_is_always_on_top() {
         id: "eq",
         rect,
         at: (x + 10, y + UNDERFOOT),
+        told: None,
     };
     let other = a_window(&d, (x - 50, y - 50, 200, 100), a_player(3), "other");
     assert_eq!(him.look(&spot), COVERED);
@@ -309,6 +311,7 @@ fn a_window_hidden_with_main_is_minimised_and_one_closed_is_not() {
         id: "eq",
         rect,
         at: (x + 10, y + UNDERFOOT),
+        told: None,
     };
     assert_eq!(him.look(&spot), EMPTY);
     d.conn.unmap_window(eq).unwrap();
@@ -370,6 +373,7 @@ fn the_library_put_in_the_tray_while_main_is_down_is_gone() {
         id: "library",
         rect,
         at: (x + 10, y + UNDERFOOT),
+        told: None,
     };
     state(&d, main, 3);
     assert_eq!(him.look(&spot), EMPTY);
@@ -396,6 +400,7 @@ fn he_goes_with_his_window_to_another_workspace_and_does_not_land_on_one_there()
         id: "main",
         rect,
         at: (x + 10, y + UNDERFOOT),
+        told: None,
     };
     let put = |on: u32, as_state: u32| {
         set(&d, win, d.atoms._NET_WM_DESKTOP, &[on]);

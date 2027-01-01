@@ -387,10 +387,15 @@ fn handle(
         }
         // Answered here, off the UI thread, which is where the window getters
         // behind it have to be asked from (#181).
-        Command::Layout => Response::ok(
-            req.id,
-            serde_json::to_value(crate::layout::current(app)).unwrap_or_default(),
-        ),
+        Command::Layout => {
+            // The layout thread takes a look too: it can only tell a minimise as
+            // it begins, on a Mac, from a layout it has seen with a client there.
+            crate::layout::ping(app);
+            Response::ok(
+                req.id,
+                serde_json::to_value(crate::layout::current(app)).unwrap_or_default(),
+            )
+        }
         // Another start of the app, which leaves once this one says it came
         // forward (D217). Waited for, so it is never said too early.
         Command::Show => match crate::one_player::show(app) {

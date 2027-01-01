@@ -9,9 +9,10 @@
 //!
 //! On Windows this is `tokio`'s named-pipe server. Where there are Unix
 //! domain sockets it is a socket at `hp_control::socket_path` for the name,
-//! in `$XDG_RUNTIME_DIR` (#187): the paths control-api.md has named since
-//! protocol 1 was frozen (D151). A listener is made once and accepts each
-//! client in turn on both, and lets in this user's programs alone (D217).
+//! in `$XDG_RUNTIME_DIR` on Linux (#187) and `~/Library/Caches` on a Mac
+//! (D274): the paths control-api.md has named since protocol 1 was frozen
+//! (D151). A listener is made once and accepts each client in turn on both,
+//! and lets in this user's programs alone (D217).
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -287,11 +288,22 @@ mod imp {
     /// the shared temp folder itself, where another user could connect in
     /// the moment before the socket's mode is set, or put a socket of their
     /// own at the path first.
+    #[cfg(not(target_os = "macos"))]
     fn dir() -> PathBuf {
         std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|d| d.is_absolute())
             .unwrap_or_else(|| std::env::temp_dir().join(format!("hurricane-party-{}", me())))
+    }
+
+    /// On a Mac `~/Library/Caches`, which is this user's alone. Not the temp
+    /// folder, whose own path is 49 bytes of the 103 a socket's may have
+    /// there: the companion's would not fit.
+    #[cfg(target_os = "macos")]
+    fn dir() -> PathBuf {
+        std::env::home_dir()
+            .unwrap_or_default()
+            .join("Library/Caches")
     }
 
     /// Make the folder if it is the fallback, and refuse one that is not

@@ -19,7 +19,7 @@
 //! another X program, or another of the player's, is seen as on Windows.
 //!
 //! The connection belongs to the thread that makes his window and runs his
-//! clock. The sockets, and the only-one-of-him, are in `session`.
+//! clock. The sockets, and the only-one-of-him, are in `platform/session.rs`.
 
 use crate::brain::{Hand, Seen, Spot};
 use crate::perch::Rect;
@@ -40,10 +40,9 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::NONE;
 
-mod session;
 #[cfg(test)]
-pub use session::endpoint;
-pub use session::{is_stream, only_one, open_pipe, pipe_server, Leave};
+pub use super::session::endpoint;
+pub use super::session::{is_stream, only_one, open_pipe, pipe_server, Leave};
 
 /// A player's window not found for his perch is looked for again this often:
 /// a layout can be a moment behind the screen.
@@ -492,6 +491,14 @@ impl Surface {
         c.flush()?;
         Ok(())
     }
+
+    /// The layout is in his pixels here: one to one.
+    pub fn density(&self) -> u32 {
+        1
+    }
+
+    /// Nothing to tell: the one window does for both.
+    pub fn stands(&mut self, _on_a_window: bool) {}
 
     /// Draw `img` with its top-left at (`x`, `y`), and show the window the
     /// first time. Everything goes in one batch, so he is not seen moved and

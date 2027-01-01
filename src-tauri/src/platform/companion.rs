@@ -4,7 +4,7 @@
 //! companion that was killed answers nobody, so it is the answer and not the
 //! file that says he is running.
 
-use super::super::pipe;
+use super::pipe;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 

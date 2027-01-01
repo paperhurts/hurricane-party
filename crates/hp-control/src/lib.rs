@@ -43,7 +43,8 @@ pub const PIPE_NAME: &str = r"\\.\pipe\hurricane-party";
 /// `Local\` for the companion's event), with `.sock`, in `dir`.
 /// `dir` is the platform's: `$XDG_RUNTIME_DIR` on Linux, so the control
 /// socket is `$XDG_RUNTIME_DIR/hurricane-party.sock` (control-api.md) and a
-/// viz stream `hurricane-party-viz-7f3a.sock` beside it. Pure, so the
+/// viz stream `hurricane-party-viz-7f3a.sock` beside it, and `~/Library/Caches`
+/// on a Mac, where a path has room for 103 bytes. Pure, so the
 /// player and a client agree on it without either knowing the other's OS.
 pub fn socket_path(pipe: &str, dir: &std::path::Path) -> std::path::PathBuf {
     let base = pipe.rsplit('\\').next().unwrap_or(pipe);
@@ -228,6 +229,17 @@ pub struct WindowRect {
     /// Shown and not minimised. A window that is not visible keeps its last
     /// rectangle, which is where it will come back.
     pub visible: bool,
+    /// Not visible because it is minimised, or went down with one that is, and
+    /// so coming back when that is restored. One that is not visible and not
+    /// this was switched off, or put away. Added after protocol 1 was frozen
+    /// (#187): absent from an older player, which is false.
+    #[serde(default)]
+    pub minimised: bool,
+    /// In full screen on a Mac, on a desktop of its own: visible, and over none
+    /// of the others whatever its rectangle says. Never true on Windows or
+    /// Linux, where full screen is over them. As new, and absent as false.
+    #[serde(default)]
+    pub own_desktop: bool,
 }
 
 /// One playlist, as `playlists` lists it (#182). `count` is what can play
@@ -905,6 +917,8 @@ mod tests {
                     group: true,
                     shaded: false,
                     visible: true,
+                    minimised: false,
+                    own_desktop: false,
                 },
                 WindowRect {
                     id: "library".into(),
@@ -915,6 +929,8 @@ mod tests {
                     group: false,
                     shaded: false,
                     visible: false,
+                    minimised: true,
+                    own_desktop: false,
                 },
             ],
             bonds: vec![BondRect {
@@ -930,13 +946,19 @@ mod tests {
             serde_json::json!({
                 "event": "layout_changed",
                 "windows": [
-                    {"id":"main","x":420,"y":300,"w":550,"h":232,"group":true,"shaded":false,"visible":true},
-                    {"id":"library","x":-1200,"y":80,"w":916,"h":659,"group":false,"shaded":false,"visible":false}
+                    {"id":"main","x":420,"y":300,"w":550,"h":232,"group":true,"shaded":false,"visible":true,"minimised":false,"own_desktop":false},
+                    {"id":"library","x":-1200,"y":80,"w":916,"h":659,"group":false,"shaded":false,"visible":false,"minimised":true,"own_desktop":false}
                 ],
                 "bonds": [{"a":"main","b":"playlist","edge":"bottom","span":[420,970]}]
             })
         );
         assert!(j.get("id").is_none());
+        // What a player from before the last two sends is still a window.
+        let old = serde_json::json!(
+            {"id":"eq","x":0,"y":0,"w":275,"h":116,"group":true,"shaded":false,"visible":false}
+        );
+        let old: WindowRect = serde_json::from_value(old).unwrap();
+        assert!(!old.visible && !old.minimised && !old.own_desktop);
         assert_eq!(
             req(r#"{"id":4,"cmd":"layout"}"#).parse().unwrap(),
             Command::Layout

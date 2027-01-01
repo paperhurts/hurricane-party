@@ -162,7 +162,7 @@ struct Captain {
     work: Vec<Rect>,
     work_read: Instant,
     last_tick: Instant,
-    /// Rendered frames by (cell, scale, mirrored).
+    /// Rendered frames by (cell, scale in pixels, mirrored).
     frames: HashMap<(u32, u32, bool), Bgra>,
     /// What is on screen now: (x, y, cell, scale, mirrored). Nothing is
     /// redrawn until it changes.
@@ -226,7 +226,12 @@ impl Captain {
             }
         }
         if moved || self.work_read.elapsed() >= WORK_AREAS_EVERY {
-            self.work = platform::work_areas();
+            // None at all is a moment between two displays, and not a world
+            // with no floor for him to fall out of.
+            let work = platform::work_areas();
+            if !work.is_empty() {
+                self.work = work;
+            }
             self.work_read = Instant::now();
         }
 
@@ -244,10 +249,11 @@ impl Captain {
         for h in hands {
             self.brain.hand(h, hang);
         }
-        // What the layout cannot say about the window he is on (D166).
+        // What the layout does not say of the window he is on, or says late
+        // (D166).
         let seen = self
             .brain
-            .perch()
+            .perch(layout)
             .map(|spot| surface.look(&spot))
             .unwrap_or_default();
         self.brain.step(
@@ -282,7 +288,9 @@ impl Captain {
             );
             self.traced = Some(pose.state);
         }
+        surface.stands(self.brain.perch(layout).is_some());
         let (x, y) = (pose.feet.0 - body.ax, pose.feet.1 - body.ay);
+        let scale = scale * surface.density();
         let now = (x, y, pose.cell, scale, pose.flip);
         if self.drawn == Some(now) {
             return;
