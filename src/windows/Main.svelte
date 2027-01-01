@@ -761,8 +761,8 @@
     emit("play:hello").catch(() => {});
     // A switch before this window was listening is one it never heard of. A
     // satellite that was hidden before a reload must come back drawn as hidden.
-    invoke<boolean>("wm_visible", { label: "eq" }).then((v) => (eqOpen = v)).catch(() => {});
-    invoke<boolean>("wm_visible", { label: "playlist" }).then((v) => (plOpen = v)).catch(() => {});
+    invoke<boolean>("wm_switched_on", { label: "eq" }).then((v) => (eqOpen = v)).catch(() => {});
+    invoke<boolean>("wm_switched_on", { label: "playlist" }).then((v) => (plOpen = v)).catch(() => {});
     return () => {
       for (const s of subs) s.then((off) => off());
     };

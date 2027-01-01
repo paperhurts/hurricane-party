@@ -3776,7 +3776,8 @@ fn comes_back(visible: bool, minimised: bool, hides_minimised: bool) -> bool {
 /// it were new (Mutter put the EQ and playlist wherever it liked, found by
 /// hand), so the model's rects are pushed again until the OS reads them back,
 /// as `confirm_layout` waits at startup. Off the main thread, which has to
-/// keep turning for the windows to map.
+/// keep turning for the windows to map. One that was switched off meanwhile
+/// stays off (D281).
 fn show_hidden(app: &AppHandle) {
     let hid: Vec<(WindowId, NativeWindow)> = {
         let state = app.state::<Wm>();
@@ -3787,6 +3788,7 @@ fn show_hidden(app: &AppHandle) {
     let p = platform::platform();
     let shown: Vec<WindowId> = hid
         .into_iter()
+        .filter(|(id, _)| crate::menus::switched_on(label_of(*id)))
         .filter(|(id, handle)| {
             app.get_webview_window(label_of(*id)).is_some_and(|w| {
                 !w.is_visible().unwrap_or(true) && (p.show_no_activate(*handle) || w.show().is_ok())
@@ -3819,7 +3821,11 @@ fn remap(app: &AppHandle, ids: Vec<WindowId>) {
         let ids = visible.clone();
         let _ = app.run_on_main_thread(move || {
             for id in &ids {
-                if let Some(w) = shown.get_webview_window(label_of(*id)) {
+                let label = label_of(*id);
+                if !crate::menus::switched_on(label) {
+                    continue; // Switched off in that beat (D281).
+                }
+                if let Some(w) = shown.get_webview_window(label) {
                     let _ = w.show();
                 }
             }

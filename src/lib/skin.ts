@@ -136,7 +136,7 @@ export const BINDS = [
   "repeatLabel",
   "plCanRemove",
   // Main's EQ and PL buttons, which only a classic skin draws (D109): "on"
-  // while that window is on screen.
+  // while that window is switched on (D281).
   "eqOpen",
   "plOpen",
   // The kaleidoscope (D132): `calm` is "on" or "off", `segments` "6" or "8",

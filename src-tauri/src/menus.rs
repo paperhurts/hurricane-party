@@ -8,12 +8,13 @@
 //! own each time, the second time the library was hidden Play / Pause arrived
 //! twice and undid itself.
 
+use std::sync::Mutex;
 use tauri::{
     menu::{AboutMetadata, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder, WINDOW_SUBMENU_ID},
     AppHandle, Emitter, Manager, WebviewWindow, Wry,
 };
 
-use crate::{platform, tray, wm};
+use crate::{bond::WindowId, platform, tray, wm};
 
 pub const LIBRARY: &str = "library";
 pub const PLANNING: &str = "planning";
@@ -241,12 +242,32 @@ fn show(app: &AppHandle, label: &str) {
     platform::platform().activate(platform::handle_of(&w));
 }
 
+/// The classic windows that are switched off (D109). Kept here and not read
+/// off the screen (D281): Main asks while it loads, before any of them has been
+/// shown, and one that a minimise has hidden (D182) is switched on all the same.
+/// Every launch starts with none.
+static OFF: Mutex<Vec<WindowId>> = Mutex::new(Vec::new());
+
+fn note(id: WindowId, on: bool) {
+    let mut off = OFF.lock().unwrap();
+    off.retain(|o| *o != id);
+    if !on {
+        off.push(id);
+    }
+}
+
+/// Whether a classic window is switched on, wherever it is just now.
+pub fn switched_on(label: &str) -> bool {
+    wm::id_of(label).is_some_and(|id| !OFF.lock().unwrap().contains(&id))
+}
+
 /// Switch a classic window on or off (D109), and tell Main, whose EQ and PL
-/// buttons light by it.
+/// buttons light by it. The one way either is done.
 pub fn switch(app: &AppHandle, label: &str, on: bool) {
-    let Some(w) = app.get_webview_window(label) else {
+    let (Some(w), Some(id)) = (app.get_webview_window(label), wm::id_of(label)) else {
         return;
     };
+    note(id, on);
     let _ = if on { w.show() } else { w.hide() };
     // A hide moves nothing, so no window event says so (#181).
     crate::layout::ping(app);
@@ -273,6 +294,19 @@ mod tests {
         ] {
             assert_eq!(away(page), Put::Closed, "{page}");
         }
+    }
+
+    /// Main asks before a window of the app's is on the screen, or there at
+    /// all: both are on, and only a switch says otherwise (D281).
+    #[test]
+    fn a_window_is_on_until_it_is_switched_off() {
+        assert!(switched_on(EQ) && switched_on(PLAYLIST));
+        note(wm::EQ, false);
+        note(wm::EQ, false);
+        assert!(!switched_on(EQ) && switched_on(PLAYLIST));
+        note(wm::EQ, true);
+        assert!(switched_on(EQ) && switched_on(PLAYLIST));
+        assert!(!switched_on("library"));
     }
 
     /// The windows the menu names are found by these ids.
