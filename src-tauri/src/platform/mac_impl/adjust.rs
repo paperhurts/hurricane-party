@@ -10,26 +10,33 @@
 //! Neither is a public method. So both are given to tao's window class only
 //! while NSWindow has them in the shape known here; if it has not, a drag
 //! across displays goes as AppKit likes, and nothing worse.
+//!
+//! And the same windows are not AppKit's to place (D280): it puts Fill, Center
+//! and Move & Resize in every app's Window menu, and each moved the one window
+//! in front out of its group, which the engine never heard of. A window is
+//! asked whether a menu item is for it, and these say no. The menu asks only
+//! where it is told to (`window_menu_asks`).
 
 use std::ffi::CStr;
 
 use objc2::encode::{Encode, Encoding};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Method, Sel};
-use objc2::{class, ffi, sel};
-use objc2_app_kit::{NSEvent, NSWindow, NSWindowStyleMask};
+use objc2::{class, ffi, msg_send, sel, MainThreadMarker};
+use objc2_app_kit::{NSApplication, NSEvent, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect};
 
 type AfterMove = unsafe extern "C-unwind" fn(&NSWindow, Sel, NSRect);
 type ToScreen =
     unsafe extern "C-unwind" fn(&NSWindow, Sel, NSRect, *mut AnyObject, *mut NSPoint, Bool);
+type IsForIt = unsafe extern "C-unwind" fn(&NSWindow, Sel, *mut AnyObject) -> Bool;
 
 /// Once, on the main thread, when there is a window: tao makes its class with
 /// the first.
-pub fn refuse_during_a_drag() {
+pub fn leave_ours_alone() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(tao) = AnyClass::get(c"TaoWindow") else {
-            eprintln!("mac: tao's windows are of another class now; its drags are AppKit's");
+            eprintln!("mac: tao's windows are of another class now; AppKit places them too");
             return;
         };
         for (name, shape, ours) in ways() {
@@ -55,8 +62,16 @@ pub fn refuse_during_a_drag() {
     });
 }
 
+/// muda's menus leave every item as it was made, and so the ones AppKit put
+/// among them too, which are then there for any window.
+pub fn window_menu_asks(app: MainThreadMarker) {
+    if let Some(menu) = NSApplication::sharedApplication(app).windowsMenu() {
+        menu.setAutoenablesItems(true);
+    }
+}
+
 /// Each way: the method, the shape it has to have, and what is done instead.
-fn ways() -> [(Sel, String, Imp); 2] {
+fn ways() -> [(Sel, String, Imp); 3] {
     let rect = NSRect::ENCODING;
     let place = Encoding::Pointer(&NSPoint::ENCODING);
     let flag = Bool::ENCODING;
@@ -73,6 +88,11 @@ fn ways() -> [(Sel, String, Imp); 2] {
                 sel!(_setFrame:fromAdjustmentToScreen:anchorIfNeeded:animate:),
                 format!("v@:{rect}@{place}{flag}"),
                 std::mem::transmute::<ToScreen, Imp>(to_screen),
+            ),
+            (
+                sel!(validateMenuItem:),
+                format!("{flag}@:@"),
+                std::mem::transmute::<IsForIt, Imp>(is_for_it),
             ),
         ]
     }
@@ -101,10 +121,26 @@ fn shape_of(types: &CStr) -> String {
         .collect()
 }
 
-/// Whether this is a window the engine is dragging: the button is down, and
-/// the window has no title bar for AppKit to have drag it.
+/// Whether this is one of the engine's windows: no title bar of AppKit's.
+fn ours(w: &NSWindow) -> bool {
+    !w.styleMask().contains(NSWindowStyleMask::Titled)
+}
+
+/// Whether the engine is dragging it: the button is down, and there is no
+/// title bar for AppKit to have drag it by.
 fn ours_to_move(w: &NSWindow) -> bool {
-    NSEvent::pressedMouseButtons() & 1 == 1 && !w.styleMask().contains(NSWindowStyleMask::Titled)
+    NSEvent::pressedMouseButtons() & 1 == 1 && ours(w)
+}
+
+/// Whether a menu item with this action puts the window somewhere: Zoom, what
+/// macOS 15 added to the Window menu, `_zoomFill:` and its like, and the ones
+/// to another display or an iPad, which are there when that is.
+fn places(action: &CStr) -> bool {
+    let action = action.to_bytes();
+    action == b"performZoom:"
+        || [&b"_zoom"[..], b"_tile", b"_moveTo", b"_toggleIPad"]
+            .iter()
+            .any(|family| action.starts_with(family))
 }
 
 /// NSWindow's own way, for a window that is not being dragged.
@@ -143,18 +179,51 @@ unsafe extern "C-unwind" fn to_screen(
     }
 }
 
+unsafe extern "C-unwind" fn is_for_it(w: &NSWindow, name: Sel, item: *mut AnyObject) -> Bool {
+    if ours(w) {
+        // SAFETY: a menu item, which is what has an action, or nothing.
+        let action: Option<Sel> = unsafe { item.as_ref().and_then(|i| msg_send![i, action]) };
+        if action.is_some_and(|a| places(a.name())) {
+            return Bool::NO;
+        }
+    }
+    match own(name) {
+        // SAFETY: as above.
+        Some(own) => unsafe { std::mem::transmute::<Imp, IsForIt>(own)(w, name, item) },
+        None => Bool::YES,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A macOS that changes either fails here, where the checks run on it
+    /// A macOS that changes one fails here, where the checks run on it
     /// (D255), and not in a person's drag.
     #[test]
-    fn appkit_still_has_both_in_the_shape_known_here() {
+    fn appkit_still_has_them_in_the_shape_known_here() {
         for (name, shape, _) in ways() {
             let own = class!(NSWindow).instance_method(name);
             let own = own.unwrap_or_else(|| panic!("NSWindow has no {name}"));
             assert_eq!(shape_of(types_of(own)), shape, "{name}");
+        }
+    }
+
+    #[test]
+    fn what_places_a_window_is_known_by_its_action() {
+        for name in [
+            sel!(performZoom:),
+            sel!(_zoomFill:),
+            sel!(_zoomCenter:),
+            sel!(_moveToDisplay:),
+            sel!(_toggleIPad:),
+        ] {
+            assert!(places(name.name()), "{name}");
+            let has = class!(NSWindow).instance_method(name).is_some();
+            assert!(has, "AppKit's {name} is called something else now");
+        }
+        for name in [sel!(performMiniaturize:), sel!(undo:), sel!(paste:)] {
+            assert!(!places(name.name()), "{name}");
         }
     }
 

@@ -17,6 +17,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output};
+use std::time::Instant;
 
 use dispatch2::{run_on_main, DispatchQueue};
 use objc2::rc::Retained;
@@ -317,6 +318,28 @@ impl WindowPlatform for MacPlatform {
         .unwrap_or(false)
     }
 
+    fn out_of_full_screen(&self, w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) {
+        // tao calls it out from the moment it is asked, which is half a second
+        // before it is.
+        let at = handle_of(w);
+        let now = Instant::now();
+        if shown::is_leaving(at, now) {
+            return;
+        }
+        let full = w.is_fullscreen().unwrap_or(false);
+        if !full && !self.own_desktop(w) {
+            then();
+            return;
+        }
+        shown::leaves_full_screen(at, now, then);
+        if full {
+            let _ = w.set_fullscreen(false);
+        } else {
+            // macOS refused the last time, and tao has it out.
+            later(at, "leaving full screen", |w| w.toggleFullScreen(None));
+        }
+    }
+
     fn follow_windows(&self, heard: Box<dyn Fn(Option<NativeWindow>)>) {
         shown::follow(heard);
     }
@@ -436,7 +459,10 @@ impl WindowPlatform for MacPlatform {
     }
 
     fn follow_pointer(&self, heard: Box<dyn Fn(Pointer)>) -> bool {
-        adjust::refuse_during_a_drag();
+        adjust::leave_ours_alone();
+        if let Some(main) = MainThreadMarker::new() {
+            adjust::window_menu_asks(main);
+        }
         pointer::follow(heard)
     }
 

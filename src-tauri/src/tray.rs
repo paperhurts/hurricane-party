@@ -12,6 +12,7 @@ use tauri::{
 };
 
 use crate::menus;
+use crate::platform::platform;
 
 /// The one tray icon's id, so it can be found again and removed.
 const ID: &str = "library";
@@ -26,8 +27,15 @@ pub fn hide_library(app: &AppHandle) {
         eprintln!("tray: no icon ({e}); the library stays visible");
         return;
     }
-    let _ = win.hide();
-    crate::layout::ping(app);
+    let (handle, library) = (app.clone(), win.clone());
+    let hide = move || {
+        // Brought back while it was leaving full screen, it stays.
+        if handle.tray_by_id(ID).is_some() {
+            let _ = library.hide();
+            crate::layout::ping(&handle);
+        }
+    };
+    platform().out_of_full_screen(&win, Box::new(hide));
 }
 
 /// When the library last lost focus (D123). LIB needs to know whether the
@@ -69,7 +77,10 @@ pub fn toggle_library(app: &AppHandle) {
         .ok()
         .and_then(|left| *left)
         .map(|t| t.elapsed());
-    if toggle_hides(visible, minimized, left_ago) {
+    // With its icon up it is away already, or on its way out of full screen
+    // to be (D280), and this is the press that brings it back.
+    let away = app.tray_by_id(ID).is_some();
+    if !away && toggle_hides(visible, minimized, left_ago) {
         hide_library(app);
     } else {
         reveal_library(app);

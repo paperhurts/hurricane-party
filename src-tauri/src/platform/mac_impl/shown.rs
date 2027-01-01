@@ -15,12 +15,15 @@ use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::ptr::NonNull;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationDidHideNotification, NSApplicationDidUnhideNotification,
     NSApplicationWillHideNotification, NSWindow, NSWindowDidDeminiaturizeNotification,
-    NSWindowDidMiniaturizeNotification, NSWindowWillMiniaturizeNotification,
+    NSWindowDidExitFullScreenNotification, NSWindowDidMiniaturizeNotification,
+    NSWindowWillMiniaturizeNotification,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
 
@@ -38,6 +41,40 @@ thread_local! {
 /// is shown. Hidden, AppKit calls every window of it not visible, and one
 /// that was switched off before is no different to it.
 static WITH_THE_APP: Mutex<BTreeSet<isize>> = Mutex::new(BTreeSet::new());
+
+type Then = Box<dyn FnOnce() + Send>;
+
+/// How long a window may take to leave full screen, which is well under a
+/// second. macOS can refuse, and says so to nobody here: after this it is
+/// asked again, rather than never.
+const LEAVING: Duration = Duration::from_secs(3);
+
+/// What is to be done to a window once it is out of full screen. Taken out of
+/// sight in there it leaves its desktop behind, and the person in front of a
+/// black screen (D280).
+static ONCE_OUT: Mutex<Vec<(isize, Instant, Then)>> = Mutex::new(Vec::new());
+
+fn once_out<R>(f: impl FnOnce(&mut Vec<(isize, Instant, Then)>) -> R) -> R {
+    f(&mut ONCE_OUT.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+pub fn is_leaving(w: NativeWindow, now: Instant) -> bool {
+    once_out(|waiting| {
+        waiting.retain(|(_, asked, _)| now.duration_since(*asked) < LEAVING);
+        waiting.iter().any(|(has, ..)| *has == w.0)
+    })
+}
+
+pub fn leaves_full_screen(w: NativeWindow, now: Instant, then: Then) {
+    once_out(|waiting| waiting.push((w.0, now, then)));
+}
+
+fn is_out(w: NativeWindow) -> Option<Then> {
+    once_out(|waiting| {
+        let at = waiting.iter().position(|(has, ..)| *has == w.0)?;
+        Some(waiting.swap_remove(at).2)
+    })
+}
 
 pub fn hidden_with_the_app(w: NativeWindow) -> bool {
     with_the_app(|hidden| hidden.contains(&w.0))
@@ -72,9 +109,14 @@ pub fn follow(heard: Heard) {
     // SAFETY: constants of AppKit.
     unsafe {
         when(NSWindowWillMiniaturizeNotification, |n| {
-            let w = n.object().and_then(|o| o.downcast::<NSWindow>().ok());
-            if let Some(w) = w {
-                going(NativeWindow(objc2::rc::Retained::as_ptr(&w) as isize));
+            if let Some(w) = window_of(n) {
+                going(w);
+            }
+        });
+        when(NSWindowDidExitFullScreenNotification, |n| {
+            if let Some(then) = window_of(n).and_then(is_out) {
+                // After what tao queues as it hears of this.
+                DispatchQueue::main().exec_async(|| contained("leaving full screen", then));
             }
         });
         when(NSWindowDidMiniaturizeNotification, |_| tell(None));
@@ -89,6 +131,11 @@ pub fn follow(heard: Heard) {
             tell(None);
         });
     }
+}
+
+fn window_of(n: &NSNotification) -> Option<NativeWindow> {
+    let w = n.object()?.downcast::<NSWindow>().ok()?;
+    Some(NativeWindow(objc2::rc::Retained::as_ptr(&w) as isize))
 }
 
 fn up_now() -> BTreeSet<isize> {
@@ -154,5 +201,25 @@ mod tests {
             assert!(!hidden_with_the_app(NativeWindow(7)), "it is back");
         }
         assert_eq!(heard.get(), 4);
+    }
+
+    #[test]
+    fn what_waits_for_a_window_to_leave_full_screen_is_done_once() {
+        let done = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let note = |what: &'static str| -> Then {
+            let done = done.clone();
+            Box::new(move || done.lock().unwrap().push(what))
+        };
+        let w = NativeWindow(11);
+        let now = Instant::now();
+        assert!(!is_leaving(w, now));
+        leaves_full_screen(w, now, note("never"));
+        assert!(is_leaving(w, now), "on its way");
+        assert!(!is_leaving(w, now + LEAVING), "macOS refused");
+        leaves_full_screen(w, now, note("hidden"));
+        assert!(is_out(NativeWindow(12)).is_none(), "another window");
+        is_out(w).expect("it was waiting")();
+        assert!(!is_leaving(w, now) && is_out(w).is_none());
+        assert_eq!(*done.lock().unwrap(), ["hidden"]);
     }
 }

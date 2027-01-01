@@ -124,7 +124,7 @@ And with them:
 - **Every call to macOS's window code goes through one helper that runs it on the app's main thread.** Nothing may wait for that helper while it holds the engine's lock, or the app can lock up (D54's rule, on a Mac).
 - **Take the first click (measured)**: `accept_first_mouse` on every classic window.
 - **Opening the app again, or its Dock icon**, has to do what a second start does elsewhere (D217): bring the player up, the library too.
-- **A menu of our own.** Tauri's default one has Close and Minimise items that only beep on a window with no title bar. The Edit items have to stay, or paste stops working in the text boxes. Built (D276).
+- **A menu of our own.** Tauri's default one has Close and Minimise items that only beep on a window with no title bar. The Edit items have to stay, or paste stops working in the text boxes. Built (D276). macOS adds Fill, Center and Move & Resize to its Window menu unasked, and those are refused for the classic windows (D280).
 - **`Playlist.svelte` takes Delete and not Backspace**, which is what a Mac's delete key sends. Built: it takes both, on every system (D279).
 
 ### Sound, video and the page

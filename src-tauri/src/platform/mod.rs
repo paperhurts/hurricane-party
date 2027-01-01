@@ -202,6 +202,13 @@ pub trait WindowPlatform: Send + Sync {
         false
     }
 
+    /// D280: do something to a window that is not in full screen, now, or once
+    /// it has left it: hidden in there, a Mac's leaves a black screen behind.
+    /// Asked again meanwhile, the first stands.
+    fn out_of_full_screen(&self, _w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) {
+        then();
+    }
+
     /// Hear of what the toolkit passes over: a window on its way down, by its
     /// handle, and none for anything else that a window has left the screen
     /// by, or come back to it. A Mac's is told of neither the Dock nor Cmd+H.
