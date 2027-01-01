@@ -318,6 +318,8 @@ jobs:
             echo
             echo 'The first time, Windows shows "Windows protected your PC": the exe is not code-signed. Click **More info**, then **Run anyway**. It asks once.'
             echo
+            echo '**On a Mac** (Apple silicon, macOS 15 or newer): open `hurricane-party-mac.dmg` and drag hurricane-party onto Applications. That file is added below a while after the other two, once Apple has checked it. To update, quit the player first, and choose Replace.'
+            echo
             echo '**On Linux** (Ubuntu 24.04 or newer, 64-bit PC): close the player if it is running (closing its library is not enough) and delete an older `hurricane-party-linux.deb` if you have one. Download this one, open a terminal in that folder, and run `sudo apt install ./hurricane-party-linux.deb`. Then start it from the app grid.'
           } > notes.md
           gh release create "$GITHUB_REF_NAME" hurricane-party-windows.zip linux/hurricane-party-linux.deb \

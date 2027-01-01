@@ -8,7 +8,7 @@ Offline-first media library and player. Save YouTube playlists, videos, and MP3s
 so they're watchable when the internet is down during a hurricane. Classic Winamp-style
 skinnable windows that magnetize to each other.
 
-Windows-first. Tauri v2 + Svelte 5 + Vite. SQLite. yt-dlp, ffmpeg, and deno as sidecars.
+Windows, Mac and Linux. Tauri v2 + Svelte 5 + Vite. SQLite. yt-dlp, ffmpeg, and deno as sidecars.
 
 **Personal tool, not a product.** Built for one engineer riding out hurricane season.
 
@@ -98,7 +98,7 @@ plays downloads with it and removes it again. Pushing a `v*` tag runs it too and
 the result as a Release with the stable asset names the download page links to (#66). The
 `mac-dmg` workflow packs the Mac's `.dmg` and uses it on two versions of macOS (D286). That
 one is for trying, and macOS stops it at its first start; the one people get is signed on
-the owner's Mac (D285), and there is none yet.
+the owner's Mac (D285), and the first lines of `tools/build-dmg.sh` say how.
 
 ## Commands
 
@@ -169,7 +169,7 @@ the two remaining Claude Code commands, are in `CLAUDE.md`.
 | `skins/purricane/` | The skin the Purricane theme wears, laid out from the designer's screens (D132) |
 | `docs/` | Specs. `decisions.md` wins over everything |
 | `design/screens/` | Claude Design prototypes. **Visual reference only** — the prototype is not the spec |
-| `tools/` | Prerequisite check, sidecar fetch, dev launcher, git hooks, control-pipe and viz harnesses, screenshot and real-input helpers, the Eyewall sheet generator, a test `.wsz` maker, icon background remover, companion sheet packer, the Linux package and its test |
+| `tools/` | Prerequisite check, sidecar fetch, dev launcher, git hooks, control-pipe and viz harnesses, screenshot and real-input helpers, the Eyewall sheet generator, a test `.wsz` maker, icon background remover, companion sheet packer, the Linux and Mac packages and their tests |
 | `design/icon/` | The capybara. Icon source and README art |
 | `.github/` | CI, the on-demand release build, issue and PR templates |
 | `.claude/` | Claude Code skills, hooks, and agents for the workflow in `CLAUDE.md` |
@@ -205,6 +205,7 @@ exported one from a browser (D113). On Linux it is
 | v1.6 | **Done 2026-12-26.** **Linux.** `hurricane-party-linux.deb`, beside the Windows zip, puts the player on Ubuntu 24.04 or newer: the same windows that snap together, the same skins and library (D181, D182, D239), and the companions (D241). Where a stack of windows is too tall for the screen, the playlist gives up some height so they all fit (D242, D243). On both systems: dropdowns are drawn in the theme's own colours (D240); **Open your companions folder** in Settings; and the library's header shows the exact version (D237). On Windows, companions stay sharp at 2x on a scaled screen (D238), and one whose window was minimised and then closed comes back |
 | v1.6.1 | **Done 2026-12-26.** Docked windows stay together. Rolling up a window brings up what it would have left hanging, such as Main docked low beside a long playlist, and unrolling puts everything back where it was (D245). On Linux, windows docked side by side fit the screen at 2x, all but three in a row on one under 1650 pixels across: the playlist gets shorter or narrower, the windows beside it move up if they have to, and 1x gives it back until you close the player (D244) |
 | v1.6.2 | **Done 2026-12-29.** On Windows, Main, the equalizer and the playlist are whole at any **Text size** (Settings, Accessibility), where one over 100 % cut off their right and bottom edges, the close button among them (D275). On both systems: a video with no sound is not marked unreadable (D270); a video on a drive that came back under another letter plays when you ask for it again; a file that won't open is looked for first, and only one that has gone is offered for removal (D259); a new playlist is named in a box of the app's own (D271); the `._` files a Mac leaves on a flash drive are not taken for tracks (D265); and two drives that trade letters keep their own tracks, when the library has the same folder on each (D272) |
+| v1.7 | **Done 2027-01-01.** **Mac.** `hurricane-party-mac.dmg`, signed, and checked by Apple for malware, puts the player on a Mac with Apple silicon and macOS 15 or newer: the same windows that snap together, the same skins and library, the downloads, and the companions (D246 to D286). It has a menu bar there, with Cmd+M and Cmd+W for the classic windows too (D276), takes the media keys (D260), and downloads the best video that Mac can show (D263). On all three systems: the EQ and PL buttons of Purricane and of classic skins are lit from the start (D281); words that only just miss fitting on a skin are squeezed and no longer cut off (D278); the rolled-up Main scrolls a title when it does not fit, whatever its length (D284); Backspace takes a track out of a list, as Delete does (D279); and Play / Pause in the menu by the clock works however often the library was hidden (D276) |
 
 The canonical milestone table is in `docs/decisions.md` (D27).
 

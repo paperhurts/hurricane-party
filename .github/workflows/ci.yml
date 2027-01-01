@@ -1,8 +1,7 @@
-# Gates on every pull request and on main. Windows and Linux (under XWayland,
-# D181, D239) both ship, and each has a job that gates every crate. macOS is
-# being ported (#187) and ships nothing yet; its job is there so a change made
-# on either of the others cannot break it unseen (D255). The frontend is the
-# same on all of them, so only Windows checks it.
+# Gates on every pull request and on main. Windows, Linux (under XWayland,
+# D181, D239) and macOS (D285) all ship, and each has a job that gates every
+# crate, so a change made on one cannot break another unseen (D255). The
+# frontend is the same on all of them, so only Windows checks it.
 #
 # These are exactly the gates /land runs locally, and they agree by construction:
 # warnings are errors through [lints] in each Cargo.toml, and the compiler is
