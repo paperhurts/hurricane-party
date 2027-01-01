@@ -281,7 +281,7 @@ fn open(app: &AppHandle) {
             eprintln!("one player: already running, and brought to the front");
             std::process::exit(0);
         }
-        Turn::StillThere => leave(ALREADY, 0),
+        Turn::StillThere => leave(&already(std::env::consts::OS), 0),
     }
 
     let path = dir.join(DATABASE);
@@ -300,10 +300,25 @@ fn leave(why: &str, code: i32) -> ! {
     std::process::exit(code)
 }
 
-const ALREADY: &str = "hurricane-party is already running, but it did not come to the front when \
-    it was asked.\n\nLook for it on the taskbar, or in the notification area. If you have just \
-    closed it, give it a moment and start it again.\n\nIf it is nowhere to be found, or does not \
-    respond, end it in Task Manager, or sign out and in again. Then start it again.";
+/// Where to look for the one that is running, and how to end it, by the names
+/// they have on a Mac (D277) and on Windows.
+fn already(os: &str) -> String {
+    let (look, end) = match os {
+        "macos" => (
+            "in the Dock, or for its icon in the menu bar",
+            "press Option-Command-Esc, pick hurricane-party and click Force Quit",
+        ),
+        _ => (
+            "on the taskbar, or in the notification area",
+            "end it in Task Manager, or sign out and in again",
+        ),
+    };
+    format!(
+        "hurricane-party is already running, but it did not come to the front when it was \
+         asked.\n\nLook for it {look}. If you have just closed it, give it a moment and start it \
+         again.\n\nIf it is nowhere to be found, or does not respond, {end}. Then start it again."
+    )
+}
 
 fn no_folder(dir: Option<&Path>, e: &str) -> String {
     let which = match dir {
@@ -590,6 +605,19 @@ mod tests {
         assert_eq!(did.take(), ["front"]);
         assert!(front_first(|| front(true), rest));
         assert_eq!(did.take(), ["front", "rest", "front"]);
+    }
+
+    /// Each system's own names, or a person is sent to look for what is not
+    /// there (D277).
+    #[test]
+    fn a_player_that_will_not_come_forward_is_looked_for_where_the_system_has_it() {
+        let (mac, windows) = (already("macos"), already("windows"));
+        assert!(mac.contains("Dock") && mac.contains("Force Quit"), "{mac}");
+        for theirs in ["taskbar", "notification area", "Task Manager", "  "] {
+            assert!(!mac.contains(theirs), "{mac}");
+        }
+        assert!(windows.contains("on the taskbar") && windows.contains("Task Manager"));
+        assert!(!windows.contains("  "), "{windows}");
     }
 
     #[test]

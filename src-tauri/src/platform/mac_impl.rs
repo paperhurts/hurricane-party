@@ -23,13 +23,14 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSNormalWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSNormalWindowLevel,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayIsAsleep, CGError, CGGetActiveDisplayList,
     CGMainDisplayID,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 use super::stub::StubPlatform;
 use super::{
@@ -49,6 +50,11 @@ mod strip;
 mod tree;
 
 pub struct MacPlatform;
+
+/// The window of this app that has the keyboard. None off the main thread.
+fn key_window() -> Option<Retained<NSWindow>> {
+    NSApplication::sharedApplication(MainThreadMarker::new()?).keyWindow()
+}
 
 /// `(x, y, w, h)` in points, from the top left of the first display.
 type Frame = (i32, i32, u32, u32);
@@ -334,6 +340,46 @@ impl WindowPlatform for MacPlatform {
     fn show_minimized_no_activate(&self, w: NativeWindow) {
         strip::asked(w);
         later(w, "a minimise", |w| w.miniaturize(None));
+    }
+
+    /// An alert, which AppKit runs before the app has started as well as
+    /// after. Its first paragraph is the bold line.
+    fn message_box(&self, text: &str, wrong: bool) {
+        let Some(main) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(main);
+        // tao says so when the loop starts, and it has not: until then a
+        // program that is not in a bundle may show nothing.
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        let (what, rest) = text.split_once("\n\n").unwrap_or((text, ""));
+        let alert = NSAlert::new(main);
+        alert.setAlertStyle(if wrong {
+            NSAlertStyle::Critical
+        } else {
+            NSAlertStyle::Informational
+        });
+        alert.setMessageText(&NSString::from_str(what));
+        alert.setInformativeText(&NSString::from_str(rest));
+        alert.runModal();
+    }
+
+    fn menu_bar(&self) -> bool {
+        true
+    }
+
+    fn close_front(&self) {
+        if let Some(w) = key_window() {
+            w.performClose(None);
+        }
+    }
+
+    /// Asked only where no page has the keyboard, so any window that has it is
+    /// one of AppKit's.
+    fn panel_in_front(&self) -> bool {
+        key_window().is_some()
     }
 
     /// Queued, so that it keeps its place among the raises and restores asked

@@ -162,6 +162,23 @@ pub trait WindowPlatform: Send + Sync {
     /// Where there is no box, the log has had it already.
     fn message_box(&self, _text: &str, _wrong: bool) {}
 
+    /// Whether the system has one menu bar, the app's and not a window's: a
+    /// Mac (D276). Elsewhere Tauri hangs a menu in every window, so none is
+    /// made.
+    fn menu_bar(&self) -> bool {
+        false
+    }
+
+    /// Ask whatever has the keyboard to close as its own close button would,
+    /// for a window that is not a page's: a Mac's About panel (D276).
+    fn close_front(&self) {}
+
+    /// Whether the keyboard is with a window of the app's that the system made
+    /// and no page: that panel, or a file dialog (D276).
+    fn panel_in_front(&self) -> bool {
+        false
+    }
+
     /// D257: a window is about to be minimised. With Stage Manager on, a Mac
     /// never calls it minimised, so there `is_minimized` has to know which
     /// one to look for.
@@ -890,6 +907,8 @@ mod tests {
     #[test]
     fn a_macs_questions_are_answered_as_before() {
         let p = super::platform();
+        assert!(!p.menu_bar());
+        assert!(!p.panel_in_front());
         assert!(!p.counts_in_points());
         assert!(!p.follow_pointer(Box::new(|_| {})));
         assert!(p.hidden_roots());

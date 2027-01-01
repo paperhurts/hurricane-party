@@ -99,7 +99,7 @@ An M1 MacBook Air (2020) on macOS 26.6.2, its own 2x panel at 1680×1050 points 
 - **Sound: a pass, by ear**, on the spike's own tones, with seeks, the EQ and the play key. What was playing goes on after sleep. Real music and video were not tried.
 - **In Mission Control the player is hidden while it is rolled up**, and shows when it is not. That is macOS's rule for a window above the normal level, unless the window says otherwise (`NSWindowCollectionBehaviorTransient`). The owner is content with it (D249).
 - **A minimised player comes back up by itself when the display goes to sleep.** Two times in two. The watchdog (D57, D62) took the sleeping display for a lost one and rescued the player. With the player up, the same mistake moved nothing. It is the fifth rule over again: neither a changed work area nor a display asleep is a changed display.
-- **The chrome is sharp, but not in its own face.** No font ships with the app (`theme.md`), Iosevka is not on this Mac, and the face that stands in for it is wider: *STOP* on Main is cut short. Any computer without Iosevka has a stand-in, so this is not a Mac's alone.
+- **The chrome is sharp, but not in its own face.** No font ships with the app (`theme.md`), Iosevka is not on this Mac, and the face that stands in for it is wider: *STOP* on Main is cut short. Any computer without Iosevka has a stand-in, so this is not a Mac's alone. Since D278 it is squeezed to fit, as PLAY and PAUSE were.
 
 **The verdict. Go: the bond model holds on a real Mac, and the port is the five rules, not a reduced app.**
 
@@ -124,8 +124,8 @@ And with them:
 - **Every call to macOS's window code goes through one helper that runs it on the app's main thread.** Nothing may wait for that helper while it holds the engine's lock, or the app can lock up (D54's rule, on a Mac).
 - **Take the first click (measured)**: `accept_first_mouse` on every classic window.
 - **Opening the app again, or its Dock icon**, has to do what a second start does elsewhere (D217): bring the player up, the library too.
-- **A menu of our own.** Tauri's default one has Close and Minimise items that only beep on a window with no title bar. The Edit items have to stay, or paste stops working in the text boxes.
-- **`Playlist.svelte` takes Delete and not Backspace**, which is what a Mac's delete key sends.
+- **A menu of our own.** Tauri's default one has Close and Minimise items that only beep on a window with no title bar. The Edit items have to stay, or paste stops working in the text boxes. Built (D276).
+- **`Playlist.svelte` takes Delete and not Backspace**, which is what a Mac's delete key sends. Built: it takes both, on every system (D279).
 
 ### Sound, video and the page
 

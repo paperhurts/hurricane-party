@@ -389,6 +389,8 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    // With one of these held it is a shortcut, and the menu's or the system's.
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     const items = queue.items;
     if (items.length === 0) return;
     const i = items.findIndex(isPicked);
@@ -400,9 +402,10 @@
     } else if (e.key === "Enter" && selectedItem) {
       e.preventDefault();
       play(selectedItem);
-    } else if (e.key === "Delete") {
+    } else if (e.key === "Delete" || e.key === "Backspace") {
+      // A Mac's delete key says Backspace (D279). Held down it is one press.
       e.preventDefault();
-      remove();
+      if (!e.repeat) remove();
     }
   }
 </script>

@@ -807,7 +807,7 @@
           {#if centreBy === "radar"}
             <Dropdown
               label="Radar"
-              title="The NWS radar nearest you. Only its name is kept, on this PC"
+              title="The NWS radar nearest you. Only its name is kept, on this computer"
               choices={siteChoices(radarSites, "Pick…")}
               value={radar?.centre?.site ?? ""}
               onpick={setRadar}
@@ -819,7 +819,7 @@
               placeholder="ZIP code"
               inputmode="numeric"
               maxlength="10"
-              title="The loop centres on your ZIP code, the rings are distance from you, and the alerts are the ones for where you are. It is kept only on this PC, and leaves it only as the point the Weather Service is asked for the radar and the alerts at"
+              title="The loop centres on your ZIP code, the rings are distance from you, and the alerts are the ones for where you are. It is kept only on this computer, and leaves it only as the point the Weather Service is asked for the radar and the alerts at"
               value={radar?.centre?.zip ?? ""}
               onchange={(e) => setZip(e.currentTarget.value)}
               onkeydown={(e) => {

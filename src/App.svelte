@@ -16,6 +16,7 @@
   import { againAsk, againLine, onItsWay } from "./lib/again";
   import { deleteAsk, deleteTip, listedBelow, removedLine } from "./lib/deleting";
   import { between, placeFor, type Place } from "./lib/rows";
+  import { findKey } from "./lib/keys";
   import { firstPresses } from "./lib/press";
   import { draftOf, fold, nameFor, ruleFromFind, ruleOf, sayRule, type Draft, type Rule } from "./lib/smart";
   // The build's own number, for the header (D237).
@@ -1154,6 +1155,7 @@
       title: "Delete playlist",
       kind: "warning",
       okLabel: "Delete playlist",
+      cancelLabel: "Keep",
     });
     if (!yes) return;
     try {
@@ -1889,7 +1891,7 @@
       if (!menu && !e.defaultPrevented) selected = [];
     }
     // Ctrl+F is where anyone looks for find (D121).
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+    if (findKey(e)) {
       e.preventDefault();
       searchEl?.focus();
       searchEl?.select();
