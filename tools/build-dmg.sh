@@ -13,9 +13,11 @@
 #
 #   xcrun notarytool store-credentials NOTARY --team-id TEAM
 #
-# Neither goes in the repo. What comes out is in src-tauri/target/release, in
-# dmg for trying and in dmg-signed for people: a build for trying leaves alone
-# what is waiting for Apple. Then tools/test-dmg.py, with the path of the file.
+# Neither goes in the repo. Keep the Mac unlocked: macOS lets nobody read that
+# sign-in while the screen is locked. What comes out is in
+# src-tauri/target/release, in dmg for trying and in dmg-signed for people: a
+# build for trying leaves alone what is waiting for Apple. Then
+# tools/test-dmg.py, with the path of the file.
 #
 # Not Tauri's own .dmg, and not its signing. That signs deno over, without the
 # right to make code as it runs, and deno then dies at its start; it leaves
@@ -58,6 +60,8 @@ build() {
     changes=$(git status --porcelain)
     [ -z "$changes" ] || { echo "there are changes here that are not committed" >&2; exit 1; }
   fi
+  # First of all, so a build that fails leaves no older file to be taken for it.
+  rm -rf "$out"
   echo "building $(git describe --tags --always --dirty)"
   # Rust writes into a program where each file of its source was, and here that
   # is somebody's home folder.
@@ -69,7 +73,6 @@ build() {
   MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw "$made/Contents/Info.plist") \
     cargo build --release --locked --manifest-path crates/hp-companion/Cargo.toml
 
-  rm -rf "$out"
   mkdir -p "$out"
   ditto "$made" "$app"
   res="$app/Contents/Resources"
@@ -137,6 +140,14 @@ pack() {
   mv "$out/new.dmg" "$dmg"
 }
 
+# notarytool gave up. With the screen locked it says that the sign-in is not in
+# the keychain, as if it had never been stored.
+stuck() {
+  echo "If that says no password was found for $notary, the Mac is most likely locked." >&2
+  echo "Unlock it, then: tools/build-dmg.sh --resume $team $notary" >&2
+  exit 1
+}
+
 # seen SENT STAPLED: have Apple look through SENT, and fix its word of it to
 # STAPLED, which then opens on a Mac with no internet. Mostly minutes, and now
 # and then days, so what Apple calls it is kept for --resume: the same thing
@@ -145,12 +156,15 @@ seen() {
   if xcrun stapler staple "$2" > /dev/null 2>&1; then return; fi
   if [ ! -s "$1.id" ]; then
     echo "sending $(basename "$1") to Apple"
-    xcrun notarytool submit "$1" --keychain-profile "$notary" --output-format json > "$1.json"
+    xcrun notarytool submit "$1" --keychain-profile "$notary" --output-format json > "$1.json" || stuck
     plutil -extract id raw -o "$1.id" "$1.json"
   fi
   id=$(cat "$1.id")
   xcrun notarytool wait "$id" --keychain-profile "$notary" --timeout 1h || true
-  xcrun notarytool info "$id" --keychain-profile "$notary" --output-format json > "$1.json"
+  # Asked for again before Apple is asked how it went: the word itself can be
+  # had without the sign-in, and the Mac may have locked itself meanwhile.
+  if xcrun stapler staple "$2" > /dev/null 2>&1; then return; fi
+  xcrun notarytool info "$id" --keychain-profile "$notary" --output-format json > "$1.json" || stuck
   case $(plutil -extract status raw "$1.json") in
   Accepted) xcrun stapler staple "$2" ;;
   "In Progress")
