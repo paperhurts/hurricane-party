@@ -1155,17 +1155,14 @@ fn wm_close(app: AppHandle, label: String) {
 /// and lights the button by that.
 #[tauri::command]
 fn wm_toggle_visible(app: AppHandle, label: String) {
-    if let Some(win) = app.get_webview_window(&label) {
-        menus::switch(&app, &label, !win.is_visible().unwrap_or(false));
-    }
+    menus::switch(&app, &label, !menus::switched_on(&label));
 }
 
-/// What those buttons show at mount, before any switch is told of.
+/// What those buttons show at mount, before any switch is told of. Not whether
+/// the window is on the screen: at launch none is yet (D281).
 #[tauri::command]
-fn wm_visible(app: AppHandle, label: String) -> bool {
-    app.get_webview_window(&label)
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false)
+fn wm_switched_on(label: String) -> bool {
+    menus::switched_on(&label)
 }
 
 /// Which store the jar in use was read from, or "" when it was picked as a
@@ -2455,7 +2452,7 @@ pub fn run() {
             wm_minimize,
             wm_close,
             wm_toggle_visible,
-            wm_visible,
+            wm_switched_on,
             cookie_browsers,
             export_cookies_from_browser,
             get_cookies_file,
