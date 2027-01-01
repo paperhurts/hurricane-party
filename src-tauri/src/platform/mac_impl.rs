@@ -533,6 +533,14 @@ impl WindowPlatform for MacPlatform {
         ytdlp_folder().map(|dir| dir.join(YTDLP))
     }
 
+    fn companion_folder(&self, beside: &Path) -> PathBuf {
+        beside.with_file_name("Helpers")
+    }
+
+    fn packs_folder(&self, beside: &Path) -> PathBuf {
+        beside.with_file_name("Resources")
+    }
+
     fn cannot_show(&self) -> &'static [&'static str] {
         no_picture_for(decodes_av1())
     }

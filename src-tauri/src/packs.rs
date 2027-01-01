@@ -1,5 +1,5 @@
 //! Companion packs a person brought in (#208, D162): where they live, how one
-//! comes in, and what they are called. The companions that ship beside the
+//! comes in, and what they are called. The companions that ship with the
 //! player, Cap'n Capy and Wee Man (D164), are not these; `shipped` lists them,
 //! and their ids are never an imported pack's.
 //!
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 /// The id of the companion that ships first, and finds his own pack.
 pub const CAPTAIN: &str = "captain";
-/// Every companion that ships beside the player, in the picker's order:
+/// Every companion that ships with the player, in the picker's order:
 /// Cap'n Capy (#192), Wee Man (D164), then Señor Bones (D176). No imported
 /// pack takes their ids.
 pub const SHIPPED: [&str; 3] = [CAPTAIN, "wee-man", "senor-bones"];
@@ -179,7 +179,7 @@ pub fn import(src: &Path, dir: &Path) -> Result<String, String> {
 
 /// Take an installed pack out again (a refused one, or one a person removes,
 /// #223). The companions that ship are never removed: no import takes their
-/// ids, and they live beside the player, not here.
+/// ids, and they live with the player's own files, not here.
 pub fn remove(dir: &Path, id: &str) -> Result<(), String> {
     if SHIPPED.contains(&id) {
         return Err("that companion ships with the app and stays".into());
