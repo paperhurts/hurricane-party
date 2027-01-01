@@ -36,6 +36,7 @@
   import Kaleidoscope from "./Kaleidoscope.svelte";
   import { untrack } from "svelte";
   import { AudioGraph, clampVolume } from "../lib/audio";
+  import { scrolls } from "../lib/fitline";
   import { sourceFromAnalyser, VizCapture, type Demand } from "../lib/vizstream";
   import { loadEq, type EqState } from "../lib/eq";
   import { kaleidoscopeFor, rampWorn, viscolor, visualizerFor } from "../lib/theme";
@@ -185,8 +186,30 @@
   // picture beside them read this, never `error` itself.
   let wrong = $derived(stripSays(error, !!remote));
   // Scroll only when there is something to scroll and something happening.
-  // The shade's line is narrower: three buttons and the clock share it.
-  let shadeMarquee = $derived(uiPlaying && title.length > 28);
+  // The shade's line is narrower: three buttons and the clock share it. So it
+  // is measured (D283), as the other lines are (D278), and again when the room
+  // changes: the clock grows a digit, the radar's age comes and goes.
+  let shadeLine = $state<HTMLElement>();
+  let shadeName = $state<HTMLElement>();
+  let shadeOver = $state(false);
+  let shadeMarquee = $derived(uiPlaying && shadeOver);
+  /** The title `shadeOver` is about. */
+  let shadeSaid = "";
+  $effect(() => {
+    const said = title;
+    const line = shadeLine;
+    const name = shadeName;
+    if (!line || !name) return;
+    // It says the size it finds as well as each new one, so this is the first
+    // measurement too.
+    const watch = new ResizeObserver(() => {
+      const already = shadeOver && shadeSaid === said;
+      shadeOver = scrolls(name.getBoundingClientRect().width, line.getBoundingClientRect().width, already);
+      shadeSaid = said;
+    });
+    watch.observe(line);
+    return () => watch.disconnect();
+  });
   // A control in the title strip: neither a drag nor a double-tap (Classic).
   const eat = (e: Event) => e.stopPropagation();
 
@@ -825,15 +848,15 @@
     >
     <button class="sb" onpointerdown={eat} onclick={() => step(1)} title="Next">▶▶</button>
     <span class="sep"></span>
-    <span class="stext" class:err={!!wrong}>
+    <span class="stext" class:err={!!wrong} bind:this={shadeLine}>
       {#if wrong}
         {wrong}
       {:else if shadeMarquee}
         <span class="scroll" style:animation-duration="{title.length * 0.35}s">
-          {title}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;{title}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;
+          <span bind:this={shadeName}>{title}</span>&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;{title}&nbsp;&nbsp;&nbsp;///&nbsp;&nbsp;&nbsp;
         </span>
       {:else}
-        {title}
+        <span bind:this={shadeName}>{title}</span>
       {/if}
     </span>
     {#if radarSaid}

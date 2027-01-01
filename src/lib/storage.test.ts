@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   audioShare,
   estimate,
+  GB as COUNTED,
+  megabytes,
   meter,
   pressure,
   sayAudio,
@@ -22,7 +24,17 @@ const status = (over: Partial<StorageStatus> = {}): StorageStatus => ({
   ...over,
 });
 
-describe("sizes read the way Explorer shows them (#162)", () => {
+describe("sizes read the way the file manager shows them (#162, D282)", () => {
+  it("counts in 1024s, and on a Mac in 1000s, as its Finder does", () => {
+    expect(COUNTED).toBe(GB); // these tests run where Explorer's count is
+    const film = 8_178_892;
+    expect([size(film), size(film, 1000)]).toEqual(["7.8 MB", "8.2 MB"]);
+    expect([megabytes(film), megabytes(film, 1000)]).toEqual(["7.8 MB", "8.2 MB"]);
+    expect(size(250e9, 1000)).toBe("250 GB");
+    expect(size(999, 1000)).toBe("999 bytes");
+    expect(megabytes(null)).toBe("—");
+  });
+
   it("picks the unit and keeps one decimal below a hundred", () => {
     expect(size(512)).toBe("512 bytes");
     expect(size(812 * 1024 ** 2)).toBe("812 MB");

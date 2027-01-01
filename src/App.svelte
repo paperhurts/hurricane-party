@@ -8,7 +8,7 @@
   import { checkSkin, readyPicture } from "./lib/skins";
   import { reasonOf, type Refused, sayRefused, turns } from "./lib/wearing";
   import { alertsStale, issued, readout, type RadarStatus } from "./lib/radar";
-  import { estimate, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
+  import { estimate, GB, megabytes, meter, pressure, sayAudio, sayPressure, size, tipsOver, type StorageStatus } from "./lib/storage";
   import { endedId, isRepeat, nextRepeat, type Repeat, shuffled, startId, stepId } from "./lib/playorder";
   import { handedBack, rowSays, type TrackFile } from "./lib/player";
   import { onDrive, outRoots, sayOut } from "./lib/drives";
@@ -529,8 +529,6 @@
     queueItems = await invoke<MediaRow[]>("playlist_items", { id: queueFrom });
   }
 
-  const mb = (n: number | null) => (n == null ? "—" : (n / 1_048_576).toFixed(1) + " MB");
-
   function duration(s: number | null) {
     if (s == null) return "";
     return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
@@ -1003,7 +1001,7 @@
   });
 
   function editCeiling() {
-    ceilingGb = storage?.ceiling ? Math.round(storage.ceiling / 1024 ** 3) : null;
+    ceilingGb = storage?.ceiling ? Math.round(storage.ceiling / GB) : null;
     ceilingEditing = true;
   }
 
@@ -1011,11 +1009,11 @@
   async function saveCeiling() {
     const gb = ceilingGb != null && ceilingGb > 0 ? ceilingGb : null;
     try {
-      storage = await invoke<StorageStatus>("set_storage_ceiling", { bytes: gb == null ? null : Math.round(gb * 1024 ** 3) });
+      storage = await invoke<StorageStatus>("set_storage_ceiling", { bytes: gb == null ? null : Math.round(gb * GB) });
       ceilingEditing = false;
       notice = gb == null
         ? "No ceiling: the download drive's room is the limit, with a warning at 85% full."
-        : `The library's ceiling is ${size(gb * 1024 ** 3)}. Going past it warns, and never stops a download.`;
+        : `The library's ceiling is ${size(gb * GB)}. Going past it warns, and never stops a download.`;
     } catch (e) {
       error = String(e);
     }
@@ -2114,7 +2112,7 @@
             <span class="stage">{j.stage}</span>
             <span class="what">{j.title ?? j.url}</span>
             {#if j.status === "running" && j.bytes_total}
-              <span class="bytes">{mb(j.bytes_done)} / {mb(j.bytes_total)}</span>
+              <span class="bytes">{megabytes(j.bytes_done)} / {megabytes(j.bytes_total)}</span>
               {#if storage && tipsOver(storage, j.bytes_total - j.bytes_done)}
                 <!-- Bigger than the budget has room for: reported, not stopped (#162). -->
                 <span class="budget warn" title={sayPressure(pressure(storage, j.bytes_total - j.bytes_done)!, storage, j.bytes_total - j.bytes_done)}>over budget</span>
@@ -2435,7 +2433,7 @@
               >{mark.gone ? "Download again" : "Download again…"}</button>
             {/if}
           {/if}
-          <span class="meta">{duration(t.duration_s)} · {mb(t.filesize)}</span>
+          <span class="meta">{duration(t.duration_s)} · {megabytes(t.filesize)}</span>
           {#if selectedList == null}
             <!-- Pointerdowns inside stay inside, so the window-level
                  "click anywhere else closes the menu" does not close it
