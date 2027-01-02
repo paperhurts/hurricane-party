@@ -266,6 +266,7 @@ impl Captain {
                 beat,
                 zoom: scale as f32,
                 walk_px_per_sec: self.pack.walk_px_per_sec,
+                frames_per_beat: self.pack.state("dance").frames_per_beat,
                 seen,
             },
         );

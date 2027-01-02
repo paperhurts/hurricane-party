@@ -28,6 +28,10 @@ pub const MAX_FRAME_SIDE: u32 = 256;
 /// eleven frames and its moment once is twelve entries a pose, and 32 poses
 /// in a row are under 400 (D183).
 pub const MAX_FRAMES_PER_STATE: usize = 1024;
+/// A dance can show this many frames in a beat. At the shortest step he takes
+/// (`brain::STEP_RANGE`) each is still up for longer than a tick, so none is
+/// passed over.
+pub const MAX_FRAMES_PER_BEAT: u32 = 8;
 
 /// One cell, straight (not premultiplied) RGBA, top-down.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,13 +53,21 @@ pub struct State {
     /// The state a non-looping one hands over to when it ends.
     #[serde(default)]
     pub then: Option<String>,
-    /// `"beat"`: advance one frame per beat flag on the viz stream.
+    /// `"beat"`: advance on the beat flags of the viz stream.
     #[serde(default)]
     pub sync_to: Option<String>,
+    /// How many frames each beat plays. One is a pose held on every beat; more
+    /// is a move, played through between one beat and the next.
+    #[serde(default = "one")]
+    pub frames_per_beat: u32,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Deserialize)]
@@ -312,6 +324,15 @@ fn check_state(name: &str, s: &State) -> Result<(), String> {
         None | Some("beat") => {}
         Some(other) => return Err(format!("{name}: syncTo {other:?} is not \"beat\"")),
     }
+    if !(1..=MAX_FRAMES_PER_BEAT).contains(&s.frames_per_beat) {
+        return Err(format!(
+            "{name}: framesPerBeat {} is outside 1..={MAX_FRAMES_PER_BEAT}",
+            s.frames_per_beat
+        ));
+    }
+    if s.frames_per_beat > 1 && s.sync_to.is_none() {
+        return Err(format!("{name}: framesPerBeat needs syncTo \"beat\""));
+    }
     if let Some(then) = &s.then {
         if !STATES.contains(&then.as_str()) {
             return Err(format!("{name}: then {then:?} is not a state"));
@@ -459,6 +480,7 @@ pub(crate) mod tests {
         assert_eq!(p.anchor, (32, 63), "feet on the cell's bottom edge");
         assert_eq!(p.default_count, 1, "one captain, not a flock (#192)");
         assert_eq!(p.state("dance").sync_to.as_deref(), Some("beat"));
+        assert_eq!(p.state("dance").frames_per_beat, 1, "a pose a beat, unsaid");
         let idle = p.cell(p.state("idle").frames[0]);
         assert_eq!((idle.w, idle.h), (64, 64));
         assert_eq!(
@@ -758,6 +780,18 @@ pub(crate) mod tests {
             (r#""idle":{"frames":[0],"fps":4,"then":"explode"}"#, "then"),
             (r#""idle":{"frames":[0],"syncTo":"bar"}"#, "syncTo"),
             (r#""idle":{"frames":[0]}"#, "fps or syncTo"),
+            (
+                r#""idle":{"frames":[0],"syncTo":"beat","framesPerBeat":0}"#,
+                "framesPerBeat 0",
+            ),
+            (
+                r#""idle":{"frames":[0],"syncTo":"beat","framesPerBeat":9}"#,
+                "framesPerBeat 9",
+            ),
+            (
+                r#""idle":{"frames":[0],"fps":4,"framesPerBeat":4}"#,
+                "framesPerBeat needs syncTo",
+            ),
         ] {
             let e = Pack::parse(&manifest(states), &sheet(8, 1, 4)).unwrap_err();
             assert!(e.contains(why), "{states} -> {e}");

@@ -6,9 +6,10 @@
 //!
 //! - **idle** by default, with a walk now and then to somewhere else on the
 //!   ledge he is on, across a seam if two windows sit side by side.
-//! - **dance** while music plays: a frame per beat from the viz stream, and
+//! - **dance** while music plays: a step per beat from the viz stream, and
 //!   between beats the groove the last ones set, so a song with a soft kick
-//!   or none still gets him dancing (#222).
+//!   or none still gets him dancing (#222). A step is a pose, or in a pack
+//!   that says so a move of several, played through before the next beat.
 //! - **sleep** once nothing has played for a while; music wakes him.
 //! - **startle**: when the window under him moves, shades, hides or goes, or
 //!   the stretch he stands on stops being a ledge, he jumps and falls to the
@@ -53,6 +54,10 @@ pub const STEP_RANGE: (f32, f32) = (0.35, 0.9);
 /// A beat this soon after a step he took on his own is the same beat,
 /// arriving late: it moves his timing, not his feet, so he never steps twice.
 pub const SAME_BEAT: f32 = 0.2;
+/// A dance of whole moves (`framesPerBeat` over one) takes a beat for the next
+/// step only once this much of the move is done. One sooner is between the
+/// beats, a double kick, and would cut every move in half.
+pub const MOVE_DONE: f32 = 2.0 / 3.0;
 /// The gaps between beats a groove is taken from, the newest this many.
 const GAPS: usize = 8;
 /// A gap outside this is a break or a stutter, not a tempo.
@@ -171,6 +176,8 @@ pub struct World<'a> {
     pub zoom: f32,
     /// The pack's walking speed at 1x.
     pub walk_px_per_sec: f32,
+    /// The frames the pack's dance plays in each beat.
+    pub frames_per_beat: u32,
     /// What the OS says about the window he is on, as `perch` asked it.
     pub seen: Seen,
 }
@@ -183,10 +190,15 @@ pub struct Brain {
     since: Moment,
     clock: Moment,
     quiet_since: Option<Moment>,
-    /// Steps danced, which is the dance frame; when the last was taken; when
-    /// the player last found a beat; the gaps between its latest beats.
+    /// Steps danced, one a beat, which is the dance frame; when the last was
+    /// taken, or timed again by a late beat; what it takes from then on; how
+    /// much of its move was done by then, which is only ever more than none
+    /// after a late beat; when the player last found a beat; the gaps between
+    /// its latest beats.
     steps: u32,
     last_step: Moment,
+    step_for: f32,
+    step_from: f32,
     last_beat: Moment,
     gaps: Vec<f32>,
     /// `None` on a floor or in the air.
@@ -224,6 +236,8 @@ impl Brain {
             quiet_since: Some(0.0),
             steps: 0,
             last_step: 0.0,
+            step_for: GROOVE,
+            step_from: 0.0,
             last_beat: Moment::NEG_INFINITY,
             gaps: Vec::new(),
             under: None,
@@ -358,7 +372,7 @@ impl Brain {
     pub fn step(&mut self, dt: f32, w: &World) {
         self.clock += Moment::from(dt);
         if w.beat {
-            self.heard_beat();
+            self.heard_beat(w.frames_per_beat > 1);
         }
         if w.playing {
             self.quiet_since = None;
@@ -438,7 +452,7 @@ impl Brain {
                     self.keep_groove();
                 } else {
                     self.set(Mode::Dance);
-                    self.last_step = self.clock;
+                    self.time_step(0.0);
                 }
             }
             Mode::Dance => {
@@ -478,8 +492,11 @@ impl Brain {
             Mode::Pet { .. } => ("pet", timed(pack, "pet", self.clock - self.since)),
             Mode::Carry => ("carry", timed(pack, "carry", self.clock - self.since)),
             Mode::Dance => {
-                let d = &pack.state("dance").frames;
-                ("dance", d[self.steps as usize % d.len()])
+                let d = pack.state("dance");
+                let n = d.frames_per_beat as usize;
+                let into = ((self.step_done() * n as f32) as usize).min(n - 1);
+                let at = self.steps as usize * n + into;
+                ("dance", d.frames[at % d.frames.len()])
             }
             // Minimised he is not drawn; idle is a frame every pack has.
             Mode::Idle { .. } | Mode::Minimised { .. } => ("idle", timed(pack, "idle", self.clock)),
@@ -503,9 +520,24 @@ impl Brain {
         self.since = self.clock;
     }
 
+    /// How much of the step he is in is done, 0 to 1: where in its move he is.
+    fn step_done(&self) -> f32 {
+        let since = self.ago(self.last_step) / self.step_for;
+        (self.step_from + (1.0 - self.step_from) * since).clamp(0.0, 1.0)
+    }
+
+    /// The step he is in goes on from now, at the groove as it is, with `done`
+    /// of its move behind him.
+    fn time_step(&mut self, done: f32) {
+        self.last_step = self.clock;
+        self.step_for = self.groove();
+        self.step_from = done;
+    }
+
     /// A beat from the player: a step, unless he has just taken this one on
-    /// his own, and a gap for the groove.
-    fn heard_beat(&mut self) {
+    /// his own, and a gap for the groove. In a dance of whole `moves` a beat
+    /// in the middle of one leaves it to play out.
+    fn heard_beat(&mut self, moves: bool) {
         let gap = self.ago(self.last_beat);
         if (GAP_RANGE.0..=GAP_RANGE.1).contains(&gap) {
             if self.gaps.len() == GAPS {
@@ -514,22 +546,26 @@ impl Brain {
             self.gaps.push(gap);
         }
         self.last_beat = self.clock;
-        if self.ago(self.last_step) >= SAME_BEAT {
+        let done = self.step_done();
+        if self.ago(self.last_step) < SAME_BEAT {
+            self.time_step(done);
+        } else if !moves || done >= MOVE_DONE {
             self.steps = self.steps.wrapping_add(1);
+            self.time_step(0.0);
         }
-        self.last_step = self.clock;
     }
 
     /// Dancing with no beat due yet: a step of his own when the groove says
     /// one is. Timed from where the step belonged, not the tick that noticed,
     /// so the groove does not drift.
     fn keep_groove(&mut self) {
-        let every = self.groove();
+        let every = self.step_for;
         if self.ago(self.last_step) >= every {
+            let due = self.last_step + Moment::from(every);
             self.steps = self.steps.wrapping_add(1);
-            self.last_step += Moment::from(every);
-            if self.ago(self.last_step) >= every {
-                self.last_step = self.clock;
+            self.time_step(0.0);
+            if self.ago(due) < self.step_for {
+                self.last_step = due;
             }
         }
     }
@@ -791,6 +827,7 @@ mod tests {
                     beat,
                     zoom: 1.0,
                     walk_px_per_sec: 24.0,
+                    frames_per_beat: 1,
                     seen: self.seen,
                 };
                 self.brain.step(dt, &w);
@@ -958,6 +995,104 @@ mod tests {
         t.playing = true;
         t.run(3.0, Some(0.21));
         assert!(t.brain.groove() >= STEP_RANGE.0, "{}", t.brain.groove());
+    }
+
+    /// The captain's pack with a dance of 24 frames, four to a beat.
+    fn moves() -> Pack {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skins/companions/captain");
+        let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
+        let mut m: serde_json::Value = serde_json::from_slice(&read("companion.json")).unwrap();
+        m["states"]["dance"] = serde_json::json!({
+            "frames": (0..24).collect::<Vec<u32>>(), "syncTo": "beat", "framesPerBeat": 4
+        });
+        Pack::parse(&m.to_string(), &read("sheet.png")).unwrap()
+    }
+
+    /// Dance to these beats, in seconds from the start, and say every frame
+    /// he shows, each once for as long as it is up, and when it came.
+    fn danced(beats: &[f32], secs: f32) -> Vec<(f32, u32)> {
+        let pack = moves();
+        let mut s = Sim::new(one_window());
+        let ls = ledges(&s.layout, &s.work, B);
+        let (dt, mut t, mut shown) = (1.0 / 30.0, 0.0, Vec::new());
+        while t < secs {
+            let beat = beats.iter().any(|&b| b >= t && b < t + dt);
+            t += dt;
+            let w = World {
+                layout: &s.layout,
+                ledges: &ls,
+                playing: true,
+                beat,
+                zoom: 1.0,
+                walk_px_per_sec: 24.0,
+                frames_per_beat: 4,
+                seen: Seen::default(),
+            };
+            s.brain.step(dt, &w);
+            let p = s.brain.pose(&pack);
+            if p.state == "dance" && shown.last().is_none_or(|&(_, c)| c != p.cell) {
+                shown.push((t, p.cell));
+            }
+        }
+        shown
+    }
+
+    /// How many frames he went on by each time, which is 1 when he misses none
+    /// and 23 when he goes back one.
+    fn strides(shown: &[(f32, u32)]) -> Vec<u32> {
+        shown
+            .windows(2)
+            .map(|p| (p[1].1 + 24 - p[0].1) % 24)
+            .collect()
+    }
+
+    #[test]
+    fn a_dance_of_moves_plays_every_frame_and_starts_each_move_on_the_beat() {
+        let beats: Vec<f32> = (0..40).map(|i| i as f32 * 0.5).collect();
+        let shown = danced(&beats, 20.0);
+        // The first two seconds are him finding the tempo.
+        let settled: Vec<_> = shown.into_iter().filter(|&(t, _)| t > 2.0).collect();
+        assert!(strides(&settled).iter().all(|&n| n == 1), "{settled:?}");
+        assert!(
+            (140..=148).contains(&settled.len()),
+            "four a beat, two beats a second: {}",
+            settled.len()
+        );
+        for (t, cell) in settled.iter().filter(|(_, c)| c % 4 == 0) {
+            let off = (t * 2.0 - (t * 2.0).round()).abs() / 2.0;
+            assert!(
+                off < 0.07,
+                "frame {cell} begins a move, {off} s off the beat"
+            );
+        }
+    }
+
+    #[test]
+    fn a_move_plays_through_with_no_beat_to_find() {
+        let shown = danced(&[], 10.0);
+        assert!(strides(&shown).iter().all(|&n| n == 1), "{shown:?}");
+        let expect = 4.0 * 10.0 / GROOVE;
+        assert!((shown.len() as f32 - expect).abs() < 4.0, "{}", shown.len());
+    }
+
+    #[test]
+    fn a_kick_between_the_beats_does_not_cut_a_move_short() {
+        // Two kicks to a beat: at a pose a beat he takes both, and a move
+        // would be dropped half way each time.
+        let beats: Vec<f32> = (0..80).map(|i| i as f32 * 0.25).collect();
+        let shown = danced(&beats, 20.0);
+        let settled: Vec<_> = shown.into_iter().filter(|&(t, _)| t > 2.0).collect();
+        assert!(strides(&settled).iter().all(|&n| n == 1), "{settled:?}");
+    }
+
+    #[test]
+    fn a_late_beat_slows_a_move_and_never_turns_it_back() {
+        // A tempo, then a beat 0.15 s behind it every time he has gone ahead.
+        let mut beats: Vec<f32> = (0..8).map(|i| i as f32 * 0.5).collect();
+        beats.extend([4.15, 4.8, 5.45, 6.1, 6.75]);
+        let shown = danced(&beats, 8.0);
+        let back = strides(&shown).into_iter().filter(|&n| n > 4).count();
+        assert_eq!(back, 0, "{shown:?}");
     }
 
     #[test]
