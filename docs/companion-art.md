@@ -18,11 +18,13 @@ Seven states, and the frames each one wants. Fewer is fine; a state with no fram
 |---|---|---|
 | `idle` | 2–4 | Standing. Frame 2 is a blink, frame 3 a small shift: an ear, the tail, the seagull looking the other way |
 | `sleep` | 2 | Curled up; the second frame is the breath, one pixel taller |
-| `dance` | 4 | Two bounce heights and a head-bob each way. These advance on the beat, so each frame must read as a *position*, not a motion blur |
+| `dance` | 4 | Two bounce heights and a head-bob each way. These advance on the beat, so each frame must read as a *position*, not a motion blur, unless the dance is drawn as moves (below) |
 | `walk` | 4 | The animator's four: contact (front foot down, back foot up), down (weight on it, body lowest), passing (legs together, body highest), up (pushing off) |
 | `startle` | 2–3 | Jump, in the air with everything out, land |
 | `pet` | 2–3 | Eyes closed, leaning in; a heart or two |
 | `carry` | 2 | Held up, limbs dangling, one frame kicking |
+
+**A dance drawn as moves**, twelve frames or more with each one a little on from the last, wants several frames a beat, or a headspin is a slideshow. Pack it like any other, then add one line to the `dance` state in its `companion.json`: `"framesPerBeat": 4` beside `"syncTo": "beat"` (D288). Each beat then plays that many frames, 8 at the most, so a strip of 24 at 4 a beat is six beats long. Lay the strip out so that a pose worth landing on comes first in each group of that many; the count is a matter of taste, and more is faster. What is already imported is read again when the companion is next started. A player older than the field shows such a pack a frame a beat.
 
 ## The pipeline, whichever way the frames are made
 
