@@ -119,6 +119,7 @@ pnpm build                                                  # the frontend's pro
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\shot.ps1 -Match main   # screenshot a running window into .sid/
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\keyout.ps1 -In art.jpg -Out icon.png   # flat background -> transparent square PNG, then: pnpm tauri icon icon.png
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\sheet.ps1 -In frames -Out pack -Frame 64   # pose PNGs -> companion sprite sheet + manifest (docs/companion-art.md)
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\captain-sheet.ps1   # make skins/companions/captain from Cap'n Capy's strips (D289)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\chrome-sheet.ps1   # redraw skins/eyewall/*.png from its manifest (docs/skin-manifest.md)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\purricane-sheet.ps1   # redraw skins/purricane/*.png the same way (D132)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-test-wsz.ps1  # a synthetic classic .wsz with every sprite labelled, for testing the importer
@@ -178,7 +179,7 @@ the two remaining Claude Code commands, are in `CLAUDE.md`.
 | `skins/purricane/` | The skin the Purricane theme wears, laid out from the designer's screens (D132) |
 | `docs/` | Specs. `decisions.md` wins over everything |
 | `design/screens/` | Claude Design prototypes. **Visual reference only** — the prototype is not the spec |
-| `tools/` | Prerequisite check, sidecar fetch, dev launcher, git hooks, control-pipe and viz harnesses, screenshot and real-input helpers, the Eyewall sheet generator, a test `.wsz` maker, icon background remover, companion sheet packer, the Linux and Mac packages and their tests |
+| `tools/` | Prerequisite check, sidecar fetch, dev launcher, git hooks, control-pipe and viz harnesses, screenshot and real-input helpers, the Eyewall sheet generator, a test `.wsz` maker, icon background remover, companion sheet packers, the Linux and Mac packages and their tests |
 | `design/icon/` | The capybara. Icon source and README art |
 | `.github/` | CI, the on-demand release build, issue and PR templates |
 | `.claude/` | Claude Code skills, hooks, and agents for the workflow in `CLAUDE.md` |

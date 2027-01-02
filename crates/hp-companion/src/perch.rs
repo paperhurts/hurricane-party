@@ -211,7 +211,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The captain at 1x: a 64 px cell, feet at (32, 63).
+    /// Wee Man at 1x: a 64 px cell, feet at (32, 63).
     pub(crate) const B: Body = Body {
         w: 64,
         h: 64,

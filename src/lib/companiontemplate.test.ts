@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import captain from "../../skins/companions/captain/companion.json";
+import weeMan from "../../skins/companions/wee-man/companion.json";
 import {
   COMPANION_CELL,
   COMPANION_COLUMNS,
@@ -20,13 +20,13 @@ describe("a companion to paint (D163)", () => {
     expect(companionTemplateManifest("Sir Waddles").name).toBe("Sir Waddles");
   });
 
-  it("is the Cap'n's layout: the same rows in the same order, 64 px cells, and up to 32 across", () => {
-    expect(captain.frameSize).toEqual([COMPANION_CELL, COMPANION_CELL]);
+  it("is Wee Man's layout: the same rows in the same order, 64 px cells, and up to 32 across", () => {
+    expect(weeMan.frameSize).toEqual([COMPANION_CELL, COMPANION_CELL]);
     // His sheet is as wide as a pack ever is with eight or fewer a state,
     // 8 across; the template has room for 32, and the import lays a painted
     // pack out no wider than its longest row (D183).
     const his = 8;
-    const rows = Object.entries(captain.states).map(([s, v]) => [s, Math.floor(v.frames[0] / his)]);
+    const rows = Object.entries(weeMan.states).map(([s, v]) => [s, Math.floor(v.frames[0] / his)]);
     expect(rows).toEqual(COMPANION_STATES.map((s, i) => [s, i]));
     expect(COMPANION_COLUMNS).toBe(32);
     for (const s of COMPANION_STATES) expect(SUGGESTED[s]).toBeLessThanOrEqual(his);

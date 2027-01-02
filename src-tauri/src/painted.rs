@@ -331,11 +331,11 @@ mod tests {
     }
 
     #[test]
-    fn the_captains_own_sheet_painted_in_the_template_is_the_captain() {
+    fn wee_mans_own_sheet_painted_in_the_template_is_wee_man() {
         // His sheet is laid out the way the template is, so read as a painted
         // one it must come back as him: the same frames, the same timings.
         let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skins/companions/captain");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skins/companions/wee-man");
         let sheet = std::fs::read(dir.join("sheet.png")).unwrap();
         let his: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("companion.json")).unwrap()).unwrap();

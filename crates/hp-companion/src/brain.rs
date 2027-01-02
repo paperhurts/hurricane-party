@@ -775,9 +775,13 @@ mod tests {
     use crate::perch::{ledges, Rect};
     use std::path::Path;
 
+    fn shipped(name: &str) -> Pack {
+        let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skins/companions");
+        Pack::load(&packs.join(name)).unwrap()
+    }
+
     fn captain() -> Pack {
-        Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skins/companions/captain"))
-            .unwrap()
+        shipped("captain")
     }
 
     struct Sim {
@@ -917,7 +921,8 @@ mod tests {
 
     #[test]
     fn he_dances_a_frame_per_beat_and_keeps_dancing_when_the_beats_stop() {
-        let pack = captain();
+        // Wee Man's dance is a pose a beat; the captain's is whole moves.
+        let pack = shipped("wee-man");
         let mut s = Sim::new(one_window());
         s.playing = true;
         s.run(0.2, Some(0.5));

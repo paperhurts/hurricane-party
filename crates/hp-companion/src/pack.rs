@@ -476,21 +476,23 @@ pub(crate) mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skins/companions/captain");
         let p = Pack::load(&dir).expect("the shipped pack loads");
         assert_eq!(p.name, "Cap'n Capy");
-        assert_eq!(p.frame, (64, 64));
-        assert_eq!(p.anchor, (32, 63), "feet on the cell's bottom edge");
+        assert_eq!(p.frame, (96, 106), "room to dance beside the boombox");
+        assert_eq!(p.anchor, (48, 105), "feet on the cell's bottom edge");
         assert_eq!(p.default_count, 1, "one captain, not a flock (#192)");
         assert_eq!(p.state("dance").sync_to.as_deref(), Some("beat"));
-        assert_eq!(p.state("dance").frames_per_beat, 1, "a pose a beat, unsaid");
-        let idle = p.cell(p.state("idle").frames[0]);
-        assert_eq!((idle.w, idle.h), (64, 64));
+        assert_eq!(p.state("dance").frames_per_beat, 4, "whole moves (D288)");
         assert_eq!(
-            idle.px[3], 0,
-            "the corner is transparent: the frames were keyed"
+            p.state("dance").frames.len() % 16,
+            0,
+            "whole bars, so the routine comes round on the one"
         );
+        let idle = p.cell(p.state("idle").frames[0]);
+        assert_eq!((idle.w, idle.h), (96, 106));
+        assert_eq!(idle.px[3], 0, "the corner is transparent");
         let (big, by) = p.cell_for(p.state("idle").frames[0], 2);
         assert_eq!(
             (big.w, by),
-            (128, Fit::Whole(1)),
+            (192, Fit::Whole(1)),
             "beside 2x chrome, drawn from sheet@2x.png"
         );
     }
@@ -503,7 +505,8 @@ pub(crate) mod tests {
                 .join(name);
             let p = Pack::load(&dir).expect("the shipped pack loads");
             let (c, fit) = p.cell_for(p.state("idle").frames[0], 3);
-            assert_eq!((c.w, fit), (128, Fit::Smooth(192, 192)), "{name}");
+            let (w, h) = p.frame;
+            assert_eq!((c.w, fit), (2 * w, Fit::Smooth(3 * w, 3 * h)), "{name}");
         }
     }
 
@@ -514,6 +517,7 @@ pub(crate) mod tests {
         assert_eq!(p.name, "Wee Man");
         assert_eq!((p.frame, p.anchor), ((64, 64), (32, 63)));
         assert_eq!(p.default_count, 1, "one kitten with a name");
+        assert_eq!(p.state("dance").frames_per_beat, 1, "a pose a beat, unsaid");
         // His grooming row became idle's moments: the pose, then a blink, a
         // lick and a look up, each after the pose held eleven frames (D164).
         let idle = &p.state("idle").frames;
